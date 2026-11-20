@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures
 import csv
 import glob
+import hashlib
 import json
 import math
 import os
@@ -39,6 +40,16 @@ CHANNELS = [
     "Preshower2", "Preshower3", "Muon0", "Muon1",
 ]
 CH_TO_IDX = {c: i for i, c in enumerate(CHANNELS)}
+
+STATION_NAMES = ["VetoNu", "Veto1", "Veto2", "Timing", "Preshower", "Muon"]
+CHANNEL_STATION_IDX = [
+    0, 0,        # VetoNu0, VetoNu1
+    1, 1,        # Veto10, Veto11
+    2, 2,        # Veto20, Veto21
+    3, 3,        # Timing01, Timing23
+    4, 4, 4, 4,  # Preshower0, Preshower1, Preshower2, Preshower3
+    5, 5,        # Muon0, Muon1
+]
 
 CHANNEL_PLANE_IDX = [
     0, 0,  # VetoNu0, VetoNu1
@@ -85,7 +96,7 @@ PERIOD_ORDER = [
 def period_for_run(run: int) -> str:
     if run < 10000:
         return "2022"
-    if run < 13000:
+    if run < 14000:
         return "2023"
     if run < 15821:
         return "2024_preCaloNu"
@@ -96,6 +107,192 @@ def period_for_run(run: int) -> str:
     if run < 21500:
         return "2025"
     return "2026"
+
+
+def split_station_reference_groups(c_idx: int) -> tuple[list[int], list[int]]:
+    """
+    Return two mutually station-disjoint downstream reference channel index lists
+    (group_a, group_b) that are BOTH disjoint from the physical station of c_idx.
+    Used for three-cornered-hat covariance-corrected resolution inference.
+    """
+    st = CHANNEL_STATION_IDX[c_idx]
+    if st == 0:    # VetoNu -> Front vs Back
+        return [2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13]
+    if st == 1:    # Veto1 -> {Veto2, Timing} vs {Preshower, Muon}
+        return [4, 5, 6, 7], [8, 9, 10, 11, 12, 13]
+    if st == 2:    # Veto2 -> {Veto1, Timing} vs {Preshower, Muon}
+        return [2, 3, 6, 7], [8, 9, 10, 11, 12, 13]
+    if st == 3:    # Timing -> {Veto1, Veto2} vs {Preshower, Muon}
+        return [2, 3, 4, 5], [8, 9, 10, 11, 12, 13]
+    if st == 4:    # Preshower -> {Veto1, Veto2} vs {Timing, Muon}
+        return [2, 3, 4, 5], [6, 7, 12, 13]
+    # Muon -> {Veto1, Veto2} vs {Timing, Preshower}
+    return [2, 3, 4, 5], [6, 7, 8, 9, 10, 11]
+
+
+def split_runs_train_holdout(
+    runs: np.ndarray | list[int],
+    holdout_fraction: float = 0.25,
+    seed: int = 20261120,
+) -> dict[str, dict[str, list[int]]]:
+    """
+    Deterministically partition unique runs within each period into disjoint
+    calibration (train) and independent holdout sets using SHA-256 ordering
+    (independent of PYTHONHASHSEED).
+    """
+    if not (0.0 <= holdout_fraction < 1.0):
+        raise ValueError(f"holdout_fraction must be in [0, 1), got {holdout_fraction}")
+    unique_runs = sorted({int(r) for r in runs})
+    by_period: dict[str, list[int]] = defaultdict(list)
+    for r in unique_runs:
+        by_period[period_for_run(r)].append(r)
+
+    split: dict[str, dict[str, list[int]]] = {}
+    for per, rlist in sorted(by_period.items()):
+        if holdout_fraction <= 0.0 or len(rlist) < 2:
+            split[per] = {"train_runs": list(rlist), "holdout_runs": []}
+            continue
+        ranked = sorted(
+            rlist,
+            key=lambda r: hashlib.sha256(f"{seed}:{per}:{r}".encode("utf-8")).hexdigest(),
+        )
+        n_hold = max(1, min(len(rlist) - 1, int(round(len(rlist) * holdout_fraction))))
+        hold = sorted(ranked[:n_hold])
+        train = sorted(ranked[n_hold:])
+        split[per] = {"train_runs": train, "holdout_runs": hold}
+    return split
+
+
+def infer_channel_resolution_split_station(
+    t_ch: np.ndarray,
+    t_ref_a: np.ndarray,
+    t_ref_b: np.ndarray,
+    weights: np.ndarray | None = None,
+    t_ref_comb: np.ndarray | None = None,
+    var_ref_comb_formal: np.ndarray | None = None,
+    sigma_floor: float = 0.04,
+) -> dict[str, float]:
+    """
+    Covariance-aware channel resolution inference using two mutually disjoint
+    station-group references (t_ref_a, t_ref_b) orthogonal to the target station.
+
+    Identity (cancels global common-mode jitter and requires no zero-covariance assumption):
+      r_ca = t_ch - t_ref_a,  r_cb = t_ch - t_ref_b,  r_ab = t_ref_a - t_ref_b
+      Var(r_ca) = sigma_c^2 + sigma_A^2 - 2 Cov(c, A)
+      Var(r_cb) = sigma_c^2 + sigma_B^2 - 2 Cov(c, B)
+      Var(r_ab) = sigma_A^2 + sigma_B^2 - 2 Cov(A, B)
+      Cov(r_ca, r_cb) = 0.5 * (Var(r_ca) + Var(r_cb) - Var(r_ab))
+                      = sigma_c^2 - Cov(c, A) - Cov(c, B) + Cov(A, B).
+
+    When t_ref_comb and var_ref_comb_formal are also supplied, directly measures the
+    effective -2 Cov(t_ch, t_ref_comb) bias omitted by naive variance subtraction:
+      cov_ch_ref = 0.5 * (sigma_c_split^2 + var_ref_formal - Var(t_ch - t_ref_comb)).
+    """
+    m = np.isfinite(t_ch) & np.isfinite(t_ref_a) & np.isfinite(t_ref_b)
+    if weights is None:
+        w_in = np.ones(len(t_ch), dtype=np.float64)
+    else:
+        w_in = np.asarray(weights, dtype=np.float64)
+        m &= np.isfinite(w_in) & (w_in > 0.0)
+    if t_ref_comb is not None:
+        m &= np.isfinite(t_ref_comb)
+    if var_ref_comb_formal is not None:
+        m &= np.isfinite(var_ref_comb_formal) & (var_ref_comb_formal >= 0.0)
+
+    n = int(np.count_nonzero(m))
+    if n < 20:
+        return {
+            "n_events": float(n),
+            "sigma_c_split": float("nan"),
+            "sigma_a_emp": float("nan"),
+            "sigma_b_emp": float("nan"),
+            "var_ca": float("nan"),
+            "var_cb": float("nan"),
+            "var_ab": float("nan"),
+            "cov_ch_ref_ns2": float("nan"),
+            "sigma_c_naive": float("nan"),
+            "mu_ca": float("nan"),
+            "mu_cb": float("nan"),
+            "mu_ab": float("nan"),
+        }
+
+    r_ca = (t_ch[m] - t_ref_a[m]).astype(np.float64)
+    r_cb = (t_ch[m] - t_ref_b[m]).astype(np.float64)
+    r_ab = (t_ref_a[m] - t_ref_b[m]).astype(np.float64)
+    w = w_in[m]
+
+    # Joint robust outlier rejection (4-sigma MAD box) so heavy non-Gaussian tails
+    # do not distort the three-cornered-hat core variance/covariance matrix.
+    def _mad_sig(x: np.ndarray) -> tuple[float, float]:
+        med = float(np.median(x))
+        mad = float(np.median(np.abs(x - med)))
+        return med, max(0.05, 1.4826 * mad)
+
+    m_ca, s_ca = _mad_sig(r_ca)
+    m_cb, s_cb = _mad_sig(r_cb)
+    m_ab, s_ab = _mad_sig(r_ab)
+    core = (
+        (np.abs(r_ca - m_ca) <= 4.0 * s_ca)
+        & (np.abs(r_cb - m_cb) <= 4.0 * s_cb)
+        & (np.abs(r_ab - m_ab) <= 4.0 * s_ab)
+    )
+    if np.count_nonzero(core) >= 20:
+        r_ca = r_ca[core]
+        r_cb = r_cb[core]
+        r_ab = r_ab[core]
+        w = w[core]
+        m_idx = np.where(m)[0][core]
+    else:
+        m_idx = np.where(m)[0]
+
+    wsum = float(np.sum(w))
+    mu_ca = float(np.sum(w * r_ca) / wsum)
+    mu_cb = float(np.sum(w * r_cb) / wsum)
+    mu_ab = float(np.sum(w * r_ab) / wsum)
+
+    dca = r_ca - mu_ca
+    dcb = r_cb - mu_cb
+    dab = r_ab - mu_ab
+
+    var_ca = float(np.sum(w * dca * dca) / wsum)
+    var_cb = float(np.sum(w * dcb * dcb) / wsum)
+    var_ab = float(np.sum(w * dab * dab) / wsum)
+
+    # Exact algebraic three-cornered-hat decomposition:
+    # var_c = Cov(r_ca, r_cb) = 0.5 * (var_ca + var_cb - var_ab)
+    var_c_split = 0.5 * (var_ca + var_cb - var_ab)
+    var_a_emp = 0.5 * (var_ca + var_ab - var_cb)
+    var_b_emp = 0.5 * (var_cb + var_ab - var_ca)
+
+    sigma_c_split = math.sqrt(max(sigma_floor ** 2, var_c_split))
+    sigma_a_emp = math.sqrt(max(sigma_floor ** 2, var_a_emp))
+    sigma_b_emp = math.sqrt(max(sigma_floor ** 2, var_b_emp))
+
+    cov_ch_ref = float("nan")
+    sigma_c_naive = float("nan")
+    if t_ref_comb is not None and var_ref_comb_formal is not None:
+        r_comb = (t_ch[m_idx] - t_ref_comb[m_idx]).astype(np.float64)
+        mu_comb = float(np.sum(w * r_comb) / wsum)
+        var_comb = float(np.sum(w * (r_comb - mu_comb) ** 2) / wsum)
+        med_var_ref = float(np.median(var_ref_comb_formal[m_idx]))
+        sigma_c_naive = math.sqrt(max(sigma_floor ** 2, var_comb - med_var_ref))
+        # Var(t_ch - t_ref) = sigma_c^2 + Var(t_ref) - 2 Cov(t_ch, t_ref)
+        cov_ch_ref = 0.5 * (var_c_split + med_var_ref - var_comb)
+
+    return {
+        "n_events": float(len(r_ca)),
+        "sigma_c_split": sigma_c_split,
+        "sigma_a_emp": sigma_a_emp,
+        "sigma_b_emp": sigma_b_emp,
+        "var_ca": var_ca,
+        "var_cb": var_cb,
+        "var_ab": var_ab,
+        "cov_ch_ref_ns2": cov_ch_ref,
+        "sigma_c_naive": sigma_c_naive,
+        "mu_ca": mu_ca,
+        "mu_cb": mu_cb,
+        "mu_ab": mu_ab,
+    }
 
 
 def active_channels_for_period(period: str) -> list[str]:
@@ -517,16 +714,30 @@ def cmd_fit_pass1(args: argparse.Namespace) -> None:
                 ch_min[cname] = entry
         compact_runs[r_str] = {"period": rout["period"], "channels": ch_min}
 
+    excluded_runs_out: dict[str, Any] = {}
+    for mr in missing_runs:
+        m_info = manifest["runs"].get(str(mr), {})
+        excluded_runs_out[str(mr)] = {
+            "period": m_info.get("period", period_for_run(mr)),
+            "reco_tag": m_info.get("reco_tag", ""),
+            "lumi_pb_inverse": float(m_info.get("lumi_pb_inverse", 0.0)),
+            "nt_entries": int(m_info.get("nt_entries_verified", 0)),
+            "reason": m_info.get("timing_exclusion_reason", "missing_or_zero_entries_in_pass1"),
+        }
+
     out_payload = {
         "schema_version": 1,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "n_runs": len(compact_runs),
+        "n_excluded_runs": len(excluded_runs_out),
+        "n_manifest_runs_accounted": len(compact_runs) + len(excluded_runs_out),
         "n_total_entries": int(total_events),
         "n_blinded_entries": int(total_blinded),
         "n_single_muon_entries": int(total_single_mu),
         "n_period_fallbacks": n_fallbacks,
         "n_uncorrelated_masked": n_masked,
         "trigger_reference_channel": "Veto20",
+        "excluded_runs": excluded_runs_out,
         "runs": compact_runs,
     }
 
@@ -824,18 +1035,37 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
         gauge_num = 0.0
         gauge_den = 0.0
 
-        # Update each active channel: 2D TOF & intrinsic 2D sigma
+        # Update each active channel: 2D TOF & covariance-corrected intrinsic 2D sigma
+        # Uses Leave-One-Station-Out (excluding all channels on the same physical station)
+        # and split-station three-cornered-hat estimation of -2 Cov(t_ch, t_ref).
+        cov_ch_ref_diag: dict[str, float] = {}
         for c_idx, cname in enumerate(CHANNELS):
             if cname not in active_set:
                 continue
-            is_prim = c_idx in PRIMARY_DOWNSTREAM_CH_INDICES
-            sum_w_loo = sum_w_all - (w_prim[:, c_idx] if is_prim else 0.0)
-            sum_wt_loo = sum_wt_all - (wt_prim[:, c_idx] if is_prim else 0.0)
-            n_loo = n_prim_all - (w_prim[:, c_idx] > 0).astype(np.int32)
+            st_c = CHANNEL_STATION_IDX[c_idx]
+            same_st_prim = [j for j in PRIMARY_DOWNSTREAM_CH_INDICES if CHANNEL_STATION_IDX[j] == st_c]
+            sum_w_same = np.sum(w_prim[:, same_st_prim], axis=1) if same_st_prim else 0.0
+            sum_wt_same = np.sum(wt_prim[:, same_st_prim], axis=1) if same_st_prim else 0.0
+            n_same = np.sum(w_prim[:, same_st_prim] > 0, axis=1) if same_st_prim else 0
 
-            loo_ok = (n_loo >= 3) & (sum_w_loo > 0.0)
+            sum_w_loo = sum_w_all - sum_w_same
+            sum_wt_loo = sum_wt_all - sum_wt_same
+            n_loo = n_prim_all - n_same
+
+            loo_ok = (n_loo >= 2) & (sum_w_loo > 0.0)
             t_loo = np.where(loo_ok, sum_wt_loo / np.maximum(sum_w_loo, 1e-12), np.nan)
             var_loo = np.where(loo_ok, 1.0 / np.maximum(sum_w_loo, 1e-12), np.nan)
+
+            # Build station-disjoint split references (group_a, group_b) for -2 Cov(t_ch, t_ref) correction
+            grp_a, grp_b = split_station_reference_groups(c_idx)
+            grp_a_prim = [j for j in grp_a if j in PRIMARY_DOWNSTREAM_CH_INDICES]
+            grp_b_prim = [j for j in grp_b if j in PRIMARY_DOWNSTREAM_CH_INDICES]
+            sw_a = np.sum(w_prim[:, grp_a_prim], axis=1) if grp_a_prim else np.zeros(n_ev)
+            swt_a = np.sum(wt_prim[:, grp_a_prim], axis=1) if grp_a_prim else np.zeros(n_ev)
+            sw_b = np.sum(w_prim[:, grp_b_prim], axis=1) if grp_b_prim else np.zeros(n_ev)
+            swt_b = np.sum(wt_prim[:, grp_b_prim], axis=1) if grp_b_prim else np.zeros(n_ev)
+            t_ref_a = np.where(sw_a > 0.0, swt_a / np.maximum(sw_a, 1e-12), np.nan)
+            t_ref_b = np.where(sw_b > 0.0, swt_b / np.maximum(sw_b, 1e-12), np.nan)
 
             tw_cur = _eval_tw_vec(tw_q[cname], tw_dt[cname], q_raw[:, c_idx])
             sel_2d = is_c0_sub & ch_above_mip[:, c_idx] & loo_ok
@@ -843,6 +1073,25 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
 
             p_idx = CHANNEL_PLANE_IDX[c_idx]
             cells = plane_cell[:, p_idx]
+
+            # Channel-level split-station covariance correction term: +2 Cov(t_ch, t_ref)
+            # Var(t_ch - t_ref) = sigma_c^2 + Var(t_ref) - 2 Cov(t_ch, t_ref)
+            # => sigma_c^2 = Var(t_ch - t_ref) - Var(t_ref) + 2 Cov(t_ch, t_ref)
+            cov_corr_ns2 = 0.0
+            if np.count_nonzero(sel_2d) >= 100:
+                t_ch_cal_cur = t2[sel_2d, c_idx] - t_bar[cname][cells[sel_2d]] - tw_cur[sel_2d]
+                split_info = infer_channel_resolution_split_station(
+                    t_ch_cal_cur,
+                    t_ref_a[sel_2d],
+                    t_ref_b[sel_2d],
+                    weights=ev["w0"][cat01_idx[sel_2d]],
+                    t_ref_comb=t_loo[sel_2d],
+                    var_ref_comb_formal=var_loo[sel_2d],
+                )
+                if np.isfinite(split_info["cov_ch_ref_ns2"]):
+                    # Guard against statistical noise while faithfully capturing non-zero covariance
+                    cov_corr_ns2 = float(np.clip(2.0 * split_info["cov_ch_ref_ns2"], -0.15, 0.25))
+                    cov_ch_ref_diag[cname] = round(split_info["cov_ch_ref_ns2"], 6)
 
             tb_new = t_bar[cname].copy()
             sg_new = sigma_2d[cname].copy()
@@ -866,7 +1115,7 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                 w_cell = ev["w0"][cat01_idx[ev_ids]]
                 mu_c, sig_obs_c, _ = _weighted_core_gauss(r_cell, w_cell)
                 mean_var_loo = float(np.median(var_loo[ev_ids]))
-                sig_int = math.sqrt(max(0.06 ** 2, sig_obs_c ** 2 - mean_var_loo))
+                sig_int = math.sqrt(max(0.06 ** 2, sig_obs_c ** 2 - mean_var_loo + cov_corr_ns2))
                 tb_new[uc] = mu_c
                 sg_new[uc] = sig_int
 
@@ -917,7 +1166,7 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                             continue
                         mu_b, sig_b_obs, n_eff_b = _weighted_core_gauss(rt[mb], wt[mb])
                         q_med = float(np.median(qt[mb]))
-                        sig_b_int = math.sqrt(max(0.06 ** 2, sig_b_obs ** 2 - float(np.median(vlt[mb]))))
+                        sig_b_int = math.sqrt(max(0.06 ** 2, sig_b_obs ** 2 - float(np.median(vlt[mb])) + cov_corr_ns2))
                         pts_q.append(round(q_med, 2))
                         pts_dt.append(round(mu_b - tw_base, 4))
                         pl_q.append(q_med)
@@ -983,7 +1232,7 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
 
     print(f"[fit-pass2] Calibrated period {period:16s}: n_cat0={n_c0:,} n_cat1={n_c1:,} "
           f"active_ch={len(active)} wall={time.perf_counter() - t_p0:.2f}s")
-    return period, {"channels": ch_out, "n_cat0": n_c0, "n_cat1": n_c1}
+    return period, {"channels": ch_out, "n_cat0": n_c0, "n_cat1": n_c1, "cov_ch_ref_ns2": cov_ch_ref_diag}
 
 
 def _calibrate_one_period_star(pair: tuple[str, dict[str, np.ndarray]]) -> tuple[str, dict[str, Any]]:
@@ -1117,21 +1366,28 @@ def cmd_fit_pass2(args: argparse.Namespace) -> None:
             writer.writerows(urows)
         print(f"[fit-pass2] Wrote {utsv}")
 
-    # Partition events by period and calibrate all 7 periods in parallel across workers
+    # Partition events by period (unified 2023/2024 boundary at 14000) and optional run-level holdout split
     run_vec = all_ev["run"]
     ev_periods = np.empty(n_tot_ev, dtype=object)
-    # Vectorized period assignment
     ev_periods[:] = "2026"
     ev_periods[run_vec < 21500] = "2025"
     ev_periods[run_vec < 18500] = "2024_postCaloNu"
     ev_periods[run_vec <= 16924] = "2024_CaloNu"
     ev_periods[run_vec < 15821] = "2024_preCaloNu"
-    ev_periods[run_vec < 13000] = "2023"
+    ev_periods[run_vec < 14000] = "2023"
     ev_periods[run_vec < 10000] = "2022"
+
+    holdout_split = split_runs_train_holdout(
+        run_vec,
+        holdout_fraction=float(getattr(args, "holdout_fraction", 0.0)),
+        seed=int(getattr(args, "holdout_seed", 20261120)),
+    )
+    train_run_set = {r for pinfo in holdout_split.values() for r in pinfo["train_runs"]}
+    is_train_ev = np.isin(run_vec, list(train_run_set))
 
     period_tasks = []
     for per in PERIOD_ORDER:
-        m = ev_periods == per
+        m = (ev_periods == per) & is_train_ev
         if not np.any(m):
             continue
         sub_ev = {k: all_ev[k][m] for k in branch_names}
@@ -1148,9 +1404,13 @@ def cmd_fit_pass2(args: argparse.Namespace) -> None:
         "grid_n": GRID_N,
         "grid_min_mm": GRID_MIN_MM,
         "grid_max_mm": GRID_MAX_MM,
-        "n_calib_events": n_tot_ev,
+        "n_calib_events": int(np.count_nonzero(is_train_ev)),
+        "n_total_stratified_events": n_tot_ev,
         "n_total_entries": int(total_entries),
         "n_blinded_entries": int(total_blinded),
+        "holdout_fraction": float(getattr(args, "holdout_fraction", 0.0)),
+        "holdout_seed": int(getattr(args, "holdout_seed", 20261120)),
+        "holdout_split": holdout_split,
         "periods": {p: periods_out[p] for p in PERIOD_ORDER if p in periods_out},
     }
     out_path = Path(args.output)
@@ -1172,13 +1432,16 @@ def main() -> None:
     p1.add_argument("--summary-tsv", default="workbook/stage212_timing_t1/pass1_run_offsets_summary.tsv")
     p1.add_argument("--workers", type=int, default=28)
 
-    p2 = sub.add_parser("fit-pass2", help="Run 5-iteration weighted LOO calibration for Pass 2")
+    p2 = sub.add_parser("fit-pass2", help="Run 5-iteration weighted LOSO calibration for Pass 2")
     p2.add_argument("--input-dir", required=True)
     p2.add_argument("--manifest", default="AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json")
     p2.add_argument("--ref-offsets", default="AnalysisZipFramework/config/timing_calib/ref_offsets_run3.json")
     p2.add_argument("--output", default="AnalysisZipFramework/config/timing_calib/tof_maps_run3.json")
     p2.add_argument("--merged-calib-events", default="ntuples/timing_stage212/pass2_merged_calib_events.root")
     p2.add_argument("--unwrap-tsv", default="workbook/stage212_timing_t1/pass2_unwrap_audit.tsv")
+    p2.add_argument("--holdout-fraction", type=float, default=0.0,
+                    help="Fraction of runs per period held out from Pass 2 calibration for independent closure (e.g. 0.25)")
+    p2.add_argument("--holdout-seed", type=int, default=20261120)
     p2.add_argument("--workers", type=int, default=28)
 
     args = parser.parse_args()

@@ -296,6 +296,7 @@ struct ClosureSummaryStats {
     uint64_t nClean1Trk{0};
     uint64_t nKinSr{0};
     uint64_t nKinSrValidT0Down{0};
+    uint64_t nKinSrPassStationGuard{0};
     uint64_t nKinSrValidVeto2Only{0};
 
     void init(int r, bool mc) {
@@ -314,6 +315,7 @@ struct ClosureSummaryStats {
         nClean1Trk += o.nClean1Trk;
         nKinSr += o.nKinSr;
         nKinSrValidT0Down += o.nKinSrValidT0Down;
+        nKinSrPassStationGuard += o.nKinSrPassStationGuard;
         nKinSrValidVeto2Only += o.nKinSrValidVeto2Only;
     }
 };
@@ -323,8 +325,14 @@ struct ClosurePeriodHists {
     std::string period;
     FastHist1D hT0DownAll;
     FastHist1D hT0DownPrompt;
+    FastHist1D hT0DownUntrimmedPrompt;
     FastHist1D hSigmaT0Down;
     FastHist1D hNDownUsed;
+    FastHist1D hNDownStations;
+    FastHist1D hSplitDiffPrompt;
+    FastHist1D hSplitPullPrompt;
+    FastHist1D hTrimShiftAll;
+    FastHist1D hPs23AbDt0;
     FastHist1D hChi2NdofAll;
     FastHist1D hChi2NdofPrompt;
     FastHist1D hChi2NdofGeomSb;
@@ -347,8 +355,14 @@ struct ClosurePeriodHists {
         period = p;
         hT0DownAll.init(400, -4.0, 4.0);
         hT0DownPrompt.init(400, -4.0, 4.0);
+        hT0DownUntrimmedPrompt.init(400, -4.0, 4.0);
         hSigmaT0Down.init(200, 0.0, 1.0);
         hNDownUsed.init(12, -0.5, 11.5);
+        hNDownStations.init(7, -0.5, 6.5);
+        hSplitDiffPrompt.init(400, -4.0, 4.0);
+        hSplitPullPrompt.init(240, -6.0, 6.0);
+        hTrimShiftAll.init(400, -4.0, 4.0);
+        hPs23AbDt0.init(200, -1.0, 1.0);
         hChi2NdofAll.init(500, 0.0, 10.0);
         hChi2NdofPrompt.init(500, 0.0, 10.0);
         hChi2NdofGeomSb.init(500, 0.0, 10.0);
@@ -372,8 +386,14 @@ struct ClosurePeriodHists {
         if (!initialized) init(o.period);
         hT0DownAll.addFrom(o.hT0DownAll);
         hT0DownPrompt.addFrom(o.hT0DownPrompt);
+        hT0DownUntrimmedPrompt.addFrom(o.hT0DownUntrimmedPrompt);
         hSigmaT0Down.addFrom(o.hSigmaT0Down);
         hNDownUsed.addFrom(o.hNDownUsed);
+        hNDownStations.addFrom(o.hNDownStations);
+        hSplitDiffPrompt.addFrom(o.hSplitDiffPrompt);
+        hSplitPullPrompt.addFrom(o.hSplitPullPrompt);
+        hTrimShiftAll.addFrom(o.hTrimShiftAll);
+        hPs23AbDt0.addFrom(o.hPs23AbDt0);
         hChi2NdofAll.addFrom(o.hChi2NdofAll);
         hChi2NdofPrompt.addFrom(o.hChi2NdofPrompt);
         hChi2NdofGeomSb.addFrom(o.hChi2NdofGeomSb);
@@ -593,7 +613,9 @@ ROOT::RDF::RNode prepareNode(
                        bool present, int planeIdx, const ScannerTrackData& tk,
                        Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w) {
         slot.present = present;
-        slot.goodStatus = present && TimingCalibrator::isGoodWaveformStatus(st);
+        slot.rawStatus = present ? static_cast<int>(st) : -1;
+        slot.isDigitizer2 = present && TimingCalibrator::isDigitizer2Status(st);
+        slot.goodStatus = present && TimingCalibrator::isGoodTimingWaveformStatus(st);
         slot.bcidTime = bcid;
         slot.triggerTime = trig;
         slot.localTime = loc;
@@ -670,21 +692,23 @@ ROOT::RDF::RNode prepareNode(
             RawInputArray arr = prev;
             if (!isMC) {
                 arr[6] = TimingCalibrator::combineTimingPair(
-                    TimingCalibrator::isGoodWaveformStatus(t0_st), t0_b, t0_t, t0_l, t0_q, t0_w,
-                    TimingCalibrator::isGoodWaveformStatus(t1_st), t1_b, t1_t, t1_l, t1_q, t1_w,
-                    tk.x[3], tk.y[3], tk.validPos[3]);
+                    TimingCalibrator::isGoodTimingWaveformStatus(t0_st), t0_b, t0_t, t0_l, t0_q, t0_w,
+                    TimingCalibrator::isGoodTimingWaveformStatus(t1_st), t1_b, t1_t, t1_l, t1_q, t1_w,
+                    tk.x[3], tk.y[3], tk.validPos[3],
+                    TimingCalibrator::isDigitizer2Status(t0_st) || TimingCalibrator::isDigitizer2Status(t1_st));
                 arr[7] = TimingCalibrator::combineTimingPair(
-                    TimingCalibrator::isGoodWaveformStatus(t2_st), t2_b, t2_t, t2_l, t2_q, t2_w,
-                    TimingCalibrator::isGoodWaveformStatus(t3_st), t3_b, t3_t, t3_l, t3_q, t3_w,
-                    tk.x[3], tk.y[3], tk.validPos[3]);
+                    TimingCalibrator::isGoodTimingWaveformStatus(t2_st), t2_b, t2_t, t2_l, t2_q, t2_w,
+                    TimingCalibrator::isGoodTimingWaveformStatus(t3_st), t3_b, t3_t, t3_l, t3_q, t3_w,
+                    tk.x[3], tk.y[3], tk.validPos[3],
+                    TimingCalibrator::isDigitizer2Status(t2_st) || TimingCalibrator::isDigitizer2Status(t3_st));
             } else {
                 arr[6] = TimingCalibrator::combineTimingPairMC(
-                    TimingCalibrator::isGoodWaveformStatus(t0_st), t0_l, t0_q, t0_w,
-                    TimingCalibrator::isGoodWaveformStatus(t1_st), t1_l, t1_q, t1_w,
+                    TimingCalibrator::isGoodTimingWaveformStatus(t0_st), t0_l, t0_q, t0_w,
+                    TimingCalibrator::isGoodTimingWaveformStatus(t1_st), t1_l, t1_q, t1_w,
                     tk.x[3], tk.y[3], tk.validPos[3]);
                 arr[7] = TimingCalibrator::combineTimingPairMC(
-                    TimingCalibrator::isGoodWaveformStatus(t2_st), t2_l, t2_q, t2_w,
-                    TimingCalibrator::isGoodWaveformStatus(t3_st), t3_l, t3_q, t3_w,
+                    TimingCalibrator::isGoodTimingWaveformStatus(t2_st), t2_l, t2_q, t2_w,
+                    TimingCalibrator::isGoodTimingWaveformStatus(t3_st), t3_l, t3_q, t3_w,
                     tk.x[3], tk.y[3], tk.validPos[3]);
             }
             return arr;
@@ -828,7 +852,7 @@ void writeClosureOutput(const std::string& outputPath,
     int run = 0;
     bool isMC = false;
     uint64_t nTotal = 0, nGrlFail = 0, nNonColl = 0, nBlinded = 0, nClean1Trk = 0;
-    uint64_t nKinSr = 0, nKinSrValidT0Down = 0, nKinSrValidVeto2Only = 0;
+    uint64_t nKinSr = 0, nKinSrValidT0Down = 0, nKinSrPassGuard = 0, nKinSrValidVeto2Only = 0;
     sum->Branch("run", &run);
     sum->Branch("is_mc", &isMC);
     sum->Branch("n_total", &nTotal);
@@ -838,6 +862,7 @@ void writeClosureOutput(const std::string& outputPath,
     sum->Branch("n_clean_1trk", &nClean1Trk);
     sum->Branch("n_kin_sr", &nKinSr);
     sum->Branch("n_kin_sr_valid_t0down", &nKinSrValidT0Down);
+    sum->Branch("n_kin_sr_pass_station_guard", &nKinSrPassGuard);
     sum->Branch("n_kin_sr_valid_veto2only", &nKinSrValidVeto2Only);
 
     for (const auto& [r, s] : runStats) {
@@ -850,6 +875,7 @@ void writeClosureOutput(const std::string& outputPath,
         nClean1Trk = s.nClean1Trk;
         nKinSr = s.nKinSr;
         nKinSrValidT0Down = s.nKinSrValidT0Down;
+        nKinSrPassGuard = s.nKinSrPassStationGuard;
         nKinSrValidVeto2Only = s.nKinSrValidVeto2Only;
         sum->Fill();
     }
@@ -861,8 +887,14 @@ void writeClosureOutput(const std::string& outputPath,
         pdir->cd();
         h.hT0DownAll.toTH1D("h_t0_down_all", "t0_down (all);ns;Events").Write();
         h.hT0DownPrompt.toTH1D("h_t0_down_prompt", "t0_down (CR-Prompt);ns;Events").Write();
+        h.hT0DownUntrimmedPrompt.toTH1D("h_t0_down_untrimmed_prompt", "t0_down untrimmed (CR-Prompt);ns;Events").Write();
         h.hSigmaT0Down.toTH1D("h_sigma_t0_down", "sigma(t0_down);ns;Events").Write();
         h.hNDownUsed.toTH1D("h_n_down_used", "n_down_used;N;Events").Write();
+        h.hNDownStations.toTH1D("h_n_down_stations", "n_down_stations;N;Events").Write();
+        h.hSplitDiffPrompt.toTH1D("h_split_diff_prompt", "t0_front - t0_back (CR-Prompt);ns;Events").Write();
+        h.hSplitPullPrompt.toTH1D("h_split_pull_prompt", "split pull (CR-Prompt);pull;Events").Write();
+        h.hTrimShiftAll.toTH1D("h_trim_shift_all", "t0_trimmed - t0_untrimmed;ns;Events").Write();
+        h.hPs23AbDt0.toTH1D("h_ps23_ab_dt0", "t0_down(with PS2/3) - t0_down(legacy);ns;Events").Write();
         h.hChi2NdofAll.toTH1D("h_chi2_ndof_all", "chi2_down/ndof (all);chi2/ndof;Events").Write();
         h.hChi2NdofPrompt.toTH1D("h_chi2_ndof_prompt", "chi2_down/ndof (prompt);chi2/ndof;Events").Write();
         h.hChi2NdofGeomSb.toTH1D("h_chi2_ndof_geom_sb", "chi2_down/ndof (CR-Geom);chi2/ndof;Events").Write();
@@ -892,7 +924,8 @@ void printUsage(const char* argv0) {
               << " --mode <mc-scan|closure-eval> --output <out.root>"
               << " (--input-files <f1,f2,...> | --input-list <list.txt>)"
               << " [--is-mc] [--timing-calib <dir>] [--grl-config <yaml>]"
-              << " [--record-prob <p>] [--threads <n>] [--max-events <n>] [--no-smear]\n";
+              << " [--record-prob <p>] [--threads <n>] [--max-events <n>]"
+              << " [--no-smear] [--no-common-mode] [--diag-cov] [--era-policy <matched|bridge2526>]\n";
 }
 
 } // namespace
@@ -909,6 +942,9 @@ int main(int argc, char* argv[]) {
     std::string grlConfigPath = "AnalysisZipFramework/config/grl_config_run3_full.yaml";
     bool isMC = false;
     bool applySmearing = true;
+    bool applyCommonMode = true;
+    bool useDiagCov = false;
+    TimingCalib::McTargetEraPolicy eraPolicy = TimingCalib::McTargetEraPolicy::MatchedGeometryOnly;
     double recordProb = 1.0;
     int threads = 1;
     Long64_t maxEvents = -1;
@@ -927,6 +963,14 @@ int main(int argc, char* argv[]) {
         else if (arg == "--grl-config") grlConfigPath = needVal(arg);
         else if (arg == "--is-mc") isMC = true;
         else if (arg == "--no-smear") applySmearing = false;
+        else if (arg == "--no-common-mode") applyCommonMode = false;
+        else if (arg == "--diag-cov") useDiagCov = true;
+        else if (arg == "--era-policy") {
+            const std::string ep = needVal(arg);
+            if (ep == "matched") eraPolicy = TimingCalib::McTargetEraPolicy::MatchedGeometryOnly;
+            else if (ep == "bridge2526") eraPolicy = TimingCalib::McTargetEraPolicy::Explicit2025_2026Bridge;
+            else throw std::runtime_error("Unsupported --era-policy: " + ep);
+        }
         else if (arg == "--record-prob") recordProb = std::stod(needVal(arg));
         else if (arg == "--threads" || arg == "-j") threads = std::stoi(needVal(arg));
         else if (arg == "--max-events") maxEvents = std::stoll(needVal(arg));
@@ -1126,10 +1170,16 @@ int main(int argc, char* argv[]) {
                     if (!grlGood) { ++rs.nGrlFail; return; }
                     if (!isMC && distBCID != 0) { ++rs.nNonColliding; return; }
 
+                    const auto covModel = useDiagCov
+                        ? TimingCalib::TimingCovarianceModel::diagonal()
+                        : TimingCalib::TimingCovarianceModel::defaultGls();
                     const auto evt = isMC
-                        ? calib->calibrateMCEvent(run, static_cast<int64_t>(eventID), raw, applySmearing, true)
+                        ? calib->calibrateMCEvent(run, static_cast<int64_t>(eventID), raw, applySmearing, true, eraPolicy, applyCommonMode)
                         : calib->calibrateDataEvent(run, raw, calib->hasTofMaps(), true);
-                    const auto down = TimingCalibrator::fitDownstreamReference(evt);
+                    const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
+                    const auto pairedAB = TimingCalibrator::fitDownstreamReferencePairedAB(
+                        evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, 0u, covModel);
+                    const auto& down = pairedAB.withPS23;
                     const auto speed = TimingCalibrator::fitSpeedAndArrival(evt);
 
                     const int i0 = static_cast<int>(TimingChannel::VetoNu0);
@@ -1150,6 +1200,7 @@ int main(int argc, char* argv[]) {
                     if (isKinSr) {
                         ++rs.nKinSr;
                         if (down.valid && down.nUsed >= 2) ++rs.nKinSrValidT0Down;
+                        if (down.passesStationGuard) ++rs.nKinSrPassStationGuard;
                         const int iV20 = static_cast<int>(TimingChannel::Veto20);
                         const int iV21 = static_cast<int>(TimingChannel::Veto21);
                         if (evt.channels[iV20].valid || evt.channels[iV21].valid) ++rs.nKinSrValidVeto2Only;
@@ -1165,15 +1216,21 @@ int main(int argc, char* argv[]) {
                     if (!isClean1Trk) return;
                     ++rs.nClean1Trk;
 
-                    const std::string per = isMC
-                        ? TimingCalibrator::targetDataPeriodForMC(run, static_cast<int64_t>(eventID))
-                        : TimingCalibrator::periodForDataRun(run);
+                    const std::string per = !evt.resolvedTargetPeriod.empty()
+                        ? evt.resolvedTargetPeriod
+                        : (isMC ? TimingCalibrator::targetDataPeriodInfoForMC(run, static_cast<int64_t>(eventID), eraPolicy).period
+                                : TimingCalibrator::periodForDataRun(run));
                     auto& ph = slotPers[slot][per];
                     if (!ph.initialized) ph.init(per);
                     if (down.valid) {
                         ph.hT0DownAll.fill(down.t0Ns);
                         ph.hSigmaT0Down.fill(down.sigmaT0Ns);
                         ph.hNDownUsed.fill(static_cast<double>(down.nUsed));
+                        ph.hNDownStations.fill(static_cast<double>(down.nStationsUsed));
+                        ph.hTrimShiftAll.fill(down.trimShiftNs);
+                        if (pairedAB.bothValid) {
+                            ph.hPs23AbDt0.fill(pairedAB.deltaT0Ns);
+                        }
                         if (down.ndof >= 1) {
                             const double c2nd = down.chi2 / static_cast<double>(down.ndof);
                             ph.hChi2NdofAll.fill(c2nd);
@@ -1195,13 +1252,13 @@ int main(int argc, char* argv[]) {
                         if (down.ndof >= 1) ph.hChi2NdofGeomSb.fill(down.chi2 / static_cast<double>(down.ndof));
                         if (evt.channels[i0].valid && evt.channels[i0].aboveMip) {
                             ph.hVn0DtGeom.fill(dt0);
-                            const double s0 = std::hypot(evt.channels[i0].sigmaCalNs, down.sigmaT0Ns);
-                            if (s0 > 0.0) ph.hVn0PullGeom.fill(dt0 / s0);
+                            const double s0 = TimingCalibrator::computeDeltaTSigma(evt, down, i0, covModel);
+                            if (std::isfinite(s0) && s0 > 0.0) ph.hVn0PullGeom.fill(dt0 / s0);
                         }
                         if (evt.channels[i1].valid && evt.channels[i1].aboveMip) {
                             ph.hVn1DtGeom.fill(dt1);
-                            const double s1 = std::hypot(evt.channels[i1].sigmaCalNs, down.sigmaT0Ns);
-                            if (s1 > 0.0) ph.hVn1PullGeom.fill(dt1 / s1);
+                            const double s1 = TimingCalibrator::computeDeltaTSigma(evt, down, i1, covModel);
+                            if (std::isfinite(s1) && s1 > 0.0) ph.hVn1PullGeom.fill(dt1 / s1);
                         }
                     }
 
@@ -1212,17 +1269,22 @@ int main(int argc, char* argv[]) {
                         const bool p1Ok = evt.channels[i1].valid && evt.channels[i1].aboveMip && std::abs(dt1) <= 1.5;
                         if (p0Ok && p1Ok) {
                             ph.hT0DownPrompt.fill(down.t0Ns);
+                            ph.hT0DownUntrimmedPrompt.fill(down.t0UntrimmedNs);
+                            if (down.splitValid) {
+                                ph.hSplitDiffPrompt.fill(down.splitDiffNs);
+                                ph.hSplitPullPrompt.fill(down.splitPull);
+                            }
                             if (down.ndof >= 1) ph.hChi2NdofPrompt.fill(down.chi2 / static_cast<double>(down.ndof));
                         }
                         if (p0Ok) {
                             ph.hVn0DtPrompt.fill(dt0);
-                            const double s0 = std::hypot(evt.channels[i0].sigmaCalNs, down.sigmaT0Ns);
-                            if (s0 > 0.0) ph.hVn0PullPrompt.fill(dt0 / s0);
+                            const double s0 = TimingCalibrator::computeDeltaTSigma(evt, down, i0, covModel);
+                            if (std::isfinite(s0) && s0 > 0.0) ph.hVn0PullPrompt.fill(dt0 / s0);
                         }
                         if (p1Ok) {
                             ph.hVn1DtPrompt.fill(dt1);
-                            const double s1 = std::hypot(evt.channels[i1].sigmaCalNs, down.sigmaT0Ns);
-                            if (s1 > 0.0) ph.hVn1PullPrompt.fill(dt1 / s1);
+                            const double s1 = TimingCalibrator::computeDeltaTSigma(evt, down, i1, covModel);
+                            if (std::isfinite(s1) && s1 > 0.0) ph.hVn1PullPrompt.fill(dt1 / s1);
                         }
                     }
 
@@ -1234,12 +1296,12 @@ int main(int argc, char* argv[]) {
                         if (!tk.validPos[pIdx] || std::abs(raw[c].xMm) >= 120.0 || std::abs(raw[c].yMm) >= 120.0) continue;
                         if (c == static_cast<int>(TimingChannel::Timing01) && raw[c].yMm >= -5.0) continue;
                         if (c == static_cast<int>(TimingChannel::Timing23) && raw[c].yMm <= 5.0) continue;
-                        const auto loo = TimingCalibrator::fitLeaveOneOutArrival(evt, c);
+                        const auto loo = TimingCalibrator::fitLeaveOneOutArrival(evt, c, TimingCalibrator::defaultPrimaryMask(), covModel);
                         if (!loo.valid || loo.nUsed < 2) continue;
                         const double r = cr.tCalNs - loo.t0Ns;
-                        const double sTot = std::hypot(cr.sigmaCalNs, loo.sigmaT0Ns);
+                        const double sTot = TimingCalibrator::computeDeltaTSigma(evt, loo, c, covModel);
                         ph.hLooRes[c].fill(r);
-                        if (sTot > 0.0) ph.hLooPull[c].fill(r / sTot);
+                        if (std::isfinite(sTot) && sTot > 0.0) ph.hLooPull[c].fill(r / sTot);
                     }
                 },
                 {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_grl_good", "_tk", "_raw", "_chg"});

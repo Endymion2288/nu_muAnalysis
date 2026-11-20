@@ -31,6 +31,7 @@ from calibrate_scint_timing import (
     CHANNELS,
     CH_TO_IDX,
     CHANNEL_PLANE_IDX,
+    CHANNEL_STATION_IDX,
     DEFAULT_SIGMAS,
     GRID_MAX_MM,
     GRID_MIN_MM,
@@ -40,6 +41,10 @@ from calibrate_scint_timing import (
     PERIOD_ORDER,
     PRIMARY_DOWNSTREAM_CH_INDICES,
     active_channels_for_period,
+    infer_channel_resolution_split_station,
+    split_runs_train_holdout,
+    split_station_reference_groups,
+    _calibrate_one_period,
     _weighted_core_gauss,
     _eval_tw_vec,
 )
@@ -128,6 +133,8 @@ def _lookup_maps_period(pmap: dict[str, Any], period: str, trk_x: np.ndarray, tr
     ch_dict = pmap["channels"]
     for c_idx, cname in enumerate(CHANNELS):
         if cname not in ch_dict:
+            t_bar_ev[:, c_idx] = np.nan
+            tw_ev[:, c_idx] = np.nan
             sig_ev[:, c_idx] = DEFAULT_SIGMAS[cname]
             continue
         cd = ch_dict[cname]
@@ -264,9 +271,269 @@ def _period_for_run_vec(runs: np.ndarray) -> np.ndarray:
     out[runs < 18500] = "2024_postCaloNu"
     out[runs <= 16924] = "2024_CaloNu"
     out[runs < 15821] = "2024_preCaloNu"
-    out[runs < 13000] = "2023"
+    out[runs < 14000] = "2023"
     out[runs < 10000] = "2022"
     return out
+
+
+def evaluate_single_muon_split_closure(
+    ev_periods: np.ndarray,
+    t2_all: np.ndarray,
+    tcal_all: np.ndarray,
+    sig_all: np.ndarray,
+    valid_mip: np.ndarray,
+    fits: dict[str, np.ndarray],
+    is_c0: np.ndarray,
+    w0: np.ndarray,
+    down_mask: np.ndarray,
+    sample_mask: np.ndarray | None = None,
+    split_label: str = "in_sample",
+    min_events: int = 100,
+) -> tuple[list[dict[str, Any]], float]:
+    """
+    Evaluate single-muon closure using Leave-One-Station-Out (LOSO) residuals and
+    split-station three-cornered-hat resolution inference that explicitly accounts
+    for -2 Cov(t_ch, t_ref) instead of zero-covariance variance subtraction.
+    """
+    rows: list[dict[str, Any]] = []
+    max_abs_mu = 0.0
+    base_mask = is_c0 if sample_mask is None else (is_c0 & sample_mask)
+
+    for per in PERIOD_ORDER:
+        m_per = base_mask & (ev_periods == per)
+        if not np.any(m_per):
+            continue
+        active = active_channels_for_period(per)
+        w_down_p = fits["w_down"][m_per]
+        sum_wd_p = fits["sum_wd"][m_per]
+        sum_wtd_p = fits["sum_wtd"][m_per]
+        n_down_p = fits["n_down"][m_per]
+        tcal_p = tcal_all[m_per]
+        t2_p = t2_all[m_per]
+        sig_p = sig_all[m_per]
+        vmip_p = valid_mip[m_per]
+        w0_p = w0[m_per]
+
+        for c_idx, cname in enumerate(CHANNELS):
+            if cname not in active:
+                continue
+            st_c = CHANNEL_STATION_IDX[c_idx]
+            same_st_down = [j for j in range(len(CHANNELS)) if down_mask[j] and CHANNEL_STATION_IDX[j] == st_c]
+            sum_w_same = np.sum(w_down_p[:, same_st_down], axis=1) if same_st_down else 0.0
+            sum_wt_same = np.sum(w_down_p[:, same_st_down] * np.where(vmip_p[:, same_st_down], tcal_p[:, same_st_down], 0.0), axis=1) if same_st_down else 0.0
+            n_same = np.sum(w_down_p[:, same_st_down] > 0, axis=1) if same_st_down else 0
+
+            sum_wl = sum_wd_p - sum_w_same
+            sum_wtl = sum_wtd_p - sum_wt_same
+            n_l = n_down_p - n_same
+            ok = vmip_p[:, c_idx] & (n_l >= 2) & (sum_wl > 0)
+            if np.count_nonzero(ok) < min_events:
+                continue
+
+            t_loo = sum_wtl[ok] / sum_wl[ok]
+            var_loo = 1.0 / sum_wl[ok]
+            res_cal = tcal_p[ok, c_idx] - t_loo
+            res_pre = t2_p[ok, c_idx] - t_loo
+            wt_ok = w0_p[ok]
+
+            # Station-disjoint split references (group_a, group_b) for -2 Cov(t_ch, t_ref)
+            grp_a, grp_b = split_station_reference_groups(c_idx)
+            grp_a_d = [j for j in grp_a if down_mask[j]]
+            grp_b_d = [j for j in grp_b if down_mask[j]]
+            sw_a = np.sum(w_down_p[ok][:, grp_a_d], axis=1) if grp_a_d else np.zeros(np.count_nonzero(ok))
+            swt_a = np.sum(w_down_p[ok][:, grp_a_d] * np.where(vmip_p[ok][:, grp_a_d], tcal_p[ok][:, grp_a_d], 0.0), axis=1) if grp_a_d else np.zeros(np.count_nonzero(ok))
+            sw_b = np.sum(w_down_p[ok][:, grp_b_d], axis=1) if grp_b_d else np.zeros(np.count_nonzero(ok))
+            swt_b = np.sum(w_down_p[ok][:, grp_b_d] * np.where(vmip_p[ok][:, grp_b_d], tcal_p[ok][:, grp_b_d], 0.0), axis=1) if grp_b_d else np.zeros(np.count_nonzero(ok))
+            t_ref_a = np.where(sw_a > 0.0, swt_a / np.maximum(sw_a, 1e-12), np.nan)
+            t_ref_b = np.where(sw_b > 0.0, swt_b / np.maximum(sw_b, 1e-12), np.nan)
+
+            split_res = infer_channel_resolution_split_station(
+                tcal_p[ok, c_idx],
+                t_ref_a,
+                t_ref_b,
+                weights=wt_ok,
+                t_ref_comb=t_loo,
+                var_ref_comb_formal=var_loo,
+            )
+
+            mu_pre, sig_pre, n_eff = _weighted_core_gauss(res_pre, wt_ok)
+            mu_cal, sig_obs, _ = _weighted_core_gauss(res_cal, wt_ok)
+            sig_int_naive = math.sqrt(max(0.04 ** 2, sig_obs ** 2 - float(np.median(var_loo))))
+            cov_val = split_res["cov_ch_ref_ns2"]
+            sig_int_split = (
+                split_res["sigma_c_split"]
+                if np.isfinite(split_res["sigma_c_split"])
+                else sig_int_naive
+            )
+            cov_term = float(cov_val) if np.isfinite(cov_val) else 0.0
+            pull_den = np.sqrt(np.maximum(0.04 ** 2, sig_p[ok, c_idx] ** 2 + var_loo - 2.0 * cov_term))
+            pull = res_cal / pull_den
+            mu_pull, sig_pull, _ = _weighted_core_gauss(pull, wt_ok)
+
+            if cname in ("VetoNu0", "VetoNu1", "Veto10", "Veto11", "Veto20", "Veto21", "Timing01", "Timing23", "Muon0", "Muon1"):
+                max_abs_mu = max(max_abs_mu, abs(mu_cal))
+
+            rows.append({
+                "split": split_label,
+                "period": per,
+                "channel": cname,
+                "n_raw": int(np.count_nonzero(ok)),
+                "n_eff": round(n_eff, 1),
+                "pre_mu_ns": f"{mu_pre:.4f}",
+                "pre_sigma_obs_ns": f"{sig_pre:.4f}",
+                "cal_mu_ns": f"{mu_cal:.5f}",
+                "cal_sigma_obs_ns": f"{sig_obs:.4f}",
+                "cal_sigma_int_ns": f"{sig_int_split:.4f}",
+                "cal_sigma_int_naive_ns": f"{sig_int_naive:.4f}",
+                "cov_ch_ref_ns2": "" if not np.isfinite(cov_val) else f"{cov_val:.6f}",
+                "quirk_ref_sigma_ns": "" if cname not in QUIRK_REF_SIGMA else f"{QUIRK_REF_SIGMA[cname]:.2f}",
+                "loo_pull_mu": f"{mu_pull:.4f}",
+                "loo_pull_sigma": f"{sig_pull:.4f}",
+            })
+    return rows, max_abs_mu
+
+
+def run_independent_run_holdout_validation(
+    ev: dict[str, np.ndarray],
+    holdout_fraction: float = 0.25,
+    holdout_seed: int = 20261120,
+    min_events: int = 50,
+) -> dict[str, Any]:
+    """
+    Independent run-level holdout validation: splits runs within each period into
+    strictly disjoint train vs holdout sets, fits Pass-2 maps on train_runs ONLY,
+    and evaluates LOSO + split-station closure strictly on unseen holdout_runs.
+    """
+    runs = ev["run"]
+    ev_periods = _period_for_run_vec(runs)
+    split = split_runs_train_holdout(runs, holdout_fraction=holdout_fraction, seed=holdout_seed)
+
+    train_runs = {r for pinfo in split.values() for r in pinfo["train_runs"]}
+    hold_runs = {r for pinfo in split.values() for r in pinfo["holdout_runs"]}
+    assert not (train_runs & hold_runs), "Train and holdout run sets must be strictly disjoint!"
+
+    is_train = np.isin(runs, list(train_runs))
+    is_hold = np.isin(runs, list(hold_runs))
+
+    # Calibrate each period strictly on train runs
+    train_maps: dict[str, Any] = {}
+    branch_keys = list(ev.keys())
+    for per in PERIOD_ORDER:
+        m_tr = (ev_periods == per) & is_train
+        if not np.any(m_tr):
+            continue
+        sub_tr = {k: ev[k][m_tr] for k in branch_keys}
+        if "is_cat1" not in sub_tr:
+            sub_tr["is_cat1"] = np.zeros(len(sub_tr["run"]), dtype=np.uint8)
+        if "w1" not in sub_tr:
+            sub_tr["w1"] = np.ones(len(sub_tr["run"]), dtype=np.float32)
+        _, pmap = _calibrate_one_period(per, sub_tr)
+        train_maps[per] = pmap
+
+    # Evaluate calibrated times strictly on holdout runs using train-only maps
+    n_tot = len(runs)
+    t2_all = ev["t2"].astype(np.float64)
+    q_all = ev["q_raw"].astype(np.float64)
+    trk_x_all = ev["trk_x"].astype(np.float64)
+    trk_y_all = ev["trk_y"].astype(np.float64)
+    valid_mask_all = ev["valid_mask"]
+    above_mip_all = ev["above_mip_mask"]
+
+    tcal_hold = np.full_like(t2_all, np.nan)
+    sig_hold = np.full_like(t2_all, 0.35)
+    for per, pmap in train_maps.items():
+        m_h = (ev_periods == per) & is_hold
+        if not np.any(m_h):
+            continue
+        tb_p, tw_p, sg_p = _lookup_maps_period(pmap, per, trk_x_all[m_h], trk_y_all[m_h], q_all[m_h])
+        tcal_hold[m_h] = t2_all[m_h] - tb_p - tw_p
+        sig_hold[m_h] = sg_p
+
+    valid_mip = np.zeros((n_tot, len(CHANNELS)), dtype=bool)
+    for c_idx, cname in enumerate(CHANNELS):
+        p_idx = CHANNEL_PLANE_IDX[c_idx]
+        px, py = trk_x_all[:, p_idx], trk_y_all[:, p_idx]
+        pos_ok = np.isfinite(px) & np.isfinite(py) & (np.abs(px) < 150.0) & (np.abs(py) < 150.0)
+        if cname == "Timing01":
+            pos_ok &= py < 10.0
+        elif cname == "Timing23":
+            pos_ok &= py > -10.0
+        v_bit = ((valid_mask_all & (1 << c_idx)) != 0) & np.isfinite(tcal_hold[:, c_idx]) & pos_ok
+        valid_mip[:, c_idx] = v_bit & ((above_mip_all & (1 << c_idx)) != 0)
+
+    down_mask = np.zeros(len(CHANNELS), dtype=bool)
+    down_mask[PRIMARY_DOWNSTREAM_CH_INDICES] = True
+    prim_mask = down_mask.copy()
+    prim_mask[[0, 1]] = True
+    fits_hold = _fit_speed_and_down_batch(tcal_hold, sig_hold, valid_mip, down_mask, prim_mask)
+
+    hold_rows, max_abs_hold_mu = evaluate_single_muon_split_closure(
+        ev_periods,
+        t2_all,
+        tcal_hold,
+        sig_hold,
+        valid_mip,
+        fits_hold,
+        ev["is_cat0"] == 1,
+        ev["w0"].astype(np.float64),
+        down_mask,
+        sample_mask=is_hold,
+        split_label="run_holdout",
+        min_events=min_events,
+    )
+    return {
+        "holdout_split": split,
+        "n_train_runs": len(train_runs),
+        "n_holdout_runs": len(hold_runs),
+        "n_holdout_events": int(np.count_nonzero(is_hold)),
+        "rows": hold_rows,
+        "max_abs_holdout_mu_ns": max_abs_hold_mu,
+        "holdout_mean_under_0p05ns": bool(max_abs_hold_mu < 0.05),
+    }
+
+
+def evaluate_paired_ps23_ab(
+    tcal_all: np.ndarray,
+    sig_all: np.ndarray,
+    valid_mip: np.ndarray,
+    is_c0: np.ndarray,
+    ev_periods: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Paired A/B comparison of legacy (no PS2/3) vs default (with PS2/3) downstream masks on identical events."""
+    mask_leg = np.zeros(len(CHANNELS), dtype=bool)
+    mask_leg[[2, 3, 4, 5, 6, 7, 8, 9, 12, 13]] = True
+    mask_ps23 = mask_leg.copy()
+    mask_ps23[[10, 11]] = True
+    prim_leg = mask_leg.copy()
+    prim_leg[[0, 1]] = True
+    prim_ps23 = mask_ps23.copy()
+    prim_ps23[[0, 1]] = True
+
+    f_leg = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, mask_leg, prim_leg)
+    f_ps = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, mask_ps23, prim_ps23)
+
+    ab_rows: list[dict[str, Any]] = []
+    for per in PERIOD_ORDER:
+        m = is_c0 & (ev_periods == per)
+        if not np.any(m):
+            continue
+        ok_leg = m & np.isfinite(f_leg["t0_down"])
+        ok_ps = m & np.isfinite(f_ps["t0_down"])
+        both = ok_leg & ok_ps
+        n_m = int(np.count_nonzero(m))
+        dt0 = f_ps["t0_down"][both] - f_leg["t0_down"][both]
+        dsig = f_ps["sig_t0_down"][both] - f_leg["sig_t0_down"][both]
+        ab_rows.append({
+            "period": per,
+            "n_cat0": n_m,
+            "cov_legacy": f"{np.count_nonzero(ok_leg) / max(1, n_m):.6f}",
+            "cov_with_ps23": f"{np.count_nonzero(ok_ps) / max(1, n_m):.6f}",
+            "n_both_valid": int(np.count_nonzero(both)),
+            "mean_dt0_ps23_minus_legacy_ns": "" if len(dt0) == 0 else f"{float(np.mean(dt0)):.5f}",
+            "rms_dt0_ps23_minus_legacy_ns": "" if len(dt0) == 0 else f"{float(np.std(dt0)):.5f}",
+            "mean_dsigma_t0_ns": "" if len(dsig) == 0 else f"{float(np.mean(dsig)):.5f}",
+        })
+    return ab_rows
 
 
 def main() -> None:
@@ -278,6 +545,9 @@ def main() -> None:
     parser.add_argument("--merged-calib", default="ntuples/timing_stage212/pass2_merged_calib_events.root")
     parser.add_argument("--unwrap-tsv", default="workbook/stage212_timing_t1/pass2_unwrap_audit.tsv")
     parser.add_argument("--out-dir", default="workbook/stage212_timing_t1")
+    parser.add_argument("--holdout-fraction", type=float, default=0.25,
+                        help="Run-level holdout fraction for independent out-of-sample validation (0 disables)")
+    parser.add_argument("--holdout-seed", type=int, default=20261120)
     parser.add_argument("--workers", type=int, default=28)
     args = parser.parse_args()
 
@@ -352,62 +622,58 @@ def main() -> None:
 
     fits = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, down_mask, prim_mask)
 
-    # ── 1) Single-muon LOO Closure Table ─────────────────────────────────────
+    # ── 1) Single-muon LOSO + Split-Station Closure & Run-Level Holdout ──────
     is_c0 = ev["is_cat0"] == 1
     w0 = ev["w0"].astype(np.float64)
-    closure_1trk_rows: list[dict[str, Any]] = []
-    max_abs_mu = 0.0
-
-    for per in PERIOD_ORDER:
-        m_per = is_c0 & (ev_periods == per)
-        if not np.any(m_per):
-            continue
-        active = active_channels_for_period(per)
-        for c_idx, cname in enumerate(CHANNELS):
-            if cname not in active:
-                continue
-            w_c = fits["w_down"][m_per, c_idx] if down_mask[c_idx] else 0.0
-            sum_wl = fits["sum_wd"][m_per] - w_c
-            sum_wtl = fits["sum_wtd"][m_per] - (w_c * tcal_all[m_per, c_idx] if down_mask[c_idx] else 0.0)
-            n_l = fits["n_down"][m_per] - (1 if down_mask[c_idx] else 0) * (valid_mip[m_per, c_idx].astype(np.int32))
-            ok = valid_mip[m_per, c_idx] & (n_l >= 3) & (sum_wl > 0)
-            if np.count_nonzero(ok) < 100:
-                continue
-            t_loo = sum_wtl[ok] / sum_wl[ok]
-            var_loo = 1.0 / sum_wl[ok]
-            res_cal = tcal_all[m_per, c_idx][ok] - t_loo
-            res_pre = t2_all[m_per, c_idx][ok] - t_loo
-            wt_ok = w0[m_per][ok]
-
-            mu_pre, sig_pre, n_eff = _weighted_core_gauss(res_pre, wt_ok)
-            mu_cal, sig_obs, _ = _weighted_core_gauss(res_cal, wt_ok)
-            sig_int = math.sqrt(max(0.04 ** 2, sig_obs ** 2 - float(np.median(var_loo))))
-            pull = res_cal / np.sqrt(sig_all[m_per, c_idx][ok] ** 2 + var_loo)
-            mu_pull, sig_pull, _ = _weighted_core_gauss(pull, wt_ok)
-
-            if cname in ("VetoNu0", "VetoNu1", "Veto10", "Veto11", "Veto20", "Veto21", "Timing01", "Timing23", "Muon0", "Muon1"):
-                max_abs_mu = max(max_abs_mu, abs(mu_cal))
-
-            closure_1trk_rows.append({
-                "period": per,
-                "channel": cname,
-                "n_raw": int(np.count_nonzero(ok)),
-                "n_eff": round(n_eff, 1),
-                "pre_mu_ns": f"{mu_pre:.4f}",
-                "pre_sigma_obs_ns": f"{sig_pre:.4f}",
-                "cal_mu_ns": f"{mu_cal:.5f}",
-                "cal_sigma_obs_ns": f"{sig_obs:.4f}",
-                "cal_sigma_int_ns": f"{sig_int:.4f}",
-                "quirk_ref_sigma_ns": "" if cname not in QUIRK_REF_SIGMA else f"{QUIRK_REF_SIGMA[cname]:.2f}",
-                "loo_pull_mu": f"{mu_pull:.4f}",
-                "loo_pull_sigma": f"{sig_pull:.4f}",
-            })
+    closure_1trk_rows, max_abs_mu = evaluate_single_muon_split_closure(
+        ev_periods, t2_all, tcal_all, sig_all, valid_mip, fits, is_c0, w0, down_mask,
+        sample_mask=None, split_label="in_sample", min_events=100,
+    )
 
     with open(out_dir / "closure_single_muon_summary.tsv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(closure_1trk_rows[0].keys()), delimiter="\t")
         writer.writeheader()
         writer.writerows(closure_1trk_rows)
-    print(f"[validate] 1-track LOO closure: max |mu_cal| across primary scintillators = {max_abs_mu:.5f} ns")
+    print(f"[validate] 1-track LOSO+split closure: max |mu_cal| across primary scintillators = {max_abs_mu:.5f} ns")
+
+    # Independent run-level holdout validation (P2 fix: no in-sample-only closure!)
+    holdout_summary: dict[str, Any] = {"enabled": False}
+    if args.holdout_fraction > 0.0:
+        hold_ev = dict(ev)
+        # Load is_cat1/w1 if present in merged calib file for faithful Pass-2 refit on train runs
+        for extra_col in ("is_cat1", "w1"):
+            if extra_col in tf["calib_events"]:
+                hold_ev[extra_col] = tf["calib_events"][extra_col].array(library="np")
+        holdout_res = run_independent_run_holdout_validation(
+            hold_ev,
+            holdout_fraction=args.holdout_fraction,
+            holdout_seed=args.holdout_seed,
+        )
+        if holdout_res["rows"]:
+            with open(out_dir / "closure_holdout_summary.tsv", "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(holdout_res["rows"][0].keys()), delimiter="\t")
+                writer.writeheader()
+                writer.writerows(holdout_res["rows"])
+        holdout_summary = {
+            "enabled": True,
+            "holdout_fraction": args.holdout_fraction,
+            "holdout_seed": args.holdout_seed,
+            "n_train_runs": holdout_res["n_train_runs"],
+            "n_holdout_runs": holdout_res["n_holdout_runs"],
+            "n_holdout_events": holdout_res["n_holdout_events"],
+            "max_abs_holdout_mu_ns": round(holdout_res["max_abs_holdout_mu_ns"], 5),
+            "holdout_mean_under_0p05ns": holdout_res["holdout_mean_under_0p05ns"],
+        }
+        print(f"[validate] Independent run-holdout closure: n_hold_runs={holdout_res['n_holdout_runs']} "
+              f"max |mu_holdout|={holdout_res['max_abs_holdout_mu_ns']:.5f} ns")
+
+    # Paired A/B evaluation of legacy vs PS2/3 downstream mask on identical cat0 cohort
+    ps23_ab_rows = evaluate_paired_ps23_ab(tcal_all, sig_all, valid_mip, is_c0, ev_periods)
+    if ps23_ab_rows:
+        with open(out_dir / "closure_ps23_ab_summary.tsv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(ps23_ab_rows[0].keys()), delimiter="\t")
+            writer.writeheader()
+            writer.writerows(ps23_ab_rows)
 
     # ── 2) Multi-track (N_long = 2, 3) Pull Validation & d12 Dependence ───────
     in_time = fits["ok_sp"] & (fits["beta"] > 0.98) & (fits["beta"] < 1.02) & (np.abs(fits["t0_sp"]) < 1.0)
@@ -796,7 +1062,9 @@ def main() -> None:
         "max_abs_primary_loo_mu_ns": round(max_abs_mu, 5),
         "single_muon_mean_under_0p03ns": max_abs_mu < 0.03,
         "multitrack_pull_widths_in_band": mt_pulls_ok,
+        "run_level_holdout_validation": holdout_summary,
         "n_runs_offsets": len(ref_json["runs"]),
+        "n_excluded_runs_offsets": len(ref_json.get("excluded_runs", {})),
         "n_periods_tof_maps": len(tof_json["periods"]),
         "cone_results": cone_results,
     }

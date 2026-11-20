@@ -68,13 +68,63 @@ def family_for_mc_run(run: int) -> str:
         return "genie_2024_noCaloNu"
     if (200137 <= run <= 200147) or (200172 <= run <= 200183):
         return "genie_2024_CaloNu"
+    if 200200 <= run <= 200299:
+        return "genie_2025"
+    if 200300 <= run <= 200399:
+        return "genie_2026"
     if 210000 <= run <= 210007:
         return "fluka_mc22_s0010"
     if 210008 <= run <= 210009:
         return "fluka_mc22_s0012"
-    if run >= 210010:
+    if 210010 <= run < 210100:
         return "fluka_mc24"
+    if 210100 <= run < 210200:
+        return "fluka_mc25"
+    if run >= 210200:
+        return "fluka_mc26"
     return "genie_2024_noCaloNu"
+
+
+DEFAULT_PERIOD_COMMON_MODE: dict[str, dict[str, Any]] = {
+    "2022": {"mu_common_ns": -0.1267, "sigma_common_ns": 0.2975, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2022_2023"},
+    "2023": {"mu_common_ns": -0.1267, "sigma_common_ns": 0.2975, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2022_2023"},
+    "2024_preCaloNu": {"mu_common_ns": -0.1646, "sigma_common_ns": 0.3164, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2024"},
+    "2024_CaloNu": {"mu_common_ns": -0.1646, "sigma_common_ns": 0.3164, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2024"},
+    "2024_postCaloNu": {"mu_common_ns": -0.1646, "sigma_common_ns": 0.3164, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2024"},
+    "2025": {"mu_common_ns": -0.1620, "sigma_common_ns": 0.3152, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2022_2024_bridge"},
+    "2026": {"mu_common_ns": -0.1620, "sigma_common_ns": 0.3152, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2022_2024_bridge"},
+}
+
+
+def fit_common_mode_from_t0_closure(
+    mu_data: float,
+    sigma_data: float,
+    mu_fluka_indep: float,
+    sigma_fluka_indep: float,
+) -> dict[str, float]:
+    """
+    Diagnose and extract event-level common-mode jitter (LHC bunch length + common
+    clock phase) explaining why Data sigma(t0_down) (~0.336 ns) exceeds independent-
+    channel smeared FLUKA sigma(t0_down) (~0.116 ns) while VetoNu dt = t_VN - t0_down
+    cancels common-mode shifts identically:
+      sigma_common = sqrt(max(0, sigma_data(t0_down)^2 - sigma_fluka_indep(t0_down)^2))
+      mu_common    = mu_data(t0_down) - mu_fluka_indep(t0_down).
+    """
+    var_diff = max(0.0, float(sigma_data) ** 2 - float(sigma_fluka_indep) ** 2)
+    sigma_common = math.sqrt(var_diff)
+    mu_common = float(mu_data) - float(mu_fluka_indep)
+    pred_sigma = math.hypot(float(sigma_fluka_indep), sigma_common)
+    rel_diff_before = (float(sigma_fluka_indep) - float(sigma_data)) / max(1e-9, float(sigma_data))
+    rel_diff_after = (pred_sigma - float(sigma_data)) / max(1e-9, float(sigma_data))
+    return {
+        "mu_common_ns": round(mu_common, 5),
+        "sigma_common_ns": round(sigma_common, 5),
+        "sigma_data_ns": round(float(sigma_data), 5),
+        "sigma_fluka_indep_ns": round(float(sigma_fluka_indep), 5),
+        "predicted_sigma_t0_ns": round(pred_sigma, 5),
+        "rel_diff_before_pct": round(rel_diff_before * 100.0, 2),
+        "rel_diff_after_pct": round(rel_diff_after * 100.0, 2),
+    }
 
 
 def _fit_peak_hist1d(centers: np.ndarray, counts: np.ndarray, min_entries: int = 20) -> tuple[float | None, float | None, float]:
@@ -589,14 +639,24 @@ def step_fit(args: argparse.Namespace) -> None:
                     chs[cname] = {"t_mc_ref": families_out[fam]["channels"][cname]["t_mc_ref"]}
         runs_out[str(r)] = {"family": fam, "channels": chs}
 
+    mc_calib_path = CALIB_DIR / "mc_timing_calib.json"
+    existing_cm = dict(DEFAULT_PERIOD_COMMON_MODE)
+    if mc_calib_path.exists():
+        try:
+            old_cfg = json.loads(mc_calib_path.read_text())
+            if isinstance(old_cfg.get("period_common_mode"), dict):
+                existing_cm.update(old_cfg["period_common_mode"])
+        except Exception:
+            pass
+
     mc_calib = {
         "schema_version": 1,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "notes": "MC localtime references, built-in Timing/Preshower linear slopes, low-Q time-walk, and 3-ADC intrinsic width for deterministic Stage T2 smearing.",
+        "notes": "MC localtime references, built-in Timing/Preshower linear slopes, low-Q time-walk, 3-ADC intrinsic width, and period common-mode jitter for deterministic Stage T2 smearing.",
+        "period_common_mode": existing_cm,
         "families": families_out,
         "runs": runs_out,
     }
-    mc_calib_path = CALIB_DIR / "mc_timing_calib.json"
     mc_calib_path.write_text(json.dumps(mc_calib, separators=(",", ":")))
     print(f"[T2 fit] Wrote {mc_calib_path} ({mc_calib_path.stat().st_size / 1024.0:.1f} KB)")
 
@@ -777,8 +837,10 @@ def step_closure(args: argparse.Namespace) -> None:
     ]
 
     closure_rows: list[list[Any]] = []
+    cm_diag_rows: list[list[Any]] = []
     sf_rows: list[list[Any]] = []
     max_width_rel_diff = 0.0
+    t0_down_rel_diff_all = float("nan")
 
     for label, p_list, match_wt in era_groups:
         for ch_obs, h_prompt, h_geom in [
@@ -806,7 +868,7 @@ def step_closure(args: argparse.Namespace) -> None:
                 closure_rows.append([label, ch_obs, "CR_Geom_unblinded", int(round(nd)), int(round(nf)),
                                      round(mu_d, 4), round(sg_d, 4), round(mu_f, 4), round(sg_f, 4), round(rdiff * 100.0, 2)])
 
-        # Also compare t0_down
+        # Also compare t0_down and diagnose common-mode jitter (P2 T2 closure fix)
         htd = sum_hists(data_hists, p_list, "h_t0_down_prompt")
         htf = sum_fluka_matched(p_list, "h_t0_down_prompt", match_wt)
         if htd and htf:
@@ -815,6 +877,15 @@ def step_closure(args: argparse.Namespace) -> None:
             rdiff = (sg_f - sg_d) / sg_d if sg_d > 0 else float("nan")
             closure_rows.append([label, "t0_down", "CR_Prompt", int(round(nd)), int(round(nf)),
                                  round(mu_d, 4), round(sg_d, 4), round(mu_f, 4), round(sg_f, 4), round(rdiff * 100.0, 2)])
+            cm_diag = fit_common_mode_from_t0_closure(mu_d, sg_d, mu_f, sg_f)
+            cm_diag_rows.append([
+                label, int(round(nd)), int(round(nf)),
+                round(mu_d, 4), round(sg_d, 4), round(mu_f, 4), round(sg_f, 4),
+                cm_diag["mu_common_ns"], cm_diag["sigma_common_ns"],
+                cm_diag["rel_diff_before_pct"], cm_diag["rel_diff_after_pct"],
+            ])
+            if label == "Run3_2022_2024_all" and np.isfinite(rdiff):
+                t0_down_rel_diff_all = abs(rdiff)
 
         # SF_chi2_down extraction at thresholds [2.0, 3.0, 4.0, 5.0] across regions
         for region_name, hname in [("CR_Prompt", "h_chi2_ndof_prompt"), ("CR_All1Trk", "h_chi2_ndof_all"), ("CR_ShowerSB", "h_chi2_ndof_shower_sb")]:
@@ -847,6 +918,34 @@ def step_closure(args: argparse.Namespace) -> None:
         w.writerow(["era", "observable", "region", "n_data", "n_fluka", "mu_data_ns", "sigma_data_ns", "mu_fluka_ns", "sigma_fluka_ns", "rel_width_diff_pct"])
         w.writerows(closure_rows)
 
+    if cm_diag_rows:
+        with open(OUT_DIR / "t2_common_mode_diagnosis.tsv", "w", newline="") as f:
+            w = csv.writer(f, delimiter="\t")
+            w.writerow(["era", "n_data", "n_fluka", "mu_data_ns", "sigma_data_ns", "mu_fluka_ns", "sigma_fluka_ns",
+                        "mu_common_ns", "sigma_common_ns", "rel_diff_before_pct", "rel_diff_after_pct"])
+            w.writerows(cm_diag_rows)
+        if getattr(args, "update_common_mode_json", False):
+            mc_calib_path = CALIB_DIR / "mc_timing_calib.json"
+            if mc_calib_path.exists():
+                cfg = json.loads(mc_calib_path.read_text())
+                cm_map = dict(cfg.get("period_common_mode", DEFAULT_PERIOD_COMMON_MODE))
+                by_era = {row[0]: row for row in cm_diag_rows}
+                if "Run3_2022_2023" in by_era:
+                    r23 = by_era["Run3_2022_2023"]
+                    for p in ("2022", "2023"):
+                        cm_map[p] = {"mu_common_ns": r23[7], "sigma_common_ns": r23[8], "rho_station_smear": 0.0, "source": "t2_closure_fit_2022_2023"}
+                if "Run3_2024" in by_era:
+                    r24 = by_era["Run3_2024"]
+                    for p in ("2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu"):
+                        cm_map[p] = {"mu_common_ns": r24[7], "sigma_common_ns": r24[8], "rho_station_smear": 0.0, "source": "t2_closure_fit_2024"}
+                if "Run3_2022_2024_all" in by_era:
+                    rall = by_era["Run3_2022_2024_all"]
+                    for p in ("2025", "2026"):
+                        cm_map[p] = {"mu_common_ns": rall[7], "sigma_common_ns": rall[8], "rho_station_smear": 0.0, "source": "t2_closure_fit_bridge"}
+                cfg["period_common_mode"] = cm_map
+                mc_calib_path.write_text(json.dumps(cfg, separators=(",", ":")))
+                print(f"[T2 closure] Updated period_common_mode in {mc_calib_path}")
+
     with open(OUT_DIR / "t2_chi2_sf_summary.tsv", "w", newline="") as f:
         w = csv.writer(f, delimiter="\t")
         w.writerow(["era", "region", "chi2_ndof_thr", "n_data", "n_fluka", "eff_data", "eff_fluka", "sf_chi2_down", "sf_stat_err"])
@@ -877,6 +976,8 @@ def step_closure(args: argparse.Namespace) -> None:
         "n_fluka_runs_evaluated": len(fluka_runs),
         "max_dt01_width_rel_diff_pct": round(max_width_rel_diff * 100.0, 2),
         "dt01_width_agreement_lt_5pct": bool(max_width_rel_diff < 0.05),
+        "t0_down_width_rel_diff_pct": None if not np.isfinite(t0_down_rel_diff_all) else round(t0_down_rel_diff_all * 100.0, 2),
+        "t0_down_width_agreement_lt_5pct": bool(np.isfinite(t0_down_rel_diff_all) and t0_down_rel_diff_all < 0.05),
         "data_kin_sr_t0down_cov": round(data_n_t0 / max(1, data_n_kin), 6),
         "data_kin_sr_veto2_cov": round(data_n_v2 / max(1, data_n_kin), 6),
         "fluka_kin_sr_t0down_cov": round(fluka_n_t0 / max(1, fluka_n_kin), 6),
@@ -973,6 +1074,8 @@ def main() -> None:
     parser.add_argument("--data-closure-glob", default="ntuples/timing_stage213/data-closure/*.root")
     parser.add_argument("--fluka-closure-glob", default="ntuples/timing_stage213/fluka-closure/*.root")
     parser.add_argument("--genie-cov-json", default="ntuples/timing_stage213/genie_coverage_check.json")
+    parser.add_argument("--update-common-mode-json", action="store_true",
+                        help="Write fitted period_common_mode back into mc_timing_calib.json during closure step")
     parser.add_argument("--workers", type=int, default=28)
     args = parser.parse_args()
     if args.step == "fit":

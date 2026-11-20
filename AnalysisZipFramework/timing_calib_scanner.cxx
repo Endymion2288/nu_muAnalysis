@@ -294,6 +294,10 @@ struct Pass2RunData {
     uint64_t nClean1Trk{0};
     uint64_t nClean2Trk{0};
     uint64_t nClean3Trk{0};
+    uint64_t nAnchorReassigned{0};
+    uint64_t nUnwrapInterStationAnomaly{0};
+    uint64_t nDig2ShiftAnomaly{0};
+    uint64_t nSuspect16NsShift{0};
     std::array<uint64_t, kNumChannels> chNUnwrapPass{};
     std::array<uint64_t, kNumChannels> chNUnwrapFail{};
     std::array<uint64_t, kNumChannels> anchorCounts{};
@@ -317,6 +321,10 @@ struct Pass2RunData {
         nClean1Trk += other.nClean1Trk;
         nClean2Trk += other.nClean2Trk;
         nClean3Trk += other.nClean3Trk;
+        nAnchorReassigned += other.nAnchorReassigned;
+        nUnwrapInterStationAnomaly += other.nUnwrapInterStationAnomaly;
+        nDig2ShiftAnomaly += other.nDig2ShiftAnomaly;
+        nSuspect16NsShift += other.nSuspect16NsShift;
         for (int c = 0; c < kNumChannels; ++c) {
             chNUnwrapPass[c] += other.chNUnwrapPass[c];
             chNUnwrapFail[c] += other.chNUnwrapFail[c];
@@ -340,6 +348,8 @@ struct CompactCalibRecord {
     uint16_t valid_mask{0};
     uint16_t above_mip_mask{0};
     uint16_t unwrap_fail_mask{0};
+    uint16_t dig2_mask{0};
+    uint8_t unwrap_anomaly_flags{0};
     int32_t n_long_tracks{0};
     float pz0_lead_gev{0.0f};
     float pz0_sub_gev{0.0f};
@@ -719,7 +729,9 @@ ROOT::RDF::RNode prepareScannerNode(
                        bool present, int planeIdx, const ScannerTrackData& tk,
                        Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w) {
         slot.present = present;
-        slot.goodStatus = present && TimingCalibrator::isGoodWaveformStatus(st);
+        slot.rawStatus = present ? static_cast<int>(st) : -1;
+        slot.isDigitizer2 = present && TimingCalibrator::isDigitizer2Status(st);
+        slot.goodStatus = present && TimingCalibrator::isGoodTimingWaveformStatus(st);
         slot.bcidTime = bcid;
         slot.triggerTime = trig;
         slot.localTime = loc;
@@ -798,13 +810,15 @@ ROOT::RDF::RNode prepareScannerNode(
            Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
             RawInputArray arr = prev;
             arr[6] = TimingCalibrator::combineTimingPair(
-                TimingCalibrator::isGoodWaveformStatus(t0_st), t0_b, t0_t, t0_l, t0_q, t0_w,
-                TimingCalibrator::isGoodWaveformStatus(t1_st), t1_b, t1_t, t1_l, t1_q, t1_w,
-                tk.x[3], tk.y[3], tk.validPos[3]);
+                TimingCalibrator::isGoodTimingWaveformStatus(t0_st), t0_b, t0_t, t0_l, t0_q, t0_w,
+                TimingCalibrator::isGoodTimingWaveformStatus(t1_st), t1_b, t1_t, t1_l, t1_q, t1_w,
+                tk.x[3], tk.y[3], tk.validPos[3],
+                TimingCalibrator::isDigitizer2Status(t0_st) || TimingCalibrator::isDigitizer2Status(t1_st));
             arr[7] = TimingCalibrator::combineTimingPair(
-                TimingCalibrator::isGoodWaveformStatus(t2_st), t2_b, t2_t, t2_l, t2_q, t2_w,
-                TimingCalibrator::isGoodWaveformStatus(t3_st), t3_b, t3_t, t3_l, t3_q, t3_w,
-                tk.x[3], tk.y[3], tk.validPos[3]);
+                TimingCalibrator::isGoodTimingWaveformStatus(t2_st), t2_b, t2_t, t2_l, t2_q, t2_w,
+                TimingCalibrator::isGoodTimingWaveformStatus(t3_st), t3_b, t3_t, t3_l, t3_q, t3_w,
+                tk.x[3], tk.y[3], tk.validPos[3],
+                TimingCalibrator::isDigitizer2Status(t2_st) || TimingCalibrator::isDigitizer2Status(t3_st));
             return arr;
         },
         {"_raw_c", "_tk",
@@ -983,6 +997,7 @@ void writePass2Output(const std::string& outputPath,
     int run = 0;
     std::string period;
     uint64_t nTotal = 0, nGrlFail = 0, nNonColl = 0, nBlinded = 0, n1Trk = 0, n2Trk = 0, n3Trk = 0;
+    uint64_t nAncReassigned = 0, nInterStAnom = 0, nDig2Anom = 0, nSuspect16 = 0;
     uint64_t chPass[kNumChannels]{}, chFail[kNumChannels]{}, anchorCounts[kNumChannels]{};
 
     summary->Branch("run", &run);
@@ -994,6 +1009,10 @@ void writePass2Output(const std::string& outputPath,
     summary->Branch("n_clean_1trk", &n1Trk);
     summary->Branch("n_clean_2trk", &n2Trk);
     summary->Branch("n_clean_3trk", &n3Trk);
+    summary->Branch("n_anchor_reassigned", &nAncReassigned);
+    summary->Branch("n_unwrap_interstation_anomaly", &nInterStAnom);
+    summary->Branch("n_dig2_shift_anomaly", &nDig2Anom);
+    summary->Branch("n_suspect_16ns_shift", &nSuspect16);
     summary->Branch("ch_n_unwrap_pass", chPass, ("ch_n_unwrap_pass[" + std::to_string(kNumChannels) + "]/l").c_str());
     summary->Branch("ch_n_unwrap_fail", chFail, ("ch_n_unwrap_fail[" + std::to_string(kNumChannels) + "]/l").c_str());
     summary->Branch("anchor_counts", anchorCounts, ("anchor_counts[" + std::to_string(kNumChannels) + "]/l").c_str());
@@ -1009,6 +1028,10 @@ void writePass2Output(const std::string& outputPath,
         n1Trk = d.nClean1Trk;
         n2Trk = d.nClean2Trk;
         n3Trk = d.nClean3Trk;
+        nAncReassigned = d.nAnchorReassigned;
+        nInterStAnom = d.nUnwrapInterStationAnomaly;
+        nDig2Anom = d.nDig2ShiftAnomaly;
+        nSuspect16 = d.nSuspect16NsShift;
         for (int c = 0; c < kNumChannels; ++c) {
             chPass[c] = d.chNUnwrapPass[c];
             chFail[c] = d.chNUnwrapFail[c];
@@ -1043,6 +1066,8 @@ void writePass2Output(const std::string& outputPath,
     evTree->Branch("valid_mask", &rec.valid_mask);
     evTree->Branch("above_mip_mask", &rec.above_mip_mask);
     evTree->Branch("unwrap_fail_mask", &rec.unwrap_fail_mask);
+    evTree->Branch("dig2_mask", &rec.dig2_mask);
+    evTree->Branch("unwrap_anomaly_flags", &rec.unwrap_anomaly_flags);
     evTree->Branch("n_long_tracks", &rec.n_long_tracks);
     evTree->Branch("pz0_lead_gev", &rec.pz0_lead_gev);
     evTree->Branch("pz0_sub_gev", &rec.pz0_sub_gev);
@@ -1465,35 +1490,104 @@ int main(int argc, char* argv[]) {
                         tTrigRel[c] = in.triggerTime - ro.tTrigRelRef[c];
                     }
 
-                    // Select anchor strictly among above-MIP primary downstream stations
-                    int anc = -1;
-                    const int iT01 = static_cast<int>(TimingChannel::Timing01);
-                    const int iT23 = static_cast<int>(TimingChannel::Timing23);
-                    const bool mipT01 = eligibleStep1[iT01] && aboveMip[iT01];
-                    const bool mipT23 = eligibleStep1[iT23] && aboveMip[iT23];
-                    if (mipT01 || mipT23) {
-                        if (mipT01 && mipT23) {
-                            anc = (raw[iT23].rawCharge >= raw[iT01].rawCharge) ? iT23 : iT01;
-                        } else {
-                            anc = mipT23 ? iT23 : iT01;
+                    // Multi-station consensus check across above-MIP downstream stations (AUDIT-005d)
+                    auto calcMedian = [](std::vector<double>& v) -> double {
+                        std::sort(v.begin(), v.end());
+                        const size_t n = v.size();
+                        return (n & 1u) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+                    };
+                    std::vector<double> stTrigMeds;
+                    std::vector<double> dig1Trigs, dig2Trigs;
+                    uint16_t dig2Mask = 0;
+                    for (int c = 0; c < kNumChannels; ++c) {
+                        if (raw[c].present && raw[c].isDigitizer2) dig2Mask |= static_cast<uint16_t>(1u << c);
+                    }
+                    for (int s = 1; s < TimingCalib::kNumStations; ++s) {
+                        std::vector<double> sv;
+                        for (int c = 2; c < kNumChannels; ++c) {
+                            if (!eligibleStep1[c] || !aboveMip[c]) continue;
+                            if (static_cast<int>(meta[c].station) != s) continue;
+                            sv.push_back(tTrigRel[c]);
+                            if (raw[c].isDigitizer2) dig2Trigs.push_back(tTrigRel[c]);
+                            else                     dig1Trigs.push_back(tTrigRel[c]);
                         }
-                    } else {
-                        double bestQ = -1.0;
-                        for (int c : {static_cast<int>(TimingChannel::Veto20),
-                                      static_cast<int>(TimingChannel::Veto21),
-                                      static_cast<int>(TimingChannel::Veto10),
-                                      static_cast<int>(TimingChannel::Veto11),
-                                      static_cast<int>(TimingChannel::Muon0),
-                                      static_cast<int>(TimingChannel::Muon1),
-                                      static_cast<int>(TimingChannel::Preshower0),
-                                      static_cast<int>(TimingChannel::Preshower1)}) {
-                            if (eligibleStep1[c] && aboveMip[c] && raw[c].rawCharge > bestQ) {
-                                bestQ = raw[c].rawCharge;
-                                anc = c;
+                        if (!sv.empty()) stTrigMeds.push_back(calcMedian(sv));
+                    }
+                    const int nDownSt = static_cast<int>(stTrigMeds.size());
+                    double stMedianTrig = 0.0;
+                    uint8_t unwrapAnomalyFlags = 0;
+                    if (!stTrigMeds.empty()) {
+                        std::sort(stTrigMeds.begin(), stTrigMeds.end());
+                        const double stSpread = stTrigMeds.back() - stTrigMeds.front();
+                        stMedianTrig = calcMedian(stTrigMeds);
+                        if (nDownSt >= 2 && stSpread > TimingCalib::kMaxAnchorStationMismatchNs) {
+                            unwrapAnomalyFlags |= 1u;
+                            ++rd.nUnwrapInterStationAnomaly;
+                            if (std::abs(stSpread - 16.0) < 2.5) {
+                                unwrapAnomalyFlags |= 8u;
+                                ++rd.nSuspect16NsShift;
                             }
                         }
                     }
+                    if (!dig1Trigs.empty() && !dig2Trigs.empty()) {
+                        const double dDig = calcMedian(dig2Trigs) - calcMedian(dig1Trigs);
+                        if (std::abs(dDig) > TimingCalib::kMaxDig2ShiftNs) {
+                            unwrapAnomalyFlags |= 2u;
+                            ++rd.nDig2ShiftAnomaly;
+                            if (std::abs(std::abs(dDig) - 16.0) < 2.5) {
+                                unwrapAnomalyFlags |= 8u;
+                                ++rd.nSuspect16NsShift;
+                            }
+                        }
+                    }
+
+                    // Select anchor strictly among above-MIP primary downstream stations
+                    auto pickAnchor = [&](const std::array<bool, kNumChannels>& maskElig) -> int {
+                        int a = -1;
+                        const int iT01 = static_cast<int>(TimingChannel::Timing01);
+                        const int iT23 = static_cast<int>(TimingChannel::Timing23);
+                        if (maskElig[iT01] || maskElig[iT23]) {
+                            if (maskElig[iT01] && maskElig[iT23]) {
+                                a = (raw[iT23].rawCharge >= raw[iT01].rawCharge) ? iT23 : iT01;
+                            } else {
+                                a = maskElig[iT23] ? iT23 : iT01;
+                            }
+                        } else {
+                            double bestQ = -1.0;
+                            for (int c : {static_cast<int>(TimingChannel::Veto20),
+                                          static_cast<int>(TimingChannel::Veto21),
+                                          static_cast<int>(TimingChannel::Veto10),
+                                          static_cast<int>(TimingChannel::Veto11),
+                                          static_cast<int>(TimingChannel::Muon0),
+                                          static_cast<int>(TimingChannel::Muon1),
+                                          static_cast<int>(TimingChannel::Preshower0),
+                                          static_cast<int>(TimingChannel::Preshower1),
+                                          static_cast<int>(TimingChannel::Preshower2),
+                                          static_cast<int>(TimingChannel::Preshower3)}) {
+                                if (maskElig[c] && raw[c].rawCharge > bestQ) {
+                                    bestQ = raw[c].rawCharge;
+                                    a = c;
+                                }
+                            }
+                        }
+                        return a;
+                    };
+                    std::array<bool, kNumChannels> ancElig{};
+                    for (int c = 2; c < kNumChannels; ++c) ancElig[c] = eligibleStep1[c] && aboveMip[c];
+                    int anc = pickAnchor(ancElig);
                     if (anc < 0) return;
+                    if (nDownSt >= 3 && std::abs(tTrigRel[anc] - stMedianTrig) > TimingCalib::kMaxAnchorStationMismatchNs) {
+                        std::array<bool, kNumChannels> consElig{};
+                        for (int c = 2; c < kNumChannels; ++c) {
+                            consElig[c] = ancElig[c] && (std::abs(tTrigRel[c] - stMedianTrig) <= TimingCalib::kMaxAnchorStationMismatchNs);
+                        }
+                        const int newAnc = pickAnchor(consElig);
+                        if (newAnc >= 0 && newAnc != anc) {
+                            anc = newAnc;
+                            unwrapAnomalyFlags |= 4u;
+                            ++rd.nAnchorReassigned;
+                        }
+                    }
 
                     uint16_t validMask = 0;
                     uint16_t aboveMipMask = 0;
@@ -1605,6 +1699,8 @@ int main(int argc, char* argv[]) {
                     rec.valid_mask = validMask;
                     rec.above_mip_mask = aboveMipMask;
                     rec.unwrap_fail_mask = unwrapFailMask;
+                    rec.dig2_mask = dig2Mask;
+                    rec.unwrap_anomaly_flags = unwrapAnomalyFlags;
                     rec.n_long_tracks = longTracks;
                     rec.pz0_lead_gev = static_cast<float>(tk.leadPz0GeV);
                     rec.pz0_sub_gev = static_cast<float>(tk.subPz0GeV);
