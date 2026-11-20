@@ -23,6 +23,7 @@ import math
 import multiprocessing
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import uproot
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import timing_bkg_likelihood as tbl
 
 REPO_DIR = Path("/eos/home-x/xcheng/FASER/nu_muAnalysis")
 MANIFEST_PATH = REPO_DIR / "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json"
@@ -69,9 +75,10 @@ FLAG_PROMPT_SUB = 1 << 10
 FLAG_PASS_LEAD_TRK = 1 << 11
 
 # Scan grid parameters (Stage T4 -> Stage T5 handoff)
-S1_T2_GRID = [1.5, 1.8, 2.0, 2.2, 2.5, 3.0, 3.5]
+S1_T2_GRID = [1.5, 1.8, 2.0, 2.2, 2.5, 3.0, 3.5, 4.0]
 S1_T1_GRID = [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
 S1_WMAX_GRID = [10.0, 12.0, 14.0, 19.5]
+S1_TMAX_GRID = [18.0, 22.0]
 QCUT_2HIT_VALS = [1e9, 200.0, 180.0, 150.0]
 QCUT_2HIT_NAMES = ["allQ", "Qlt200", "Qlt180", "Qlt150"]
 RVN_CUTS = [120.0, 115.0, 110.0]
@@ -85,12 +92,15 @@ SLICE_BOUNDS = [
     ("slice_1p5_2p2", 1.5, 2.2),
     ("slice_2p2_3p0", 2.2, 3.0),
     ("slice_3p0_5p0", 3.0, 5.0),
+    ("slice_5p0_18", 5.0, 18.0),
     ("slice_5p0_22", 5.0, 22.0),
+    ("cum_1p5_18", 1.5, 18.0),
     ("cum_1p5_22", 1.5, 22.0),
     ("cum_1p8_22", 1.8, 22.0),
     ("cum_2p0_22", 2.0, 22.0),
     ("cum_2p2_22", 2.2, 22.0),
     ("cum_2p5_22", 2.5, 22.0),
+    ("cum_3p0_18", 3.0, 18.0),
     ("cum_3p0_22", 3.0, 22.0),
 ]
 SLICE_NAMES = [s[0] for s in SLICE_BOUNDS]
@@ -129,22 +139,23 @@ def write_tsv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str] | No
         w.writerows(rows)
 
 
-def _list_shards(mode: str) -> list[str]:
-    local_dir = Path(EOS_BASE) / mode
+def _list_shards(mode: str, eos_base: str = EOS_BASE) -> list[str]:
+    local_dir = Path(eos_base) / mode
     local_files = sorted(glob.glob(str(local_dir / f"{mode}_*.root")))
     if local_files:
         return local_files
     proc = subprocess.run(
-        ["xrdfs", "eoshome-x.cern.ch", "ls", f"{EOS_BASE}/{mode}"],
+        ["xrdfs", "eoshome-x.cern.ch", "ls", f"{eos_base}/{mode}"],
         capture_output=True, text=True, check=True,
     )
     return sorted(f"root://eoshome-x.cern.ch/{line.strip()}" for line in proc.stdout.splitlines() if line.strip().endswith(".root"))
 
 
 def _period_for_run(run: int) -> str:
+    """Canonical Run 3 period mapping (AUDIT-006: 2023/2024 boundary unified at 14000)."""
     if run < 10000:
         return "2022"
-    if run < 13000:
+    if run < 14000:
         return "2023"
     if run < 15821:
         return "2024_preCaloNu"
@@ -162,9 +173,17 @@ def _assert_zero_blinding_leak(te: dict[str, np.ndarray], hists: dict[str, dict[
         m_sr = te["region"] == REG_KIN_SR
         if np.any(m_sr):
             has_red = (te["flags"] & FLAG_HAS_REDQ) != 0
-            act0 = (te["q0_raw"] >= 30.0) | (has_red & (te["q0_red"] >= 30.0))
-            act1 = (te["q1_raw"] >= 30.0) | (has_red & (te["q1_red"] >= 30.0))
-            bad = m_sr & ((act0 & (~np.isfinite(te["dt0"]) | (te["dt0"] > 1.5))) | (act1 & (~np.isfinite(te["dt1"]) | (te["dt1"] > 1.5))))
+            q0_raw = te["q0_raw"]
+            q1_raw = te["q1_raw"]
+            q0_red = te["q0_red"]
+            q1_red = te["q1_red"]
+            # Fail-closed nonfinite active check matching TimingBlindingGuard.h
+            act0 = (~np.isfinite(q0_raw)) | (q0_raw >= 30.0) | (has_red & ((~np.isfinite(q0_red)) | (q0_red >= 30.0)))
+            act1 = (~np.isfinite(q1_raw)) | (q1_raw >= 30.0) | (has_red & ((~np.isfinite(q1_red)) | (q1_red >= 30.0)))
+            bad = m_sr & (
+                (act0 & (~np.isfinite(te["dt0"]) | (te["dt0"] > 1.5)))
+                | (act1 & (~np.isfinite(te["dt1"]) | (te["dt1"] > 1.5)))
+            )
             if np.any(bad):
                 raise RuntimeError(f"BLINDING VIOLATION in Data shard {path}: {int(np.sum(bad))} SR-ZoneB events leaked!")
     for per_key, hm in hists.items():
@@ -175,15 +194,55 @@ def _assert_zero_blinding_leak(te: dict[str, np.ndarray], hists: dict[str, dict[
                     raise RuntimeError(f"BLINDING VIOLATION in histogram {per_key}/{hname} of {path}!")
 
 
-def _zone_a_masks(te: dict[str, np.ndarray], use_raw40: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Era-consistent Zone A mask: reduced_charge<30 for calibrated 2022-2024 data & MC, raw<40 for 2025-2026 data or raw40 mode."""
-    if use_raw40:
-        act0 = te["q0_raw"] >= 40.0
-        act1 = te["q1_raw"] >= 40.0
+def _layer_zone_a_mask(
+    q_raw: np.ndarray,
+    q_red: np.ndarray,
+    use_red: np.ndarray,
+    vn_status: np.ndarray | None = None,
+) -> np.ndarray:
+    """Unified reduced-charge Zone-A state machine across ALL eras (AUDIT-003/004/006).
+
+    - Nonfinite q_raw -> False (fail-closed: treated as Zone-B active).
+    - Fatal waveform missing/invalid bits (128|256) -> False (fail-closed).
+    - Exact-zero high-raw bug (q_red == 0 && q_raw > 30) across ALL eras -> raw fallback (q_raw < 40).
+    - Sentinel (-1.0 or < -5.0) or nonfinite q_red -> raw fallback (q_raw < 40).
+    - Small negative baseline noise in [-5.0, 0.0) (excl. -1.0) -> True (Zone A, effective 0 pC).
+    - Otherwise reduced charge valid -> q_red < 30.0.
+    """
+    raw_fin = np.isfinite(q_raw)
+    raw_za = raw_fin & (q_raw < 40.0)
+    red_fin = np.isfinite(q_red)
+    # Fail-closed AuxMissingKey sentinel (-99999.0f) matching TimingBlindingGuard.h:424
+    aux_missing = use_red & red_fin & (q_red <= -50000.0)
+    zero_bug = red_fin & (q_red == 0.0) & raw_fin & (q_raw > 30.0)
+    sentinel = (~red_fin) | (np.abs(q_red + 1.0) < 1e-6) | ((q_red < -5.0) & (q_red > -50000.0))
+    small_neg = red_fin & (q_red >= -5.0) & (q_red < 0.0) & (np.abs(q_red + 1.0) >= 1e-6)
+
+    red_valid = use_red & raw_fin & (~aux_missing) & (~zero_bug) & (~sentinel)
+    if vn_status is not None:
+        st_i = np.asarray(vn_status, dtype=np.int64)
+        st_bad = (st_i < 0) | (st_i >= 1024) | ((st_i & (8 | 64 | 128 | 256)) != 0)
+        st_missing = (st_i < 0) | (st_i >= 1024) | ((st_i & (128 | 256)) != 0)
+        red_valid = red_valid & (~st_bad)
+        zone_a = np.where(st_missing | aux_missing, False, np.where(red_valid, np.where(small_neg, True, q_red < 30.0), raw_za))
     else:
-        has_red = ((te["flags"] & FLAG_HAS_REDQ) != 0) & ((te["run"] < 18500) | (te["run"] >= 100000))
-        act0 = np.where(has_red & (te["q0_red"] >= 0.0), te["q0_red"] >= 30.0, te["q0_raw"] >= 40.0)
-        act1 = np.where(has_red & (te["q1_red"] >= 0.0), te["q1_red"] >= 30.0, te["q1_raw"] >= 40.0)
+        zone_a = np.where(aux_missing, False, np.where(red_valid, np.where(small_neg, True, q_red < 30.0), raw_za))
+    return raw_fin & zone_a
+
+
+def _zone_a_masks(te: dict[str, np.ndarray], use_raw40: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Era-unified active-layer masks (act0, act1, n_act) with fail-closed nonfinite & zero-bug protection."""
+    n = len(te["q0_raw"])
+    if use_raw40:
+        use_red = np.zeros(n, dtype=bool)
+    else:
+        use_red = (te["flags"] & FLAG_HAS_REDQ) != 0
+    st0 = te.get("vn0_status")
+    st1 = te.get("vn1_status")
+    za0 = _layer_zone_a_mask(te["q0_raw"], te["q0_red"], use_red, st0)
+    za1 = _layer_zone_a_mask(te["q1_raw"], te["q1_red"], use_red, st1)
+    act0 = ~za0
+    act1 = ~za1
     return act0, act1, (act0.astype(np.int32) + act1.astype(np.int32))
 
 
@@ -193,7 +252,7 @@ def _s1_s2_masks(
     t2: float = 2.2,
     t1: float = 3.0,
     wmax: float = 19.5,
-    t_max: float = 22.0,
+    t_max: float = 18.0,
     dchi2_min: float = 25.0,
     z2_min: float = 3.0,
     z1_mip: float = 6.0,
@@ -201,49 +260,62 @@ def _s1_s2_masks(
     raw40_ext_min: float | None = None,
     q2hit_max: float = 1e9,
     require_intime_t0: bool = True,
+    t0_abs_max: float = 2.5,
+    require_station_guard: bool = False,
 ) -> dict[str, np.ndarray]:
     flags = te["flags"]
     act0, act1, n_act = _zone_a_masks(te, use_raw40)
     down_ok = (flags & FLAG_DOWN_OK) != 0
     if require_intime_t0:
-        down_ok = down_ok & np.isfinite(te["t0_down"]) & (np.abs(te["t0_down"]) < 2.5)
-    vn0_ok = ((flags & FLAG_VN0_VALID) != 0) & np.isfinite(te["dt0"]) & (te["w0"] > 1.5) & (te["w0"] < wmax)
-    vn1_ok = ((flags & FLAG_VN1_VALID) != 0) & np.isfinite(te["dt1"]) & (te["w1"] > 1.5) & (te["w1"] < wmax)
+        down_ok = down_ok & np.isfinite(te["t0_down"]) & (np.abs(te["t0_down"]) < t0_abs_max)
+    if require_station_guard:
+        if "passes_station_guard" in te:
+            down_ok = down_ok & (te["passes_station_guard"] != 0)
+        elif "n_down_stations" in te:
+            down_ok = down_ok & (te["n_down_stations"] >= 2)
+    w0 = te["w0"]
+    w1 = te["w1"]
+    vn0_ok = ((flags & FLAG_VN0_VALID) != 0) & np.isfinite(te["dt0"]) & np.isfinite(w0) & (w0 > 1.5) & (w0 < wmax)
+    vn1_ok = ((flags & FLAG_VN1_VALID) != 0) & np.isfinite(te["dt1"]) & np.isfinite(w1) & (w1 > 1.5) & (w1 < wmax)
     act_wave_ok = (~act0 | vn0_ok) & (~act1 | vn1_ok)
-    qmax_2h = np.maximum(np.nan_to_num(te["q0_raw"], nan=0.0), np.nan_to_num(te["q1_raw"], nan=0.0))
-    q2_ok = qmax_2h < q2hit_max
+    q0_raw = te["q0_raw"]
+    q1_raw = te["q1_raw"]
+    # Fail-closed nonfinite charge comparison (AUDIT-006)
+    q2_ok = np.isfinite(q0_raw) & np.isfinite(q1_raw) & (np.maximum(q0_raw, q1_raw) < q2hit_max)
 
     dt0 = te["dt0"]
     dt1 = te["dt1"]
-    in2_0 = (dt0 > t2) & (dt0 < t_max)
-    in2_1 = (dt1 > t2) & (dt1 < t_max)
-    in1_0 = (dt0 > t1) & (dt0 < t_max)
-    in1_1 = (dt1 > t1) & (dt1 < t_max)
+    in2_0 = np.isfinite(dt0) & (dt0 > t2) & (dt0 < t_max)
+    in2_1 = np.isfinite(dt1) & (dt1 > t2) & (dt1 < t_max)
+    in1_0 = np.isfinite(dt0) & (dt0 > t1) & (dt0 < t_max)
+    in1_1 = np.isfinite(dt1) & (dt1 > t1) & (dt1 < t_max)
     if raw40_ext_min is not None:
-        in2_0 = in2_0 | (dt0 > raw40_ext_min)
-        in2_1 = in2_1 | (dt1 > raw40_ext_min)
-        in1_0 = in1_0 | (dt0 > raw40_ext_min)
-        in1_1 = in1_1 | (dt1 > raw40_ext_min)
+        in2_0 = in2_0 | (np.isfinite(dt0) & (dt0 > raw40_ext_min))
+        in2_1 = in2_1 | (np.isfinite(dt1) & (dt1 > raw40_ext_min))
+        in1_0 = in1_0 | (np.isfinite(dt0) & (dt0 > raw40_ext_min))
+        in1_1 = in1_1 | (np.isfinite(dt1) & (dt1 > raw40_ext_min))
 
     s1_2 = (n_act == 2) & down_ok & act_wave_ok & q2_ok & in2_0 & in2_1
     s1_10 = (n_act == 1) & act0 & down_ok & act_wave_ok & in1_0
     s1_11 = (n_act == 1) & act1 & down_ok & act_wave_ok & in1_1
     s1_zb = s1_2 | s1_10 | s1_11
 
-    in_mip0 = (te["q0_raw"] >= 55.0) & (te["q0_raw"] <= 130.0)
-    in_mip1 = (te["q1_raw"] >= 55.0) & (te["q1_raw"] <= 130.0)
+    in_mip0 = np.isfinite(q0_raw) & (q0_raw >= 55.0) & (q0_raw <= 130.0)
+    in_mip1 = np.isfinite(q1_raw) & (q1_raw >= 55.0) & (q1_raw <= 130.0)
     thr0 = np.where(in_mip0, z1_mip, z1_nonmip)
     thr1 = np.where(in_mip1, z1_mip, z1_nonmip)
-    lt_max0 = (dt0 < t_max) if raw40_ext_min is None else ((dt0 < t_max) | (dt0 > raw40_ext_min))
-    lt_max1 = (dt1 < t_max) if raw40_ext_min is None else ((dt1 < t_max) | (dt1 > raw40_ext_min))
+    lt_max0 = np.isfinite(dt0) & ((dt0 < t_max) if raw40_ext_min is None else ((dt0 < t_max) | (dt0 > raw40_ext_min)))
+    lt_max1 = np.isfinite(dt1) & ((dt1 < t_max) if raw40_ext_min is None else ((dt1 < t_max) | (dt1 > raw40_ext_min)))
+    p0 = te["pull0"]
+    p1 = te["pull1"]
 
     s2_2 = (
         (n_act == 2) & down_ok & act_wave_ok & q2_ok & lt_max0 & lt_max1
         & np.isfinite(te["dchi2_back"]) & (te["dchi2_back"] > dchi2_min)
-        & (te["pull0"] > z2_min) & (te["pull1"] > z2_min)
+        & np.isfinite(p0) & (p0 > z2_min) & np.isfinite(p1) & (p1 > z2_min)
     )
-    s2_10 = (n_act == 1) & act0 & down_ok & act_wave_ok & lt_max0 & (te["pull0"] > thr0)
-    s2_11 = (n_act == 1) & act1 & down_ok & act_wave_ok & lt_max1 & (te["pull1"] > thr1)
+    s2_10 = (n_act == 1) & act0 & down_ok & act_wave_ok & lt_max0 & np.isfinite(p0) & (p0 > thr0)
+    s2_11 = (n_act == 1) & act1 & down_ok & act_wave_ok & lt_max1 & np.isfinite(p1) & (p1 > thr1)
     s2_zb = s2_2 | s2_10 | s2_11
 
     return {
@@ -329,11 +401,12 @@ def _reduce_data_shard(path: str) -> dict[str, Any]:
     # Exact sub-200pC 2-hit Qcut shape ratios: [w_idx(w12,w19), qcut(all,200,180,150), obs(u0,u1,dt0,dt1), t2_idx]
     cr_geom_qshape = np.zeros((2, len(QCUT_2HIT_VALS), 4, len(S1_T2_GRID)), dtype=np.float64)
 
-    # Fast independent S1 2-hit and 1-hit observation counts in CR-Geom:
-    # cr_geom_s1_2hit[period, cvar(0:red30,1:raw40,2:raw40_ext), w_idx, qcut_idx(0:inf,1:200,2:180,3:150), ti2] (with |t0_down|<2.5)
-    cr_geom_s1_2hit = np.zeros((n_p, 3, len(S1_WMAX_GRID), len(QCUT_2HIT_VALS), len(S1_T2_GRID)), dtype=np.float64)
-    cr_geom_s1_2hit_not0 = np.zeros((n_p, 3, len(S1_WMAX_GRID), len(S1_T2_GRID)), dtype=np.float64)
-    cr_geom_s1_1hit = np.zeros((n_p, 3, len(S1_WMAX_GRID), len(S1_T1_GRID)), dtype=np.float64)
+    # Fast independent S1 2-hit and 1-hit observation counts in CR-Geom (split by OuterR vs HiTheta AND exact t_max in {18, 22}):
+    # cr_geom_s1_2hit[period, gsub(0:outer,1:hiTh), tm_idx(0:18,1:22), cvar(0:red30,1:raw40,2:raw40_ext), w_idx, qcut_idx(0:inf,1:200,2:180,3:150), ti2]
+    n_tm = len(S1_TMAX_GRID)
+    cr_geom_s1_2hit = np.zeros((n_p, 2, n_tm, 3, len(S1_WMAX_GRID), len(QCUT_2HIT_VALS), len(S1_T2_GRID)), dtype=np.float64)
+    cr_geom_s1_2hit_not0 = np.zeros((n_p, n_tm, 3, len(S1_WMAX_GRID), len(S1_T2_GRID)), dtype=np.float64)
+    cr_geom_s1_1hit = np.zeros((n_p, 2, n_tm, 3, len(S1_WMAX_GRID), len(S1_T1_GRID)), dtype=np.float64)
     cr_geom_s2_2hit = np.zeros((n_p, 2, len(S2_DCHI2_GRID), len(S2_Z2_GRID), 2), dtype=np.float64)  # last: 0:allQ, 1:Q<200
     cr_geom_s2_1hit = np.zeros((n_p, 2, len(S2_Z1_GRID)), dtype=np.float64)
 
@@ -357,8 +430,11 @@ def _reduce_data_shard(path: str) -> dict[str, Any]:
         reg = te_raw["region"]
         flags = te_raw["flags"]
         rv_idx = np.clip(np.digitize(te_raw["r_vn"], RVN_BINS_EDGE) - 1, 0, n_rv - 1)
-        qmax = np.maximum(np.nan_to_num(te_raw["q0_raw"], nan=0.0), np.nan_to_num(te_raw["q1_raw"], nan=0.0))
-        q_idx = np.clip(np.digitize(qmax, Q_BINS_EDGE) - 1, 0, n_q - 1)
+        q0_r = te_raw["q0_raw"]
+        q1_r = te_raw["q1_raw"]
+        # Fail-closed nonfinite qmax -> +inf (never passes q < qcut!)
+        qmax = np.where(np.isfinite(q0_r) & np.isfinite(q1_r), np.maximum(q0_r, q1_r), np.inf)
+        q_idx = np.clip(np.digitize(np.where(np.isfinite(qmax), qmax, 1e12), Q_BINS_EDGE) - 1, 0, n_q - 1)
         per_idx = np.array([PER_TO_IDX[_period_for_run(int(r))] for r in te_raw["run"]], dtype=np.int32)
 
         m_sr_geom_sh = (
@@ -390,12 +466,9 @@ def _reduce_data_shard(path: str) -> dict[str, Any]:
         w0, w1 = te_raw["w0"], te_raw["w1"]
         t0_in = np.isfinite(te_raw["t0_down"]) & (np.abs(te_raw["t0_down"]) < 2.5)
 
-        # Reconstruct EXACT scanner inclusion probability weight `ev_w`
-        has_red_sc = (flags & FLAG_HAS_REDQ) != 0
-        act0_sc_red = np.where(has_red_sc & (te_raw["q0_red"] >= 0.0), te_raw["q0_red"] >= 30.0, te_raw["q0_raw"] >= 40.0)
-        act1_sc_red = np.where(has_red_sc & (te_raw["q1_red"] >= 0.0), te_raw["q1_red"] >= 30.0, te_raw["q1_raw"] >= 40.0)
-        act0_sc_raw = te_raw["q0_raw"] >= 40.0
-        act1_sc_raw = te_raw["q1_raw"] >= 40.0
+        # Reconstruct EXACT scanner inclusion probability weight `ev_w` via unified state machine
+        act0_sc_red, act1_sc_red, _ = _zone_a_masks(te_raw, use_raw40=False)
+        act0_sc_raw, act1_sc_raw, _ = _zone_a_masks(te_raw, use_raw40=True)
         one_hit_sc = (act0_sc_red != act1_sc_red) | (act0_sc_raw != act1_sc_raw)
         has_tail_sc = (
             (vn0_val & ((np.abs(dt0) > 1.45) | (np.abs(u0) > 1.45) | (np.abs(te_raw["pull0"]) > 2.45) | (np.abs(te_raw["zu0"]) > 2.45)))
@@ -516,6 +589,7 @@ def _reduce_data_shard(path: str) -> dict[str, Any]:
         if has_cand:
             te_c = {k: te_raw[k][m_g_cand] for k in te_raw}
             pc_idx = per_idx[m_g_cand]
+            gs_idx = np.where(te_c["region"] == REG_CR_GEOM_OUTER, 0, 1)
             qm_c = qmax[m_g_cand]
             t0c_in = t0_in[m_g_cand]
             fl_c = te_c["flags"]
@@ -528,32 +602,36 @@ def _reduce_data_shard(path: str) -> dict[str, Any]:
                 a0_c, a1_c, na_c = _zone_a_masks(te_c, use_raw)
                 cm_variants = [(0, None)] if cm_idx == 0 else [(1, None), (2, 32.0)]
                 for wi, wmax in enumerate(S1_WMAX_GRID):
-                    v0_w = vn0_c & np.isfinite(dt0_c) & (w0_c > 1.5) & (w0_c < wmax)
-                    v1_w = vn1_c & np.isfinite(dt1_c) & (w1_c > 1.5) & (w1_c < wmax)
+                    v0_w = vn0_c & np.isfinite(dt0_c) & np.isfinite(w0_c) & (w0_c > 1.5) & (w0_c < wmax)
+                    v1_w = vn1_c & np.isfinite(dt1_c) & np.isfinite(w1_c) & (w1_c > 1.5) & (w1_c < wmax)
                     ok_w = (~a0_c | v0_w) & (~a1_c | v1_w)
                     base2_not0 = (na_c == 2) & dok_c & ok_w
                     base1_in = (na_c == 1) & dok_c & t0c_in & ok_w
-                    for cvar, ext_m in cm_variants:
-                        in2_0 = (dt0_c < 22.0) if ext_m is None else ((dt0_c < 22.0) | (dt0_c > ext_m))
-                        in2_1 = (dt1_c < 22.0) if ext_m is None else ((dt1_c < 22.0) | (dt1_c > ext_m))
-                        b2_nt0 = base2_not0 & in2_0 & in2_1
-                        b2_in = b2_nt0 & t0c_in
-                        for ti2, t2 in enumerate(S1_T2_GRID):
-                            mt_nt0 = b2_nt0 & ((dt0_c > t2) if ext_m is None else ((dt0_c > t2) & (dt0_c < 22.0) | (dt0_c > ext_m))) & ((dt1_c > t2) if ext_m is None else ((dt1_c > t2) & (dt1_c < 22.0) | (dt1_c > ext_m)))
-                            if np.any(mt_nt0):
-                                np.add.at(cr_geom_s1_2hit_not0, (pc_idx[mt_nt0], cvar, wi, ti2), 1.0)
-                                mt_in = mt_nt0 & t0c_in
-                                if np.any(mt_in):
-                                    for qci, qcut in enumerate(QCUT_2HIT_VALS):
-                                        mqc = mt_in & (qm_c < qcut)
-                                        if np.any(mqc):
-                                            np.add.at(cr_geom_s1_2hit, (pc_idx[mqc], cvar, wi, qci, ti2), 1.0)
-                        for ti1, t1 in enumerate(S1_T1_GRID):
-                            m1_0 = a0_c & ((dt0_c > t1) & (dt0_c < 22.0) if ext_m is None else (((dt0_c > t1) & (dt0_c < 22.0)) | (dt0_c > ext_m)))
-                            m1_1 = a1_c & ((dt1_c > t1) & (dt1_c < 22.0) if ext_m is None else (((dt1_c > t1) & (dt1_c < 22.0)) | (dt1_c > ext_m)))
-                            m1 = base1_in & (m1_0 | m1_1)
-                            if np.any(m1):
-                                np.add.at(cr_geom_s1_1hit, (pc_idx[m1], cvar, wi, ti1), 1.0)
+                    for tm_idx, tmax_v in enumerate(S1_TMAX_GRID):
+                        for cvar, ext_m in cm_variants:
+                            in2_0 = (dt0_c < tmax_v) if ext_m is None else ((dt0_c < tmax_v) | (dt0_c > ext_m))
+                            in2_1 = (dt1_c < tmax_v) if ext_m is None else ((dt1_c < tmax_v) | (dt1_c > ext_m))
+                            b2_nt0 = base2_not0 & in2_0 & in2_1
+                            for ti2, t2 in enumerate(S1_T2_GRID):
+                                mt_nt0 = (
+                                    b2_nt0
+                                    & ((dt0_c > t2) if ext_m is None else (((dt0_c > t2) & (dt0_c < tmax_v)) | (dt0_c > ext_m)))
+                                    & ((dt1_c > t2) if ext_m is None else (((dt1_c > t2) & (dt1_c < tmax_v)) | (dt1_c > ext_m)))
+                                )
+                                if np.any(mt_nt0):
+                                    np.add.at(cr_geom_s1_2hit_not0, (pc_idx[mt_nt0], tm_idx, cvar, wi, ti2), 1.0)
+                                    mt_in = mt_nt0 & t0c_in
+                                    if np.any(mt_in):
+                                        for qci, qcut in enumerate(QCUT_2HIT_VALS):
+                                            mqc = mt_in & (qm_c < qcut)
+                                            if np.any(mqc):
+                                                np.add.at(cr_geom_s1_2hit, (pc_idx[mqc], gs_idx[mqc], tm_idx, cvar, wi, qci, ti2), 1.0)
+                            for ti1, t1 in enumerate(S1_T1_GRID):
+                                m1_0 = a0_c & ((dt0_c > t1) & (dt0_c < tmax_v) if ext_m is None else (((dt0_c > t1) & (dt0_c < tmax_v)) | (dt0_c > ext_m)))
+                                m1_1 = a1_c & ((dt1_c > t1) & (dt1_c < tmax_v) if ext_m is None else (((dt1_c > t1) & (dt1_c < tmax_v)) | (dt1_c > ext_m)))
+                                m1 = base1_in & (m1_0 | m1_1)
+                                if np.any(m1):
+                                    np.add.at(cr_geom_s1_1hit, (pc_idx[m1], gs_idx[m1], tm_idx, cvar, wi, ti1), 1.0)
 
                 # S2 fast on m_g_cand (wmax=19.5)
                 s2_cm = cm_idx  # 0: red30, 1: raw40_ext (>32 ns)
@@ -793,8 +871,14 @@ def _cov_rho(d: dict[str, Any], pfx: str) -> tuple[int, float, float, float, flo
 
 
 def _abcd_pred_err(nb: float, nc: float, nd: float) -> tuple[float, float]:
-    if nd <= 0.0 or nb <= 0.0 or nc <= 0.0:
+    """ABCD central estimate and non-zero uncertainty (never zero variance on empty B/C cells)."""
+    if nd <= 0.0:
         return 0.0, 0.0
+    if nb <= 0.0 or nc <= 0.0:
+        # Exact AM-GM empty-cell 1-sigma Poisson scale (never 0 +- 0!)
+        u_b = tbl.poisson_garwood_upper(max(0.0, nb), 0.8413447460685429) if nb <= 0.0 else nb
+        u_c = tbl.poisson_garwood_upper(max(0.0, nc), 0.8413447460685429) if nc <= 0.0 else nc
+        return 0.0, (u_b * u_c) / nd
     pred = (nb * nc) / nd
     rel_err = math.sqrt(1.0 / nb + 1.0 / nc + 1.0 / nd)
     return pred, pred * rel_err
@@ -803,11 +887,18 @@ def _abcd_pred_err(nb: float, nc: float, nd: float) -> tuple[float, float]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage T4 blinded Run 3 background analysis")
     parser.add_argument("--workers", type=int, default=28)
+    parser.add_argument("--eos-base", type=str, default=EOS_BASE)
+    parser.add_argument("--manifest", type=str, default=str(MANIFEST_PATH))
+    parser.add_argument("--out-dir", type=str, default=str(OUT_DIR))
     args = parser.parse_args()
 
+    out_dir = Path(args.out_dir)
+    manifest_path = Path(args.manifest)
+    eos_base = args.eos_base
+
     t_start = time.perf_counter()
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads(MANIFEST_PATH.read_text())
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads(manifest_path.read_text())
     lumi_by_period = {p["period"]: float(p["lumi_fb_inverse"]) for p in manifest["periods"]}
     lumi_total = sum(lumi_by_period.values())
     lumi_mc_geom = {
@@ -816,10 +907,10 @@ def main() -> None:
         "2024_CaloNu": lumi_by_period["2024_CaloNu"],
     }
 
-    data_paths = _list_shards("data")
-    fluka_paths = _list_shards("fluka")
-    genie_paths = _list_shards("genie")
-    cosmic_paths = _list_shards("cosmic")
+    data_paths = _list_shards("data", eos_base)
+    fluka_paths = _list_shards("fluka", eos_base)
+    genie_paths = _list_shards("genie", eos_base)
+    cosmic_paths = _list_shards("cosmic", eos_base)
     print(f"[T4] Loading shards: data={len(data_paths)}, fluka={len(fluka_paths)}, genie={len(genie_paths)}, cosmic={len(cosmic_paths)} (workers={args.workers}, ctx=forkserver)")
 
     mp_ctx = multiprocessing.get_context("forkserver")
@@ -912,7 +1003,7 @@ def main() -> None:
                 "std_dt0_ns": round(sd0, 4) if math.isfinite(sd0) else "nan",
                 "std_dt1_ns": round(sd1, 4) if math.isfinite(sd1) else "nan",
             })
-    write_tsv(OUT_DIR / "t4_u0_u1_independence.tsv", indep_rows)
+    write_tsv(out_dir / "t4_u0_u1_independence.tsv", indep_rows)
 
     # =========================================================================
     # 2. GENIE Neutrino Contamination Across All Regions (335.92 fb^-1)
@@ -975,7 +1066,7 @@ def main() -> None:
                 "err_S2_zoneB": round(e_s2_zb, 3),
                 "yield_S1_raw40_ext_zoneB": round(y_s1_ext, 3),
             })
-    write_tsv(OUT_DIR / "t4_genie_cr_contamination.tsv", genie_cr_rows)
+    write_tsv(out_dir / "t4_genie_cr_contamination.tsv", genie_cr_rows)
 
     def _genie_geom_slice_counts(lo: float, hi: float, use_u: bool, geom_sub: str = "ALL", q_slice: slice = slice(0, 4)) -> tuple[float, float, float, float]:
         if geom_sub == "OUTER":
@@ -999,9 +1090,10 @@ def main() -> None:
         return cD, cB, cC, cA
 
     # =========================================================================
-    # 3. ABCD Closure Tests in CR-Geom (All-Q, MIP Q<200, HiTheta, 1-hit) & Neg-SR
+    # 3. ABCD Closure Tests & Explicit Odds-Ratio kappa in CR-Geom & Neg-SR
     # =========================================================================
     closure_rows = []
+    kappa_audit: dict[str, dict[str, float]] = {}
     for scope_name, g_idx_slice, q_slice in [
         ("CR_Geom_All", slice(0, 2), slice(0, 4)),
         ("CR_Geom_MIP_Qlt200", slice(0, 2), slice(0, 3)),
@@ -1012,7 +1104,12 @@ def main() -> None:
         for si, (sname, lo, hi) in enumerate(SLICE_BOUNDS):
             nd, nb, nc, na_obs = arr_g[si, 0], arr_g[si, 1], arr_g[si, 2], arr_g[si, 3]
             gd, gb, gc, ga = _genie_geom_slice_counts(lo, hi, True, gsub_tag, q_slice)
-            pred_mu, err_mu = _abcd_pred_err(max(nb - gb, 0.0), max(nc - gc, 0.0), max(nd - gd, 1.0))
+            nb_mu, nc_mu, nd_mu = max(nb - gb, 0.0), max(nc - gc, 0.0), max(nd - gd, 1.0)
+            na_mu = max(na_obs - ga, 0.0)
+            pred_mu, err_mu = _abcd_pred_err(nb_mu, nc_mu, nd_mu)
+            kap = tbl.estimate_odds_ratio_kappa(na_mu, nb_mu, nc_mu, nd_mu)
+            if sname in ("cum_2p2_22", "cum_3p0_18", "cum_3p0_22"):
+                kappa_audit[f"{scope_name}_u_{sname}"] = kap
             pred_tot = pred_mu + ga
             comb_err = math.hypot(math.sqrt(max(na_obs, 1.0)), err_mu)
             pull = (na_obs - pred_tot) / comb_err if comb_err > 0 else 0.0
@@ -1030,11 +1127,16 @@ def main() -> None:
                 "n_A_tot_pred": round(pred_tot, 2),
                 "obs_over_pred": round(na_obs / max(pred_tot, 1e-6), 3),
                 "pull_sigma": round(pull, 2),
+                "kappa_est": round(kap["kappa_hat"], 4),
+                "sigma_ln_kappa": round(kap["sigma_ln_kappa_total"], 4),
+                "kappa_ul90": round(kap["kappa_UL90"], 4),
             })
 
             nd_d, nb_d, nc_d, na_d = arr_g[si, 7], arr_g[si, 5], arr_g[si, 6], arr_g[si, 4]
             gd_d, gb_d, gc_d, ga_d = _genie_geom_slice_counts(lo, hi, False, gsub_tag, q_slice)
-            pred_d, err_d = _abcd_pred_err(max(nb_d - gb_d, 0.0), max(nc_d - gc_d, 0.0), max(nd_d - gd_d, 1.0))
+            nb_d_mu, nc_d_mu, nd_d_mu = max(nb_d - gb_d, 0.0), max(nc_d - gc_d, 0.0), max(nd_d - gd_d, 1.0)
+            pred_d, err_d = _abcd_pred_err(nb_d_mu, nc_d_mu, nd_d_mu)
+            kap_d = tbl.estimate_odds_ratio_kappa(max(na_d - ga_d, 0.0), nb_d_mu, nc_d_mu, nd_d_mu)
             pred_d_tot = pred_d + ga_d
             comb_d = math.hypot(math.sqrt(max(na_d, 1.0)), err_d)
             closure_rows.append({
@@ -1051,6 +1153,9 @@ def main() -> None:
                 "n_A_tot_pred": round(pred_d_tot, 2),
                 "obs_over_pred": round(max(0.0, na_d - ga_d) / max(pred_d, 1e-6), 3) if pred_d > 0 else 1.0,
                 "pull_sigma": round((na_d - pred_d_tot) / max(comb_d, 1e-6), 2),
+                "kappa_est": round(kap_d["kappa_hat"], 4),
+                "sigma_ln_kappa": round(kap_d["sigma_ln_kappa_total"], 4),
+                "kappa_ul90": round(kap_d["kappa_UL90"], 4),
             })
 
     # Unblinded Negative Kinematic SR mirror ABCD (MIP Q<200 and All-Q)
@@ -1059,6 +1164,9 @@ def main() -> None:
         for si, (sname, _, _) in enumerate(SLICE_BOUNDS):
             nd, nb, nc, na_obs = arr_srn[si, 0], arr_srn[si, 1], arr_srn[si, 2], arr_srn[si, 3]
             pred_mu, err_mu = _abcd_pred_err(nb, nc, max(nd, 1.0))
+            kap_s = tbl.estimate_odds_ratio_kappa(na_obs, nb, nc, max(nd, 1.0))
+            if sname in ("cum_2p2_22", "cum_3p0_18", "cum_3p0_22"):
+                kappa_audit[f"{scope_sr}_u_{sname}"] = kap_s
             comb_err = math.hypot(math.sqrt(max(na_obs, 1.0)), err_mu)
             closure_rows.append({
                 "test_type": scope_sr,
@@ -1074,9 +1182,13 @@ def main() -> None:
                 "n_A_tot_pred": round(pred_mu, 2),
                 "obs_over_pred": round(na_obs / max(pred_mu, 1e-6), 3) if pred_mu > 0 else 0.0,
                 "pull_sigma": round((na_obs - pred_mu) / max(comb_err, 1e-6), 2),
+                "kappa_est": round(kap_s["kappa_hat"], 4),
+                "sigma_ln_kappa": round(kap_s["sigma_ln_kappa_total"], 4),
+                "kappa_ul90": round(kap_s["kappa_UL90"], 4),
             })
             nd_dt, nb_dt, nc_dt, na_dt = arr_srn[si, 4], arr_srn[si, 5], arr_srn[si, 6], arr_srn[si, 7]
             pred_dt, err_dt = _abcd_pred_err(nb_dt, nc_dt, max(nd_dt, 1.0))
+            kap_sdt = tbl.estimate_odds_ratio_kappa(na_dt, nb_dt, nc_dt, max(nd_dt, 1.0))
             comb_dt = math.hypot(math.sqrt(max(na_dt, 1.0)), err_dt)
             closure_rows.append({
                 "test_type": scope_sr,
@@ -1092,7 +1204,19 @@ def main() -> None:
                 "n_A_tot_pred": round(pred_dt, 2),
                 "obs_over_pred": round(na_dt / max(pred_dt, 1e-6), 3) if pred_dt > 0 else 0.0,
                 "pull_sigma": round((na_dt - pred_dt) / max(comb_dt, 1e-6), 2),
+                "kappa_est": round(kap_sdt["kappa_hat"], 4),
+                "sigma_ln_kappa": round(kap_sdt["sigma_ln_kappa_total"], 4),
+                "kappa_ul90": round(kap_sdt["kappa_UL90"], 4),
             })
+
+    # Measured odds-ratio kappa nuisance for B1 (replaces zero-covariance assumption!)
+    kap_ref_candidates = [
+        kappa_audit.get("CR_Geom_MIP_Qlt200_u_cum_2p2_22"),
+        kappa_audit.get("Kinematic_SR_NegMirror_MIP_Qlt200_u_cum_2p2_22"),
+    ]
+    valid_kaps = [k for k in kap_ref_candidates if k is not None and math.isfinite(k.get("kappa_hat", float("nan"))) and k["kappa_hat"] > 0.0]
+    b1_kappa_nom = max(1.0, max(k["kappa_hat"] for k in valid_kaps)) if valid_kaps else 1.0
+    b1_sigma_ln_kappa = max(0.25, max(k["sigma_ln_kappa_total"] for k in valid_kaps)) if valid_kaps else 0.35
 
     # 1-hit missed-layer closure in CR-Geom using weighted D (~458M) and single-arm tail rate
     w_idx_195 = S1_WMAX_GRID.index(19.5)
@@ -1104,7 +1228,7 @@ def main() -> None:
         t2_val = S1_T2_GRID[t2_closest]
         p_t0 = sum_2h[3, t2_closest] / max(nd_2h, 1.0)
         p_t1 = sum_2h[4, t2_closest] / max(nd_2h, 1.0)
-        gs = _s1_s2_masks(genie_ev, False, t2=2.2, t1=t1, wmax=19.5, require_intime_t0=True)
+        gs = _s1_s2_masks(genie_ev, False, t2=2.2, t1=t1, wmax=19.5, t_max=22.0, require_intime_t0=True)
         for lay, p_tail in ((0, p_t0), (1, p_t1)):
             n_1h_prompt = float(np.sum(onehit_tens[:, 0, 1, lay, w_idx_195, :, 0]))
             n_1h_obs = float(np.sum(onehit_tens[:, 0, 1, lay, w_idx_195, :, 1 + S1_T1_GRID.index(t1)]))
@@ -1126,9 +1250,12 @@ def main() -> None:
                 "n_A_tot_pred": round(pred_tot_1h, 2),
                 "obs_over_pred": round(n_1h_obs / max(pred_tot_1h, 1e-6), 3),
                 "pull_sigma": round((n_1h_obs - pred_tot_1h) / max(err_tot, 1e-6), 2),
+                "kappa_est": 1.0,
+                "sigma_ln_kappa": 0.30,
+                "kappa_ul90": 1.47,
             })
 
-    write_tsv(OUT_DIR / "t4_abcd_closure_tests.tsv", closure_rows)
+    write_tsv(out_dir / "t4_abcd_closure_tests.tsv", closure_rows)
 
     # =========================================================================
     # 4. Prompt Normalization & Negative-Tail Transfer Factors
@@ -1341,271 +1468,419 @@ def main() -> None:
          "p_acc_vn0_q30": round(f_sat_pos, 8), "p_acc_vn1_q30": float(n_cos_long),
          "p_acc_vnboth_q30": float(n_cos_20), "p_acc_vn0_delayed_2p2": 0.0, "p_acc_vn1_delayed_2p2": 0.0},
     ]
-    write_tsv(OUT_DIR / "t4_b5_accidental_noncoll.tsv", b5_rows)
+    write_tsv(out_dir / "t4_b5_accidental_noncoll.tsv", b5_rows)
 
-    genie_sr_za = float(np.sum(g_w[(genie_ev["region"] == REG_KIN_SR) & g_nom_mask & (g_s1_nom["n_act"] == 0)]))
+    m_g_sr_za = (genie_ev["region"] == REG_KIN_SR) & g_nom_mask & (g_s1_nom["n_act"] == 0)
+    genie_sr_za = float(np.sum(g_w[m_g_sr_za]))
+    genie_sr_za_sumw2 = float(np.sum(g_w[m_g_sr_za] ** 2))
+    gm_hith_mask = genie_ev["region"] == REG_CR_GEOM_HITHETA
+    n_d_hith_dt_t0 = float(np.sum(geom_abcd[:, 1, :, :, si_cum15, 7]))
+    sr_hith_ratio = n_d_sr_dt / max(n_d_hith_dt_t0, 1.0)
+    noncoll_b1_scale = n_coll_tot / max(n_b1_tot, 1.0)
 
-    def _compute_b5(use_raw40: bool, t2: float, t1: float, wmax: float, q2hit_max: float = 1e9, ext_m: float | None = None, req_t0: bool = True) -> tuple[float, float, int]:
+    def _build_b5_input(
+        use_raw40: bool,
+        t2: float,
+        t1: float,
+        wmax: float,
+        q2hit_max: float = 1e9,
+        ext_m: float | None = None,
+        req_t0: bool = True,
+        t_max: float = 18.0,
+    ) -> tuple[tbl.B5Input, int]:
         n_b1_zb = 0
         if data_small_ev:
-            dm = _s1_s2_masks(data_small_ev, use_raw40, t2=t2, t1=t1, wmax=wmax, raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0)
+            dm = _s1_s2_masks(
+                data_small_ev, use_raw40, t2=t2, t1=t1, wmax=wmax, t_max=t_max,
+                raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0,
+            )
             n_b1_zb = int(np.count_nonzero(m_nc_b1 & m_sr_geom_cuts & dm["s1_zb"]))
-        # In-situ accidental coincidence: active Data Zone A S0 minus GENIE * non-colliding delayed hit rate
-        t_win_scale = max(22.0 - t1, 0.5) / 19.8
-        n_s0_mu_sr = max(0.0, float(sr_za_active) - genie_sr_za)
-        b_pileup = n_s0_mu_sr * (p_acc_vn0_del + p_acc_vn1_del) * t_win_scale
-        b_pileup_err = n_s0_mu_sr * math.sqrt(max(n_acc_del0 + n_acc_del1, 1.0)) / max(n_acc_den, 1.0) * t_win_scale
-        return b_pileup, b_pileup_err, n_b1_zb
+        t_win_scale = max(t_max - t1, 0.5) / 19.8
+        b5_in = tbl.B5Input(
+            n_sr_za_obs=float(sr_za_active),
+            mu_sr_za_genie=genie_sr_za,
+            mu_sr_za_genie_sumw2=genie_sr_za_sumw2,
+            mu_sr_za_genie_rel_syst=0.06,
+            n_acc_hits_beam1=float(n_acc_del0 + n_acc_del1),
+            n_acc_denom_beam1=max(float(n_acc_den), 1.0),
+            n_nc_direct_sr_zb=float(n_b1_zb),
+            nc_direct_transfer=noncoll_b1_scale,
+            kappa_acc=t_win_scale,
+            sigma_ln_kappa_acc=0.30,
+            rate_mode="beam1_conservative",
+            enabled=True,
+        )
+        return b5_in, n_b1_zb
 
     # =========================================================================
-    # 7. Exact Five-Component Background Scan B1..B5 Without Double-Counting
+    # 7. Unclipped Joint Profile-Likelihood Scan B1..B5 (Zero-Muon Standard)
     # =========================================================================
-    def _eval_s1(cm_name: str, cm_var: int, wmax: float, t2: float, t1: float, rvn_max: float = 120.0,
-                 q2hit_max: float = 1e9, ext_m: float | None = None, req_t0: bool = True) -> dict[str, float]:
+    def _eval_s1(
+        cm_name: str,
+        cm_var: int,
+        wmax: float,
+        t2: float,
+        t1: float,
+        rvn_max: float = 120.0,
+        q2hit_max: float = 1e9,
+        ext_m: float | None = None,
+        req_t0: bool = True,
+        t_max: float = 18.0,
+        allow_2hit: bool = True,
+        allow_1hit: bool = True,
+    ) -> dict[str, Any]:
         wi = S1_WMAX_GRID.index(wmax)
-        ti2 = S1_T2_GRID.index(t2)
+        ti2 = S1_T2_GRID.index(t2) if t2 in S1_T2_GRID else len(S1_T2_GRID) - 1
         ti1 = S1_T1_GRID.index(t1)
-        qci = QCUT_2HIT_VALS.index(q2hit_max)
+        tm_idx = S1_TMAX_GRID.index(t_max)
+        qci = QCUT_2HIT_VALS.index(q2hit_max) if q2hit_max in QCUT_2HIT_VALS else 0
         use_raw = cm_var >= 1
         cm_raw = 1 if use_raw else 0
 
-        t_u0 = np.sum(cr_geom_2hit[:, cm_raw, wi, :, :, 0, ti2], axis=0)
-        t_u1 = np.sum(cr_geom_2hit[:, cm_raw, wi, :, :, 1, ti2], axis=0)
-        g0, g1 = g_tail_u_by_w[wmax][t2]
-        t_u0_mu = np.maximum(0.0, t_u0 - g0)
-        t_u1_mu = np.maximum(0.0, t_u1 - g1)
-
         rvn_mask = RVN_BINS_EDGE[:-1] < rvn_max - 1e-6
-        q_mask = Q_BINS_EDGE[:-1] < min(q2hit_max, 1e9) - 1e-6 if q2hit_max <= 200.5 else np.ones(len(Q_BINS_EDGE) - 1, dtype=bool)
+        q_mask = (
+            Q_BINS_EDGE[:-1] < min(q2hit_max, 1e9) - 1e-6
+            if q2hit_max <= 200.5
+            else np.ones(len(Q_BINS_EDGE) - 1, dtype=bool)
+        )
 
-        sr_sub = sr_prompt_2d_counts[np.ix_(rvn_mask, q_mask)]
-        gm_sub = np.maximum(gm_prompt_2d_counts[np.ix_(rvn_mask, q_mask)], 1.0)
-        p0_2d = t_u0_mu[np.ix_(rvn_mask, q_mask)] / gm_sub
-        p1_2d = t_u1_mu[np.ix_(rvn_mask, q_mask)] / gm_sub
-
-        # Sub-200pC shape scaling for Q<180 / Q<150 from exact measured 2-hit tail fractions
-        qscale0, qscale1 = 1.0, 1.0
-        if q2hit_max < 199.0:
-            wsi = 0 if wmax <= 12.5 else 1
-            denom0 = max(float(cr_geom_qshape[wsi, 1, 0, ti2]), 1.0)
-            denom1 = max(float(cr_geom_qshape[wsi, 1, 1, ti2]), 1.0)
-            qscale0 = min(1.0, float(cr_geom_qshape[wsi, qci, 0, ti2]) / denom0)
-            qscale1 = min(1.0, float(cr_geom_qshape[wsi, qci, 1, ti2]) / denom1)
-
+        # --- B1: Per-(r_vn, Q) product-Poisson strata with measured odds-ratio kappa ---
+        b1_strata: list[tbl.B1StratumInput] = []
         c_t0 = c_t0_by_t2.get(t2, 1.2)
-        b1_bins = sr_sub * (p0_2d * qscale0) * (p1_2d * qscale1) * c_t0
-        b1 = float(np.sum(b1_bins))
-        var_b1 = float(np.sum((b1_bins ** 2) * (1.0 / np.maximum(t_u0_mu[np.ix_(rvn_mask, q_mask)] * qscale0, 1.0) + 1.0 / np.maximum(t_u1_mu[np.ix_(rvn_mask, q_mask)] * qscale1, 1.0))))
-        if t2 in c_t0_err_by_t2 and b1 > 0:
-            var_b1 += (b1 * (c_t0_err_by_t2[t2] / c_t0)) ** 2
+        sig_ln_ct0 = (c_t0_err_by_t2.get(t2, 0.12) / max(c_t0, 1e-3)) if t2 in c_t0_err_by_t2 else 0.15
+        if allow_2hit:
+            t_u0 = np.sum(cr_geom_2hit[:, cm_raw, wi, :, :, 0, ti2], axis=0)
+            t_u1 = np.sum(cr_geom_2hit[:, cm_raw, wi, :, :, 1, ti2], axis=0)
+            g0, g1 = g_tail_u_by_w[wmax][t2]
+            qscale0, qscale1 = 1.0, 1.0
+            if q2hit_max < 199.0:
+                wsi = 0 if wmax <= 12.5 else 1
+                denom0 = max(float(cr_geom_qshape[wsi, 1, 0, ti2]), 1.0)
+                denom1 = max(float(cr_geom_qshape[wsi, 1, 1, ti2]), 1.0)
+                qscale0 = min(1.0, float(cr_geom_qshape[wsi, qci, 0, ti2]) / denom0)
+                qscale1 = min(1.0, float(cr_geom_qshape[wsi, qci, 1, ti2]) / denom1)
+            r_indices = np.where(rvn_mask)[0]
+            q_indices = np.where(q_mask)[0]
+            for ri in r_indices:
+                for qi in q_indices:
+                    n_sr_p = float(sr_prompt_2d_counts[ri, qi])
+                    n_cr_p = float(gm_prompt_2d_counts[ri, qi])
+                    if n_sr_p <= 0.0 or n_cr_p <= 0.0:
+                        continue
+                    b1_strata.append(
+                        tbl.B1StratumInput(
+                            label=f"r{ri}_q{qi}",
+                            n_sr_prompt=n_sr_p,
+                            n_cr_prompt=n_cr_p,
+                            n_cr_tail0=float(t_u0[ri, qi]) * qscale0,
+                            n_cr_tail1=float(t_u1[ri, qi]) * qscale1,
+                            genie_cr_tail0=float(g0[ri, qi]) * qscale0,
+                            genie_cr_tail1=float(g1[ri, qi]) * qscale1,
+                        )
+                    )
+        b1_in = tbl.B1Input(
+            strata=b1_strata,
+            kappa=b1_kappa_nom,
+            sigma_ln_kappa=b1_sigma_ln_kappa,
+            c_t0=c_t0,
+            sigma_ln_c_t0=max(sig_ln_ct0, 0.10),
+            genie_rel_syst=0.15,
+            enabled=allow_2hit,
+        )
 
-        # Geom-domain B1 prediction (exact baseline for B3 subtraction so zero double-counting!)
-        gm_all_q = np.maximum(gm_prompt_2d_counts[:, q_mask], 1.0)
-        b1_geom_pred = float(np.sum(gm_all_q * (t_u0_mu[:, q_mask] * qscale0 / gm_all_q) * (t_u1_mu[:, q_mask] * qscale1 / gm_all_q) * c_t0))
-
-        # B2: True SR 1-hit prompt counts * CR-Geom single-layer positive tail probability
+        # --- B2: Orthogonal missed-layer single-tail (NEVER double-counted with B3_1hit!) ---
         sr1h0_bins = sr_1h0_raw if use_raw else sr_1h0_red
         sr1h1_bins = sr_1h1_raw if use_raw else sr_1h1_red
         sum_2h_w = np.sum(cr_geom_2hit[:, cm_raw, wi, :, :, :, :], axis=(0, 1, 2))
         t2_cl = min(range(len(S1_T2_GRID)), key=lambda idx: abs(S1_T2_GRID[idx] - t1))
-        p_t0_2h = float(sum_2h_w[3, t2_cl]) / max(n_d_gm_dt_t0, 1.0)
-        p_t1_2h = float(sum_2h_w[4, t2_cl]) / max(n_d_gm_dt_t0, 1.0)
-
-        # Direct 1-hit rate in CR-Geom (with GENIE subtraction)
+        n_tail0_2h = float(sum_2h_w[3, t2_cl])
+        n_tail1_2h = float(sum_2h_w[4, t2_cl])
         oh_gm_p0 = float(np.sum(onehit_tens[:, cm_raw, 1, 0, wi, :, 0]))
         oh_gm_p1 = float(np.sum(onehit_tens[:, cm_raw, 1, 1, wi, :, 0]))
-        oh_gm_t0 = float(np.sum(onehit_tens[:, cm_raw, 1, 0, wi, :, 1 + ti1]))
-        oh_gm_t1 = float(np.sum(onehit_tens[:, cm_raw, 1, 1, wi, :, 1 + ti1]))
-        if ext_m is not None:
-            oh_gm_t0 += float(np.sum(onehit_tens[:, cm_raw, 1, 0, wi, :, 15]))
-            oh_gm_t1 += float(np.sum(onehit_tens[:, cm_raw, 1, 1, wi, :, 15]))
-        gs_g = _s1_s2_masks(genie_ev, use_raw, t2=t2, t1=t1, wmax=wmax, raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0)
-        g_1h0_t = float(np.sum(g_w[g_nom_mask & gm_all_mask & gs_g["s1_10"]]))
-        g_1h1_t = float(np.sum(g_w[g_nom_mask & gm_all_mask & gs_g["s1_11"]]))
-        gm_t0_mu = max(0.0, oh_gm_t0 - g_1h0_t)
-        gm_t1_mu = max(0.0, oh_gm_t1 - g_1h1_t)
-        # Use direct 1-hit rate when > 0, else fall back conservatively to 2-hit single-layer MIP tail rate
-        rate0 = max(gm_t0_mu / max(oh_gm_p0, 1.0) if oh_gm_p0 >= 20 else 0.0, p_t0_2h if oh_gm_p0 < 20 or gm_t0_mu == 0 else 0.0)
-        rate1 = max(gm_t1_mu / max(oh_gm_p1, 1.0) if oh_gm_p1 >= 20 else 0.0, p_t1_2h if oh_gm_p1 < 20 or gm_t1_mu == 0 else 0.0)
         n_sr_1h0 = float(np.sum(sr1h0_bins[rvn_mask]))
         n_sr_1h1 = float(np.sum(sr1h1_bins[rvn_mask]))
-        b2 = n_sr_1h0 * rate0 + n_sr_1h1 * rate1
-        b2_err = math.hypot(n_sr_1h0 * math.sqrt(max(gm_t0_mu, 1.0)) / max(oh_gm_p0, 1.0), n_sr_1h1 * math.sqrt(max(gm_t1_mu, 1.0)) / max(oh_gm_p1, 1.0))
-        b2_geom_pred = oh_gm_p0 * rate0 + oh_gm_p1 * rate1
+        b2_in = tbl.B2Input(
+            n_sr_1hit_prompt_0=n_sr_1h0,
+            n_sr_1hit_prompt_1=n_sr_1h1,
+            n_cr_1hit_prompt_0=oh_gm_p0,
+            n_cr_1hit_prompt_1=oh_gm_p1,
+            n_tail0_single=n_tail0_2h,
+            n_tail1_single=n_tail1_2h,
+            n_tail_denom=max(n_d_gm_dt_t0, 1.0),
+            kappa_1hit=1.0,
+            sigma_ln_kappa_1hit=0.30,
+            enabled=allow_1hit,
+        )
 
-        # B3 (non-double-counted data-driven CR-Geom excess above B1 + B2 + GENIE, scaled by N_SR / N_Geom!)
+        # --- B3_2hit & B3_1hit: Strictly SEPARATE channels (ZERO 1-hit/2-hit cancellation!) ---
+        gs_g = _s1_s2_masks(
+            genie_ev, use_raw, t2=t2, t1=t1, wmax=wmax, t_max=t_max,
+            raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0,
+        )
         if req_t0:
-            obs_g_2h = float(np.sum(cr_geom_s1_2hit[:, cm_var, wi, qci, ti2]))
+            obs_g_2h = float(np.sum(cr_geom_s1_2hit[:, :, tm_idx, cm_var, wi, qci, ti2]))
+            obs_g_2h_hith = float(np.sum(cr_geom_s1_2hit[:, 1, tm_idx, cm_var, wi, qci, ti2]))
         else:
-            obs_g_2h = float(np.sum(cr_geom_s1_2hit_not0[:, cm_var, wi, ti2]))
-        obs_g_1h = float(np.sum(cr_geom_s1_1hit[:, cm_var, wi, ti1]))
-        g_g_2h = float(np.sum(g_w[g_nom_mask & gm_all_mask & gs_g["s1_2"]]))
-        g_g_1h = g_1h0_t + g_1h1_t
-        ex_2h_g = max(0.0, obs_g_2h - b1_geom_pred - g_g_2h)
-        ex_1h_g = max(0.0, obs_g_1h - b2_geom_pred - g_g_1h)
-        sr_gm_ratio = n_d_sr_dt / max(n_d_gm_dt, 1.0)
-        b3 = (ex_2h_g + ex_1h_g) * sr_gm_ratio
-        b3_err = math.hypot(math.sqrt(max(obs_g_2h + obs_g_1h, 1.0)) * sr_gm_ratio, 0.25 * b3)
+            obs_g_2h = float(np.sum(cr_geom_s1_2hit_not0[:, tm_idx, cm_var, wi, ti2]))
+            obs_g_2h_hith = float(np.sum(cr_geom_s1_2hit[:, 1, tm_idx, cm_var, wi, qci, ti2]))
+        obs_g_1h = float(np.sum(cr_geom_s1_1hit[:, :, tm_idx, cm_var, wi, ti1]))
+        obs_g_1h_hith = float(np.sum(cr_geom_s1_1hit[:, 1, tm_idx, cm_var, wi, ti1]))
 
-        # Also FLUKA MC comparison yield
+        m_g_2h = g_nom_mask & gm_all_mask & gs_g["s1_2"]
+        m_g_1h = g_nom_mask & gm_all_mask & (gs_g["s1_10"] | gs_g["s1_11"])
+        g_g_2h = float(np.sum(g_w[m_g_2h]))
+        g_g_2h_sw2 = float(np.sum(g_w[m_g_2h] ** 2))
+        g_g_1h = float(np.sum(g_w[m_g_1h]))
+        g_g_1h_sw2 = float(np.sum(g_w[m_g_1h] ** 2))
+
+        m_g_2h_ht = g_nom_mask & gm_hith_mask & gs_g["s1_2"]
+        m_g_1h_ht = g_nom_mask & gm_hith_mask & (gs_g["s1_10"] | gs_g["s1_11"])
+        g_g_2h_ht = float(np.sum(g_w[m_g_2h_ht]))
+        g_g_2h_ht_sw2 = float(np.sum(g_w[m_g_2h_ht] ** 2))
+        g_g_1h_ht = float(np.sum(g_w[m_g_1h_ht]))
+        g_g_1h_ht_sw2 = float(np.sum(g_w[m_g_1h_ht] ** 2))
+
+        sr_gm_ratio = n_d_sr_dt / max(n_d_gm_dt, 1.0)
+        b3_2h_in = tbl.B3ChannelInput(
+            n_cr_obs=obs_g_2h,
+            mu_cr_genie=g_g_2h,
+            mu_cr_genie_sumw2=g_g_2h_sw2,
+            genie_rel_syst=0.15,
+            transfer=sr_gm_ratio,
+            sigma_ln_transfer=0.15,
+            enabled=allow_2hit,
+        )
+        b3_1h_in = tbl.B3ChannelInput(
+            n_cr_obs=obs_g_1h,
+            mu_cr_genie=g_g_1h,
+            mu_cr_genie_sumw2=g_g_1h_sw2,
+            genie_rel_syst=0.15,
+            transfer=sr_gm_ratio,
+            sigma_ln_transfer=0.15,
+            enabled=allow_1hit,
+        )
+
+        # --- B4: CR-EdgeVN grazing (exact Poisson UL even when n_edge_obs == 0!) ---
+        if np.any(m_edge_d):
+            dm_e = _s1_s2_masks(
+                data_small_ev, use_raw, t2=t2, t1=t1, wmax=wmax, t_max=t_max,
+                raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0,
+            )
+            e_sel = (dm_e["s1_2"] if allow_2hit else False) | ((dm_e["s1_10"] | dm_e["s1_11"]) if allow_1hit else False)
+            n_edge_s1_d = int(np.count_nonzero(m_edge_d & e_sel))
+        else:
+            n_edge_s1_d = 0
+        gm_e = _s1_s2_masks(
+            genie_ev, use_raw, t2=t2, t1=t1, wmax=wmax, t_max=t_max,
+            raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0,
+        )
+        ge_sel = (gm_e["s1_2"] if allow_2hit else False) | ((gm_e["s1_10"] | gm_e["s1_11"]) if allow_1hit else False)
+        m_edge_g_sel = m_edge_g & ge_sel
+        n_edge_s1_g = float(np.sum(g_w[m_edge_g_sel]))
+        n_edge_s1_g_sw2 = float(np.sum(g_w[m_edge_g_sel] ** 2))
+        b4_in = tbl.B4Input(
+            n_edge_obs=float(n_edge_s1_d),
+            mu_edge_genie=n_edge_s1_g,
+            mu_edge_genie_sumw2=n_edge_s1_g_sw2,
+            genie_rel_syst=0.15,
+            grazing_sr_za_bound=b4_grazing_sr_bound,
+            n_edge_denom=max(edge_za_mu, 1.0),
+            sigma_ln_transfer=0.35,
+            enabled=(allow_2hit or allow_1hit),
+        )
+
+        # --- B5: Unclipped SR Zone-A residual * NonColl accidental + direct Beam1 ---
+        b5_in, n_b1_zb = _build_b5_input(use_raw, t2, t1, wmax, q2hit_max, ext_m, req_t0, t_max)
+
+        # Evaluate full 6-component joint profile likelihood (CR-Geom All)
+        jres = tbl.evaluate_joint_background(
+            tbl.JointBkgInput(b1=b1_in, b2=b2_in, b3_2hit=b3_2h_in, b3_1hit=b3_1h_in, b4=b4_in, b5=b5_in)
+        )
+        # Orthogonal low-GENIE-contamination HiTheta B3 cross-check
+        jres_ht = tbl.evaluate_joint_background(
+            tbl.JointBkgInput(
+                b1=b1_in,
+                b2=b2_in,
+                b3_2hit=tbl.B3ChannelInput(
+                    n_cr_obs=obs_g_2h_hith, mu_cr_genie=g_g_2h_ht, mu_cr_genie_sumw2=g_g_2h_ht_sw2,
+                    genie_rel_syst=0.15, transfer=sr_hith_ratio, sigma_ln_transfer=0.20, enabled=allow_2hit,
+                ),
+                b3_1hit=tbl.B3ChannelInput(
+                    n_cr_obs=obs_g_1h_hith, mu_cr_genie=g_g_1h_ht, mu_cr_genie_sumw2=g_g_1h_ht_sw2,
+                    genie_rel_syst=0.15, transfer=sr_hith_ratio, sigma_ln_transfer=0.20, enabled=allow_1hit,
+                ),
+                b4=b4_in,
+                b5=b5_in,
+            ),
+            include_zero_genie=False,
+        )
+
+        # FLUKA MC comparison yield
         if len(f_runs_arr):
-            fm = _s1_s2_masks(fluka_ev, use_raw40=True, t2=t2, t1=t1, wmax=wmax, raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0)
-            f_sr_m = (fluka_ev["region"] == REG_KIN_SR) & fm["s1_zb"]
+            fm = _s1_s2_masks(
+                fluka_ev, use_raw40=True, t2=t2, t1=t1, wmax=wmax, t_max=t_max,
+                raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0,
+            )
+            f_sel = (fm["s1_2"] if allow_2hit else False) | ((fm["s1_10"] | fm["s1_11"]) if allow_1hit else False)
+            f_sr_m = (fluka_ev["region"] == REG_KIN_SR) & f_sel
             f_sr_tot = float(np.sum(f_w[f_sr_m]))
             f_sr_err = float(math.sqrt(np.sum(f_w[f_sr_m] ** 2)))
             f_sr_cnt = int(np.count_nonzero(f_sr_m))
         else:
             f_sr_tot, f_sr_err, f_sr_cnt = 0.0, 0.0, 0
 
-        # B4 from EdgeVN * Data grazing bound
-        if np.any(m_edge_d):
-            dm_e = _s1_s2_masks(data_small_ev, use_raw, t2=t2, t1=t1, wmax=wmax, raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0)
-            n_edge_s1_d = int(np.count_nonzero(m_edge_d & dm_e["s1_zb"]))
-        else:
-            n_edge_s1_d = 0
-        gm_e = _s1_s2_masks(genie_ev, use_raw, t2=t2, t1=t1, wmax=wmax, raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0)
-        n_edge_s1_g = float(np.sum(g_w[m_edge_g & gm_e["s1_zb"]]))
-        edge_mu_zb = max(0.0, float(n_edge_s1_d) - n_edge_s1_g)
-        b4 = b4_grazing_sr_bound * (edge_mu_zb / max(edge_za_mu, 1.0))
-        b4_err = b4_grazing_sr_bound * math.sqrt(max(float(n_edge_s1_d), 1.0)) / max(edge_za_mu, 1.0)
-
-        b5, b5_err, n_b1_zb = _compute_b5(use_raw, t2, t1, wmax, q2hit_max, ext_m, req_t0)
-
         # GENIE signal increment (Delta S in S1 ZoneB)
         m_g_sr = (genie_ev["region"] == REG_KIN_SR) & g_nom_mask
-        gm_sr = _s1_s2_masks(genie_ev, use_raw, t2=t2, t1=t1, wmax=wmax, raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0)
-        s_rec = float(np.sum(g_w[m_g_sr & (genie_ev["genie_class"] == 1) & gm_sr["s1_zb"] & (genie_ev["r_vn"] < rvn_max)]))
+        gm_sr = _s1_s2_masks(
+            genie_ev, use_raw, t2=t2, t1=t1, wmax=wmax, t_max=t_max,
+            raw40_ext_min=ext_m, q2hit_max=q2hit_max, require_intime_t0=req_t0,
+        )
+        g_sr_sel = (gm_sr["s1_2"] if allow_2hit else False) | ((gm_sr["s1_10"] | gm_sr["s1_11"]) if allow_1hit else False)
+        s_rec = float(np.sum(g_w[m_g_sr & (genie_ev["genie_class"] == 1) & g_sr_sel & (genie_ev["r_vn"] < rvn_max)]))
         s0_base = float(np.sum(g_w[m_g_sr & (genie_ev["genie_class"] == 1) & (gm_sr["n_act"] == 0) & (genie_ev["r_vn"] < rvn_max)]))
 
-        b_tot = b1 + b2 + b3 + b4 + b5
-        b_err = math.sqrt(var_b1 + b2_err ** 2 + b3_err ** 2 + b4_err ** 2 + b5_err ** 2)
+        comp = jres["components"]
+        comp_ht = jres_ht["components"]
+        b3_central = comp["B3_2hit"]["central_mle"] + comp["B3_1hit"]["central_mle"]
+        b3_err = math.hypot(comp["B3_2hit"]["err"], comp["B3_1hit"]["err"])
         return {
-            "b1": b1, "b1_err": math.sqrt(var_b1), "b1_geom_pred": b1_geom_pred,
-            "b2": b2, "b2_err": b2_err, "b2_geom_pred": b2_geom_pred,
-            "b3": b3, "b3_err": b3_err, "obs_g_2h": obs_g_2h, "obs_g_1h": obs_g_1h,
+            "b1": comp["B1"]["central_mle"], "b1_err": comp["B1"]["err"], "b1_ul90": comp["B1"]["UL90"],
+            "b1_geom_pred": jres["B1_CR"],
+            "b2": comp["B2"]["central_mle"], "b2_err": comp["B2"]["err"], "b2_ul90": comp["B2"]["UL90"],
+            "b2_geom_pred": jres["B2_CR"],
+            "b3": b3_central, "b3_err": b3_err,
+            "b3_2h_central": comp["B3_2hit"]["central_mle"], "b3_2h_ul90": comp["B3_2hit"]["UL90"],
+            "b3_1h_central": comp["B3_1hit"]["central_mle"], "b3_1h_ul90": comp["B3_1hit"]["UL90"],
+            "b3_2h_hith_ul90": comp_ht["B3_2hit"]["UL90"], "b3_1h_hith_ul90": comp_ht["B3_1hit"]["UL90"],
+            "obs_g_2h": obs_g_2h, "obs_g_1h": obs_g_1h,
             "b3_flk_all": f_sr_tot, "b3_flk_err": f_sr_err, "b3_flk_cnt": f_sr_cnt,
-            "b4": b4, "b4_err": b4_err, "n_edge_s1_d": n_edge_s1_d, "n_edge_s1_g": n_edge_s1_g,
-            "b5": b5, "b5_err": b5_err, "n_b1_zb": n_b1_zb,
-            "b_tot": b_tot, "b_err": b_err,
+            "b4": comp["B4"]["central_mle"], "b4_err": comp["B4"]["err"], "b4_ul90": comp["B4"]["UL90"],
+            "n_edge_s1_d": n_edge_s1_d, "n_edge_s1_g": n_edge_s1_g,
+            "b5": comp["B5"]["central_mle"], "b5_err": comp["B5"]["err"], "b5_ul90": comp["B5"]["UL90"],
+            "n_b1_zb": n_b1_zb,
+            "b_tot": jres["B_tot_central"], "b_err": jres["B_tot_err_sym"],
+            "b_tot_ul90": jres["B_tot_UL90"], "b_tot_ul95": jres["B_tot_UL95"],
+            "b_tot_cls90": jres["B_tot_CLs_UL90"],
+            "b_tot_zero_genie_ul90": jres["zero_genie"]["B_tot_UL90"],
+            "b_tot_hith_ul90": jres_ht["B_tot_UL90"],
             "s0_sig": s0_base, "s_rec": s_rec,
         }
 
     # Build t4_b3_b4_fluka_and_edge.tsv comparing allQ unfiltered vs |t0_down|<2.5 Q<200 & Q<180
     b3_b4_rows = []
-    for qm_label, qval, wmax, t2, t1, rt0 in [
-        ("allQ_not0", 1e9, 19.5, 2.2, 3.0, False),
-        ("allQ_intime", 1e9, 19.5, 2.2, 3.0, True),
-        ("allQ_intime_w12", 1e9, 12.0, 2.5, 3.5, True),
-        ("Qlt200_intime_w12", 200.0, 12.0, 2.2, 3.0, True),
-        ("Qlt200_intime_w12", 200.0, 12.0, 2.5, 3.0, True),
-        ("Qlt200_intime_w12", 200.0, 12.0, 3.0, 3.0, True),
-        ("Qlt180_intime_w12", 180.0, 12.0, 2.5, 3.0, True),
-        ("Qlt180_intime_w12", 180.0, 12.0, 3.0, 3.0, True),
-        ("Qlt150_intime_w12", 150.0, 12.0, 2.5, 3.0, True),
-        ("Qlt150_intime_w12", 150.0, 12.0, 3.0, 3.0, True),
+    for qm_label, qval, wmax, t2, t1, rt0, tmax_v in [
+        ("allQ_not0", 1e9, 19.5, 2.2, 3.0, False, 22.0),
+        ("allQ_intime", 1e9, 19.5, 2.2, 3.0, True, 22.0),
+        ("allQ_intime_w12", 1e9, 12.0, 2.5, 3.5, True, 18.0),
+        ("Qlt200_intime_w12", 200.0, 12.0, 2.2, 3.0, True, 18.0),
+        ("Qlt200_intime_w12", 200.0, 12.0, 2.5, 3.0, True, 18.0),
+        ("Qlt200_intime_w12", 200.0, 12.0, 3.0, 3.0, True, 18.0),
+        ("Qlt180_intime_w12", 180.0, 12.0, 2.5, 3.0, True, 18.0),
+        ("Qlt180_intime_w12", 180.0, 12.0, 3.0, 3.0, True, 18.0),
+        ("Qlt180_intime_w12_t4", 180.0, 12.0, 4.0, 3.0, True, 18.0),
+        ("Qlt150_intime_w12", 150.0, 12.0, 2.5, 3.0, True, 18.0),
+        ("Qlt150_intime_w12", 150.0, 12.0, 3.0, 3.0, True, 18.0),
     ]:
-        r = _eval_s1("red30", 0, wmax, t2, t1, 120.0, qval, None, rt0)
+        r = _eval_s1("red30", 0, wmax, t2, t1, 120.0, qval, None, rt0, t_max=tmax_v)
         b3_b4_rows.append({
             "regime": qm_label,
             "wmax_ns": wmax,
             "t2_ns": t2,
             "t1_ns": t1,
+            "t_max_ns": tmax_v,
             "q2hit_max_pC": qval if qval < 1e8 else "inf",
             "intime_t0_cut": rt0,
             "cr_geom_obs_2hit": int(round(r["obs_g_2h"])),
             "cr_geom_obs_1hit": int(round(r["obs_g_1h"])),
-            "cr_geom_b1_pred": round(r["b1_geom_pred"], 2),
-            "b3_data_driven_sr": round(r["b3"], 2),
-            "b3_data_err": round(r["b3_err"], 2),
+            "cr_geom_b1_pred": round(r["b1_geom_pred"], 3),
+            "b3_data_driven_sr": round(r["b3"], 3),
+            "b3_data_err": round(r["b3_err"], 3),
+            "b3_2hit_ul90": round(r["b3_2h_ul90"], 3),
+            "b3_1hit_ul90": round(r["b3_1h_ul90"], 3),
+            "b3_1hit_hith_ul90": round(r["b3_1h_hith_ul90"], 3),
             "fluka_sr_s1_cnt": r["b3_flk_cnt"],
             "fluka_sr_s1_yield": round(r["b3_flk_all"], 1),
             "fluka_sr_s1_err": round(r["b3_flk_err"], 1),
             "edge_vn_zoneA_mu": round(edge_za_mu, 1),
             "edge_vn_obs_zb": r["n_edge_s1_d"],
             "edge_vn_genie_zb": round(r["n_edge_s1_g"], 2),
-            "b4_pred_335p9fb": round(r["b4"], 2),
-            "b4_err": round(r["b4_err"], 2),
+            "b4_pred_335p9fb": round(r["b4"], 3),
+            "b4_err": round(r["b4_err"], 3),
+            "b4_ul90": round(r["b4_ul90"], 4),
+            "b_tot_ul90": round(r["b_tot_ul90"], 3),
         })
-    write_tsv(OUT_DIR / "t4_b3_b4_fluka_and_edge.tsv", b3_b4_rows)
+    write_tsv(out_dir / "t4_b3_b4_fluka_and_edge.tsv", b3_b4_rows)
 
-    # Full S1 & S2 background budget scan
-    budget_rows = []
+    def _pack_budget_row(
+        strategy: str,
+        charge_mode: str,
+        wmax: float,
+        q2hit_max: float,
+        rvn: float,
+        p1: float,
+        p2: float,
+        p3: float,
+        r: dict[str, Any],
+    ) -> dict[str, Any]:
+        s_tot_root = math.sqrt(max(r["s0_sig"] + r["s_rec"], 1.0))
+        return {
+            "strategy": strategy,
+            "charge_mode": charge_mode,
+            "wmax_ns": wmax,
+            "q2hit_max_pC": q2hit_max if q2hit_max < 1e8 else "inf",
+            "rvn_cut_mm": rvn,
+            "param1": p1,
+            "param2": p2,
+            "param3": p3,
+            "B1_stoch_2hit": round(r["b1"], 4), "B1_err": round(r["b1_err"], 4), "B1_UL90": round(r["b1_ul90"], 4),
+            "B2_1hit_miss": round(r["b2"], 4), "B2_err": round(r["b2_err"], 4), "B2_UL90": round(r["b2_ul90"], 4),
+            "B3_backscatter": round(r["b3"], 4), "B3_err": round(r["b3_err"], 4),
+            "B3_2hit_UL90": round(r["b3_2h_ul90"], 4), "B3_1hit_UL90": round(r["b3_1h_ul90"], 4),
+            "B3_1hit_hith_UL90": round(r["b3_1h_hith_ul90"], 4),
+            "B4_grazing": round(r["b4"], 4), "B4_err": round(r["b4_err"], 4), "B4_UL90": round(r["b4_ul90"], 4),
+            "B5_accidental": round(r["b5"], 4), "B5_err": round(r["b5_err"], 4), "B5_UL90": round(r["b5_ul90"], 4),
+            "B_tot": round(r["b_tot"], 4), "B_err": round(r["b_err"], 4),
+            "B_tot_UL90": round(r["b_tot_ul90"], 4), "B_tot_UL95": round(r["b_tot_ul95"], 4),
+            "B_tot_CLs_UL90": round(r["b_tot_cls90"], 4),
+            "B_tot_zero_genie_UL90": round(r["b_tot_zero_genie_ul90"], 4),
+            "B_tot_hith_UL90": round(r["b_tot_hith_ul90"], 4),
+            "S_recovered_335p9fb": round(r["s_rec"], 2),
+            "S_rec": round(r["s_rec"], 2),
+            "B_over_Srec_pct": round(100.0 * r["b_tot"] / max(r["s_rec"], 1e-3), 2),
+            "B_UL90_over_Srec_pct": round(100.0 * r["b_tot_ul90"] / max(r["s_rec"], 1e-3), 2),
+            "B_over_sqrtS": round(r["b_tot"] / s_tot_root, 3),
+        }
+
+    # Full S1 & S2 background budget scan (exact t_max = 18.0 ns, zero bin-slicing leakage!)
+    budget_rows: list[dict[str, Any]] = []
     for qval, qlabel in [(1e9, "allQ"), (200.0, "Qlt200"), (180.0, "Qlt180"), (150.0, "Qlt150")]:
-        for wmax in (12.0, 19.5) if qval < 1e8 else S1_WMAX_GRID:
+        for wmax in (10.0, 12.0, 19.5) if qval < 1e8 else S1_WMAX_GRID:
             for t2 in S1_T2_GRID:
                 for t1 in (2.5, 3.0, 3.5, 4.0) if qval < 1e8 else S1_T1_GRID:
-                    if t1 < t2:
+                    if t1 < t2 and t2 < 4.0:
                         continue
-                    if wmax not in (12.0, 19.5) and not (t2 in (2.2, 2.5, 3.0) and t1 in (3.0, 3.5, 4.0)):
+                    if wmax not in (12.0, 19.5) and not (t2 in (2.5, 3.0, 4.0) and t1 in (3.0, 3.5, 4.0)):
                         continue
-                    r = _eval_s1(f"red30_{qlabel}", 0, wmax, t2, t1, 120.0, qval, None, True)
-                    s_tot_root = math.sqrt(max(r["s0_sig"] + r["s_rec"], 1.0))
-                    budget_rows.append({
-                        "strategy": "S1", "charge_mode": f"red30_{qlabel}", "wmax_ns": wmax,
-                        "q2hit_max_pC": qval if qval < 1e8 else "inf", "rvn_cut_mm": 120.0,
-                        "param1": t2, "param2": t1, "param3": 22.0,
-                        "B1_stoch_2hit": round(r["b1"], 3), "B1_err": round(r["b1_err"], 3),
-                        "B2_1hit_miss": round(r["b2"], 3), "B2_err": round(r["b2_err"], 3),
-                        "B3_backscatter": round(r["b3"], 3), "B3_err": round(r["b3_err"], 3),
-                        "B4_grazing": round(r["b4"], 3), "B4_err": round(r["b4_err"], 3),
-                        "B5_accidental": round(r["b5"], 3), "B5_err": round(r["b5_err"], 3),
-                        "B_tot": round(r["b_tot"], 3), "B_err": round(r["b_err"], 3),
-                        "S_recovered_335p9fb": round(r["s_rec"], 2),
-                        "B_over_Srec_pct": round(100.0 * r["b_tot"] / max(r["s_rec"], 1e-3), 2),
-                        "B_over_sqrtS": round(r["b_tot"] / s_tot_root, 3),
-                    })
-    # Add unfiltered no-t0 baseline & rvn115 / rvn110 / raw40_ext / 1-hit-only benchmarks
-    for cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0 in [
-        ("red30_unfiltered_not0", 0, 19.5, 2.2, 3.0, 120.0, 1e9, None, False),
-        ("raw40_ext_Qlt200", 2, 12.0, 2.5, 3.0, 120.0, 200.0, 32.0, True),
-        ("raw40_ext_Qlt180", 2, 12.0, 3.0, 3.0, 120.0, 180.0, 32.0, True),
-        ("red30_Qlt200_rvn115", 0, 12.0, 2.5, 3.0, 115.0, 200.0, None, True),
-        ("red30_1hit_only", 0, 12.0, 22.0, 3.0, 120.0, 0.0, None, True),
-    ]:
-        if t2 == 22.0:
-            # Pure 1-hit only benchmark (no 2-hit events accepted in Zone B)
-            r_ref = _eval_s1("red30_1hit", 0, 12.0, 3.5, 3.0, 120.0, 150.0, None, True)
-            gm_sr = _s1_s2_masks(genie_ev, False, t2=22.0, t1=3.0, wmax=12.0, require_intime_t0=True)
-            s_1h = float(np.sum(g_w[(genie_ev["region"] == REG_KIN_SR) & g_nom_mask & (genie_ev["genie_class"] == 1) & (gm_sr["s1_10"] | gm_sr["s1_11"])]))
-            g_gm_1h = float(np.sum(g_w[gm_all_mask & g_nom_mask & (gm_sr["s1_10"] | gm_sr["s1_11"])]))
-            obs_gm_1h_w12 = float(np.sum(cr_geom_s1_1hit[:, 0, S1_WMAX_GRID.index(12.0), S1_T1_GRID.index(3.0)]))
-            sr_gm_r = n_d_sr_dt / max(n_d_gm_dt, 1.0)
-            s_tot_root = math.sqrt(max(r_ref["s0_sig"] + s_1h, 1.0))
-            b3_1h = max(0.0, obs_gm_1h_w12 - r_ref["b2_geom_pred"] - g_gm_1h) * sr_gm_r
-            b3_1h_err = math.hypot(math.sqrt(max(obs_gm_1h_w12, 1.0)) * sr_gm_r, 0.25 * b3_1h)
-            b_tot_1h = r_ref["b2"] + b3_1h + r_ref["b5"]
-            b_err_1h = math.sqrt(r_ref["b2_err"] ** 2 + b3_1h_err ** 2 + r_ref["b4_err"] ** 2 + r_ref["b5_err"] ** 2)
-            budget_rows.append({
-                "strategy": "S1", "charge_mode": cname, "wmax_ns": 12.0, "q2hit_max_pC": 0.0,
-                "rvn_cut_mm": 120.0, "param1": 22.0, "param2": 3.0, "param3": 22.0,
-                "B1_stoch_2hit": 0.0, "B1_err": 0.0,
-                "B2_1hit_miss": round(r_ref["b2"], 3), "B2_err": round(r_ref["b2_err"], 3),
-                "B3_backscatter": round(b3_1h, 3), "B3_err": round(b3_1h_err, 3),
-                "B4_grazing": 0.0, "B4_err": round(r_ref["b4_err"], 3),
-                "B5_accidental": round(r_ref["b5"], 3), "B5_err": round(r_ref["b5_err"], 3),
-                "B_tot": round(b_tot_1h, 3), "B_err": round(b_err_1h, 3),
-                "S_recovered_335p9fb": round(s_1h, 2),
-                "B_over_Srec_pct": round(100.0 * b_tot_1h / max(s_1h, 1e-3), 2),
-                "B_over_sqrtS": round(b_tot_1h / s_tot_root, 3),
-            })
-        else:
-            r = _eval_s1(cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0)
-            s_tot_root = math.sqrt(max(r["s0_sig"] + r["s_rec"], 1.0))
-            budget_rows.append({
-                "strategy": "S1", "charge_mode": cname, "wmax_ns": wmax, "q2hit_max_pC": qv if qv < 1e8 else "inf",
-                "rvn_cut_mm": rvn, "param1": t2, "param2": t1, "param3": 22.0,
-                "B1_stoch_2hit": round(r["b1"], 3), "B1_err": round(r["b1_err"], 3),
-                "B2_1hit_miss": round(r["b2"], 3), "B2_err": round(r["b2_err"], 3),
-                "B3_backscatter": round(r["b3"], 3), "B3_err": round(r["b3_err"], 3),
-                "B4_grazing": round(r["b4"], 3), "B4_err": round(r["b4_err"], 3),
-                "B5_accidental": round(r["b5"], 3), "B5_err": round(r["b5_err"], 3),
-                "B_tot": round(r["b_tot"], 3), "B_err": round(r["b_err"], 3),
-                "S_recovered_335p9fb": round(r["s_rec"], 2),
-                "B_over_Srec_pct": round(100.0 * r["b_tot"] / max(r["s_rec"], 1e-3), 2),
-                "B_over_sqrtS": round(r["b_tot"] / s_tot_root, 3),
-            })
+                    r = _eval_s1(f"red30_{qlabel}", 0, wmax, t2, t1, 120.0, qval, None, True, t_max=18.0)
+                    budget_rows.append(
+                        _pack_budget_row("S1", f"red30_{qlabel}", wmax, qval, 120.0, t2, t1, 18.0, r)
+                    )
 
-    # S2 threshold scan rows (both allQ and Q<200)
+    # Add unfiltered no-t0 baseline & rvn115 / raw40_ext / 1-hit-only benchmarks
+    for cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0, tm_v, a2h, a1h in [
+        ("red30_unfiltered_not0", 0, 19.5, 2.2, 3.0, 120.0, 1e9, None, False, 22.0, True, True),
+        ("raw40_ext_Qlt200", 2, 12.0, 2.5, 3.0, 120.0, 200.0, 32.0, True, 18.0, True, True),
+        ("raw40_ext_Qlt180", 2, 12.0, 3.0, 3.0, 120.0, 180.0, 32.0, True, 18.0, True, True),
+        ("red30_Qlt200_rvn115", 0, 12.0, 2.5, 3.0, 115.0, 200.0, None, True, 18.0, True, True),
+        ("red30_1hit_only", 0, 12.0, 4.0, 3.0, 120.0, 0.0, None, True, 18.0, False, True),
+        ("red30_1hit_only_t4_w10", 0, 10.0, 4.0, 4.0, 120.0, 0.0, None, True, 18.0, False, True),
+    ]:
+        r = _eval_s1(cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0, t_max=tm_v, allow_2hit=a2h, allow_1hit=a1h)
+        budget_rows.append(
+            _pack_budget_row("S1", cname, wmax, qv, rvn, t2 if a2h else tm_v, t1, tm_v, r)
+        )
+
+    # S2 threshold scan rows (exact unclipped joint likelihood, both allQ and Q<200)
     m_g_sr = (genie_ev["region"] == REG_KIN_SR) & g_nom_mask
     for q_idx_s2, q_s2, q_lab_s2 in [(0, 1e9, "allQ"), (1, 200.0, "Qlt200")]:
         for dchi2_c in S2_DCHI2_GRID:
@@ -1615,43 +1890,79 @@ def main() -> None:
                         continue
                     t2_eff = min(S1_T2_GRID, key=lambda t: abs(t - max(1.5, 0.56 * z2_c)))
                     t1_eff = min(S1_T1_GRID, key=lambda t: abs(t - max(2.0, 0.55 * z1_c)))
-                    res_p = _eval_s1(f"s2_{q_lab_s2}", 0, 19.5, t2_eff, t1_eff, 120.0, q_s2, None, True)
-                    # B2 from S2 pull rate
-                    zi1 = S2_Z1_GRID.index(z1_c)
-                    oh_p0 = float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0]))
-                    oh_p1 = float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 0]))
-                    oh_t0 = float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 1 + zi1]))
-                    oh_t1 = float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 1 + zi1]))
-                    r0_s2 = oh_t0 / max(oh_p0, 1.0)
-                    r1_s2 = oh_t1 / max(oh_p1, 1.0)
-                    b2_s2 = float(np.sum(sr_1h0_red)) * r0_s2 + float(np.sum(sr_1h1_red)) * r1_s2
-                    b2_s2_err = math.hypot(float(np.sum(sr_1h0_red)) * math.sqrt(max(oh_t0, 1.0)) / max(oh_p0, 1.0), float(np.sum(sr_1h1_red)) * math.sqrt(max(oh_t1, 1.0)) / max(oh_p1, 1.0))
-                    # B3 from cr_geom_s2_2hit
-                    di, zi2 = S2_DCHI2_GRID.index(dchi2_c), S2_Z2_GRID.index(z2_c)
+                    res_p = _eval_s1(f"s2_{q_lab_s2}", 0, 19.5, t2_eff, t1_eff, 120.0, q_s2, None, True, t_max=18.0)
+                    di, zi2, zi1 = S2_DCHI2_GRID.index(dchi2_c), S2_Z2_GRID.index(z2_c), S2_Z1_GRID.index(z1_c)
                     obs_g_s2_2h = float(np.sum(cr_geom_s2_2hit[:, 0, di, zi2, q_idx_s2]))
-                    gs_s2 = _s1_s2_masks(genie_ev, False, dchi2_min=dchi2_c, z2_min=z2_c, z1_mip=z1_c, z1_nonmip=max(4.0, z1_c - 1.0), q2hit_max=q_s2, require_intime_t0=True)
-                    g_g_s2_2h = float(np.sum(g_w[g_nom_mask & gm_all_mask & gs_s2["s2_2"]]))
-                    b3_s2 = max(0.0, obs_g_s2_2h - res_p["b1_geom_pred"] - g_g_s2_2h) * (n_d_sr_dt / max(n_d_gm_dt, 1.0))
-                    b3_s2_err = math.hypot(math.sqrt(max(obs_g_s2_2h, 1.0)) * (n_d_sr_dt / max(n_d_gm_dt, 1.0)), 0.25 * b3_s2)
+                    obs_g_s2_1h = float(np.sum(cr_geom_s2_1hit[:, 0, zi1]))
+                    gs_s2 = _s1_s2_masks(
+                        genie_ev, False, dchi2_min=dchi2_c, z2_min=z2_c, z1_mip=z1_c,
+                        z1_nonmip=max(4.0, z1_c - 1.0), q2hit_max=q_s2, t_max=18.0, require_intime_t0=True,
+                    )
+                    m_g_s2_2h = g_nom_mask & gm_all_mask & gs_s2["s2_2"]
+                    m_g_s2_1h = g_nom_mask & gm_all_mask & (gs_s2["s2_10"] | gs_s2["s2_11"])
+                    sr_gm_ratio = n_d_sr_dt / max(n_d_gm_dt, 1.0)
+                    b5_s2_in, _ = _build_b5_input(False, t2_eff, t1_eff, 19.5, q_s2, None, True, t_max=18.0)
+                    j_s2 = tbl.evaluate_joint_background(
+                        tbl.JointBkgInput(
+                            b1=tbl.B1Input(enabled=False),
+                            b2=tbl.B2Input(
+                                n_sr_1hit_prompt_0=float(np.sum(sr_1h0_red)),
+                                n_sr_1hit_prompt_1=float(np.sum(sr_1h1_red)),
+                                n_cr_1hit_prompt_0=float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0])),
+                                n_cr_1hit_prompt_1=float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 0])),
+                                n_tail0_single=float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 1 + zi1])),
+                                n_tail1_single=float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 1 + zi1])),
+                                n_tail_denom=max(float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0])), 1.0),
+                                enabled=True,
+                            ),
+                            b3_2hit=tbl.B3ChannelInput(
+                                n_cr_obs=obs_g_s2_2h, mu_cr_genie=float(np.sum(g_w[m_g_s2_2h])),
+                                mu_cr_genie_sumw2=float(np.sum(g_w[m_g_s2_2h] ** 2)),
+                                genie_rel_syst=0.15, transfer=sr_gm_ratio, sigma_ln_transfer=0.15, enabled=True,
+                            ),
+                            b3_1hit=tbl.B3ChannelInput(
+                                n_cr_obs=obs_g_s2_1h, mu_cr_genie=float(np.sum(g_w[m_g_s2_1h])),
+                                mu_cr_genie_sumw2=float(np.sum(g_w[m_g_s2_1h] ** 2)),
+                                genie_rel_syst=0.15, transfer=sr_gm_ratio, sigma_ln_transfer=0.15, enabled=True,
+                            ),
+                            b4=tbl.B4Input(
+                                n_edge_obs=float(res_p["n_edge_s1_d"]), mu_edge_genie=res_p["n_edge_s1_g"],
+                                grazing_sr_za_bound=b4_grazing_sr_bound, n_edge_denom=max(edge_za_mu, 1.0),
+                                sigma_ln_transfer=0.35, enabled=True,
+                            ),
+                            b5=b5_s2_in,
+                        )
+                    )
                     s_rec_s2 = float(np.sum(g_w[m_g_sr & (genie_ev["genie_class"] == 1) & gs_s2["s2_zb"]]))
-                    b_tot_s2 = res_p["b1"] + b2_s2 + b3_s2 + res_p["b4"] + res_p["b5"]
-                    b_err_s2 = math.sqrt(res_p["b1_err"] ** 2 + b2_s2_err ** 2 + b3_s2_err ** 2 + res_p["b4_err"] ** 2 + res_p["b5_err"] ** 2)
-                    s_tot_root = math.sqrt(max(res_p["s0_sig"] + s_rec_s2, 1.0))
-                    budget_rows.append({
-                        "strategy": "S2", "charge_mode": f"red30_{q_lab_s2}", "wmax_ns": 19.5,
-                        "q2hit_max_pC": q_s2 if q_s2 < 1e8 else "inf", "rvn_cut_mm": 120.0,
-                        "param1": dchi2_c, "param2": z2_c, "param3": z1_c,
-                        "B1_stoch_2hit": round(res_p["b1"], 3), "B1_err": round(res_p["b1_err"], 3),
-                        "B2_1hit_miss": round(b2_s2, 3), "B2_err": round(b2_s2_err, 3),
-                        "B3_backscatter": round(b3_s2, 3), "B3_err": round(b3_s2_err, 3),
-                        "B4_grazing": round(res_p["b4"], 3), "B4_err": round(res_p["b4_err"], 3),
-                        "B5_accidental": round(res_p["b5"], 3), "B5_err": round(res_p["b5_err"], 3),
-                        "B_tot": round(b_tot_s2, 3), "B_err": round(b_err_s2, 3),
-                        "S_recovered_335p9fb": round(s_rec_s2, 2),
-                        "B_over_Srec_pct": round(100.0 * b_tot_s2 / max(s_rec_s2, 1e-3), 2),
-                        "B_over_sqrtS": round(b_tot_s2 / s_tot_root, 3),
-                    })
-    write_tsv(OUT_DIR / "t4_background_budget_scan.tsv", budget_rows)
+                    c2 = j_s2["components"]
+                    r_s2 = {
+                        "b1": res_p["b1"], "b1_err": res_p["b1_err"], "b1_ul90": res_p["b1_ul90"],
+                        "b2": c2["B2"]["central_mle"], "b2_err": c2["B2"]["err"], "b2_ul90": c2["B2"]["UL90"],
+                        "b3": c2["B3_2hit"]["central_mle"] + c2["B3_1hit"]["central_mle"],
+                        "b3_err": math.hypot(c2["B3_2hit"]["err"], c2["B3_1hit"]["err"]),
+                        "b3_2h_ul90": c2["B3_2hit"]["UL90"], "b3_1h_ul90": c2["B3_1hit"]["UL90"],
+                        "b3_1h_hith_ul90": res_p["b3_1h_hith_ul90"],
+                        "b4": c2["B4"]["central_mle"], "b4_err": c2["B4"]["err"], "b4_ul90": c2["B4"]["UL90"],
+                        "b5": c2["B5"]["central_mle"], "b5_err": c2["B5"]["err"], "b5_ul90": c2["B5"]["UL90"],
+                        "b_tot": j_s2["B_tot_central"] + res_p["b1"],
+                        "b_err": math.hypot(j_s2["B_tot_err_sym"], res_p["b1_err"]),
+                        "b_tot_ul90": max(j_s2["B_tot_UL90"], res_p["b1_ul90"]),
+                        "b_tot_ul95": j_s2["B_tot_UL95"],
+                        "b_tot_cls90": j_s2["B_tot_CLs_UL90"],
+                        "b_tot_zero_genie_ul90": j_s2["zero_genie"]["B_tot_UL90"],
+                        "b_tot_hith_ul90": res_p["b_tot_hith_ul90"],
+                        "s0_sig": res_p["s0_sig"], "s_rec": s_rec_s2,
+                    }
+                    budget_rows.append(
+                        _pack_budget_row("S2", f"red30_{q_lab_s2}", 19.5, q_s2, 120.0, dchi2_c, z2_c, z1_c, r_s2)
+                    )
+    write_tsv(out_dir / "t4_background_budget_scan.tsv", budget_rows)
+
+    # Zero-Added-Muon-Background Pareto Frontier (gating strictly on B_tot_UL90, never clipped central!)
+    frontier_0p10 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=0.10)
+    frontier_0p50 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=0.50)
+    frontier_1p00 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=1.00)
+    write_tsv(out_dir / "t4_zero_muon_frontier.tsv", frontier_0p10["pareto_frontier"])
 
     # =========================================================================
     # 8. Period-by-Period Background Stability Audit (2022-2026)
@@ -1659,7 +1970,7 @@ def main() -> None:
     period_rows = []
     wi_12 = S1_WMAX_GRID.index(12.0)
     ti2_25 = S1_T2_GRID.index(2.5)
-    bm_clean = _eval_s1("red30_Qlt200", 0, 12.0, 2.5, 3.0, 120.0, 200.0, None, True)
+    bm_clean = _eval_s1("red30_Qlt200", 0, 12.0, 2.5, 3.0, 120.0, 200.0, None, True, t_max=18.0)
     b1_rate_global = bm_clean["b1"] / max(n_d_sr_u_t0, 1.0)
     b3_rate_global = bm_clean["b3"] / max(n_d_sr_dt, 1.0)
 
@@ -1697,7 +2008,7 @@ def main() -> None:
             "B1_est": round(b1_p, 3), "B3_est": round(b3_p, 3), "B245_est": round(b245_p, 3),
             "B_tot_est": round(b_tot_p, 3), "B_tot_per_fb": round(b_tot_p / max(lumi, 1e-6), 4),
         })
-    write_tsv(OUT_DIR / "t4_period_stability.tsv", period_rows)
+    write_tsv(out_dir / "t4_period_stability.tsv", period_rows)
 
     def _find_row(**kw):
         for r in budget_rows:
@@ -1720,8 +2031,19 @@ def main() -> None:
         "lumi_total_fb": round(lumi_total, 4),
         "load_time_s": round(load_s, 2),
         "total_wall_s": round(time.perf_counter() - t_start, 2),
+        "b1_odds_ratio_kappa": {
+            "kappa_nom": round(b1_kappa_nom, 4),
+            "sigma_ln_kappa": round(b1_sigma_ln_kappa, 4),
+            "controls": kappa_audit,
+        },
         "c_t0_by_t2": {str(k): round(v, 4) for k, v in sorted(c_t0_by_t2.items())},
         "edge_vn_2026_vetogm": {"n_checked": vgm_edge_n26, "n_tagged_ge40": vgm_edge_tagged40},
+        "zero_muon_frontier": {
+            "standard": "Gate on joint Poisson profile-likelihood B_tot_UL90 (never clipped central B_tot)",
+            "budget_0p10": frontier_0p10,
+            "budget_0p50": frontier_0p50,
+            "budget_1p00": frontier_1p00,
+        },
         "benchmarks": {
             "S1_unfiltered_allQ_2p2_3p0_w19p5": bench_unfilt,
             "S1_mip_clean_2p5_3p0_w12_Qlt200": bench_mip200,
@@ -1734,7 +2056,7 @@ def main() -> None:
             for (tneg, r0, e0, r1, e1) in r_neg_list
         ],
     }
-    (OUT_DIR / "t4_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out_dir / "t4_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     # =========================================================================
     # 9. Generate 6 Diagnostic Plots in workbook/stage215_timing_t4/
@@ -1771,7 +2093,7 @@ def main() -> None:
     ax2.grid(alpha=0.25)
     fig.suptitle("Stage T4: Zero-Covariance Disjoint 4-Station (u0, u1) Independence", fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(OUT_DIR / "fig1_u0_u1_independence_and_cov.png", dpi=150)
+    fig.savefig(out_dir / "fig1_u0_u1_independence_and_cov.png", dpi=150)
     plt.close(fig)
 
     # Fig 2: ABCD closure in CR-Geom MIP Q<200, HiTheta, Negative SR, & 1-hit validation
@@ -1815,7 +2137,7 @@ def main() -> None:
     ax2.grid(alpha=0.25)
     fig.suptitle("Stage T4: Weighted Orthogonal Sideband ABCD & 1-Hit Closure Validation", fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(OUT_DIR / "fig2_abcd_closure_cr_geom_and_neg_sr.png", dpi=150)
+    fig.savefig(out_dir / "fig2_abcd_closure_cr_geom_and_neg_sr.png", dpi=150)
     plt.close(fig)
 
     # Fig 3: Era-corrected SR radial 1-hit miss rate + Data B3 vs FLUKA suppression across Q cuts
@@ -1858,7 +2180,7 @@ def main() -> None:
     ax2.grid(alpha=0.25)
     fig.suptitle("Stage T4: Era-Consistent Single-Layer Miss (B2) & Shower Suppression (B3)", fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(OUT_DIR / "fig3_single_layer_miss_and_edge_vn.png", dpi=150)
+    fig.savefig(out_dir / "fig3_single_layer_miss_and_edge_vn.png", dpi=150)
     plt.close(fig)
 
     # Fig 4: Width & Hi-Q (>200 pC) vs Width < 12 ns spectra in CR-Geom
@@ -1895,7 +2217,7 @@ def main() -> None:
     ax2.grid(alpha=0.25)
     fig.suptitle("Stage T4: Waveform Width Discrimination & High-Q Shower Tail (B3)", fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(OUT_DIR / "fig4_width_and_backscatter_b3.png", dpi=150)
+    fig.savefig(out_dir / "fig4_width_and_backscatter_b3.png", dpi=150)
     plt.close(fig)
 
     # Fig 5: 5-mechanism background budget vs S1 threshold (MIP Q<200 & Q<180 vs All-Q)
@@ -1930,7 +2252,7 @@ def main() -> None:
     ax2.grid(alpha=0.25)
     fig.suptitle("Stage T4: 5-Mechanism Background Budget & H4 Regime Comparison (335.92 fb^-1)", fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(OUT_DIR / "fig5_five_component_bkg_vs_threshold.png", dpi=150)
+    fig.savefig(out_dir / "fig5_five_component_bkg_vs_threshold.png", dpi=150)
     plt.close(fig)
 
     # Fig 6: Period-by-period stability across all 7 eras
@@ -1956,12 +2278,17 @@ def main() -> None:
     ax2.grid(alpha=0.25)
     fig.suptitle("Stage T4: Multi-Year Background Stability Audit (2022-2026, 335.92 fb^-1)", fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(OUT_DIR / "fig6_run3_period_bkg_stability.png", dpi=150)
+    fig.savefig(out_dir / "fig6_run3_period_bkg_stability.png", dpi=150)
     plt.close(fig)
 
-    print(f"[T4] Finished in {time.perf_counter() - t_start:.2f}s. Results in {OUT_DIR}")
+    print(f"[T4] Finished in {time.perf_counter() - t_start:.2f}s. Results in {out_dir}")
     for k_b, v_b in summary["benchmarks"].items():
-        print(f"  {k_b:34s}: B_tot={v_b['B_tot']:.2f} +- {v_b['B_err']:.2f} (B1={v_b['B1_stoch_2hit']:.2f}, B2={v_b['B2_1hit_miss']:.2f}, B3={v_b['B3_backscatter']:.2f}, B4={v_b['B4_grazing']:.2f}, B5={v_b['B5_accidental']:.2f}) | S_rec={v_b['S_recovered_335p9fb']:.2f} ({v_b['B_over_Srec_pct']:.1f}%)")
+        print(
+            f"  {k_b:34s}: B_tot={v_b['B_tot']:.2f} +- {v_b['B_err']:.2f} "
+            f"[UL90={v_b['B_tot_UL90']:.2f}, UL95={v_b['B_tot_UL95']:.2f}, 0G_UL90={v_b['B_tot_zero_genie_UL90']:.2f}] "
+            f"(B1={v_b['B1_stoch_2hit']:.2f}, B2={v_b['B2_1hit_miss']:.2f}, B3={v_b['B3_backscatter']:.2f}, "
+            f"B4={v_b['B4_grazing']:.2f}, B5={v_b['B5_accidental']:.2f}) | S_rec={v_b['S_recovered_335p9fb']:.2f}"
+        )
 
 
 if __name__ == "__main__":
