@@ -59,6 +59,18 @@ G4_CAT_NAMES = {
     10: "other",
 }
 
+PROV_NAMES = {0: "linked", 1: "inferred", 2: "unmatched"}
+
+G4_STRAT_SPECS = [
+    ("SR_preVetoNu", "eff_sr", "eff_vn_sr", "n_sr"),
+    ("S0_red30", "eff_s0_red", "eff_vn_s0_red", "n_s0_red"),
+    ("S0_raw40", "eff_s0_raw", "eff_vn_s0_raw", "n_s0_raw"),
+    ("S1_timing", "eff_s1_red", "eff_vn_s1_red", "n_s1_red"),
+    ("S2_pull_chi2", "eff_s2_red", "eff_vn_s2_red", "n_s2_red"),
+    ("S1_raw40_timing", "eff_s1_raw", "eff_vn_s1_raw", "n_s1_raw"),
+    ("S1_raw40_ext", "eff_s1_raw_ext", "eff_vn_s1_raw_ext", "n_s1_raw_ext"),
+]
+
 DOWN_CH_NAMES = ["Veto10", "Veto11", "Veto20", "Veto21", "Timing01", "Timing23", "Preshower0", "Preshower1"]
 
 # Exact 10 ab^-1 (10,000 fb^-1) GENIE triplets matching run_MC_truth.sh + run3_timing_manifest tags
@@ -306,18 +318,34 @@ def evaluate_selection_masks(
     vn_sig = ev["vn_sigma"].astype(np.float64)
     sig_t0 = ev["sigma_t0_down"].astype(np.float64)
 
+    raw_finite = np.isfinite(q_raw)
     if use_raw40:
-        act = q_raw >= 40.0
+        za = raw_finite & (q_raw < 40.0)
     else:
-        # Match framework reduced_charge (<30 pC) with raw<40 fallback if reduced invalid
-        act = np.where(q_red >= 0.0, q_red >= 30.0, q_raw >= 40.0)
+        # Unified reduced-charge validity state machine (board #12 / TimingBlindingGuard parity):
+        #   - !isfinite(q_raw) -> za = False (fail-closed)
+        #   - AuxMissingKey sentinel q_red <= -50000.0 (-99999.0) -> za = False (fail-closed)
+        #   - invalid/sentinel/exact-zero-high-raw q_red -> fallback raw_finite & (q_raw < 40.0)
+        #   - small negative baseline noise [-5, 0) excluding -1.0 sentinel -> za = True
+        #   - otherwise q_red < 30.0
+        za_fallback = raw_finite & (q_raw < 40.0)
+        aux_missing = q_red <= -50000.0
+        red_invalid = (
+            (~np.isfinite(q_red))
+            | ((q_red == 0.0) & (q_raw > 30.0))
+            | (np.abs(q_red + 1.0) < 1e-6)
+            | ((q_red < -5.0) & (~aux_missing))
+        )
+        za_red = np.where(aux_missing, False, np.where(q_red < 0.0, True, q_red < 30.0))
+        za = raw_finite & np.where(red_invalid, za_fallback, za_red)
+    act = ~za
 
     n_act = act[:, 0].astype(np.int32) + act[:, 1].astype(np.int32)
     zone_a = n_act == 0
     zone_b = n_act > 0
 
     down_ok = (n_down >= 2) & np.isfinite(t0_down) & ((ndof_down <= 0) | ((chi2_down / np.maximum(ndof_down, 1)) < chi2_max))
-    wave_ok = v_ok & np.isfinite(dt) & np.isfinite(w) & (w > 1.5) & (w < width_max)
+    wave_ok = v_ok & raw_finite & np.isfinite(dt) & np.isfinite(w) & (w > 1.5) & (w < width_max)
     # Every active layer must satisfy wave_ok
     act_wave_ok = (~act[:, 0] | wave_ok[:, 0]) & (~act[:, 1] | wave_ok[:, 1])
 
@@ -365,8 +393,8 @@ def evaluate_selection_masks(
                       + np.where(wave_ok[:, 1], (dt[:, 1] - t_b) ** 2 * inv1, 0.0))
         dchi2_use = chi_mu_2 - chi_back_2
 
-    in_mip0 = (q_raw[:, 0] >= 55.0) & (q_raw[:, 0] <= 130.0)
-    in_mip1 = (q_raw[:, 1] >= 55.0) & (q_raw[:, 1] <= 130.0)
+    in_mip0 = raw_finite[:, 0] & (q_raw[:, 0] >= 55.0) & (q_raw[:, 0] <= 130.0)
+    in_mip1 = raw_finite[:, 1] & (q_raw[:, 1] >= 55.0) & (q_raw[:, 1] <= 130.0)
     thr_z0 = np.where(in_mip0, z_1hit_mip_s2, z_1hit_nonmip_s2)
     thr_z1 = np.where(in_mip1, z_1hit_mip_s2, z_1hit_nonmip_s2)
 
@@ -396,6 +424,204 @@ def evaluate_selection_masks(
         "passed_s1": passed_s1,
         "passed_s1_ext": passed_s1_ext,
         "passed_s2": passed_s2,
+    }
+
+
+def summarize_hits_ancestry_accounting(
+    ev: dict[str, np.ndarray],
+    mask: np.ndarray | None = None,
+    scope_name: str = "all",
+    active_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """AUDIT-009 strict provenance conservation (linked/inferred/unmatched) & neutron purity bounds."""
+    first_arr = next(iter(ev.values()))
+    n_tot_ev = len(first_arr)
+    m = np.ones(n_tot_ev, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    n_events = int(np.count_nonzero(m))
+    if active_mask is None:
+        act_m = np.ones((n_events, 2), dtype=bool)
+    else:
+        act_m = np.asarray(active_mask, dtype=bool)[m]
+
+    def _empty_prov() -> dict[str, dict[str, float | int]]:
+        return {
+            pname: {
+                "hit_count": 0,
+                "sum_E_dep_MeV": 0.0,
+                "event_count_dominant": 0,
+                "event_count_any": 0,
+                "edep_fraction_pct": 0.0,
+                "charge_fraction_pct": 0.0,
+                "leading_edge_pulse_fraction_pct": 0.0,
+                "leading_edge_earliest_event_count": 0,
+            }
+            for pname in PROV_NAMES.values()
+        }
+
+    if n_events == 0:
+        return {
+            "scope": scope_name,
+            "legacy_fallback": ("g4_prov_nhits" not in ev),
+            "n_events": 0,
+            "zero_hit_events": 0,
+            "total_hits": 0,
+            "total_E_dep_MeV": 0.0,
+            "total_quenched_E_MeV": 0.0,
+            "total_lead_E_MeV": 0.0,
+            "provenance": _empty_prov(),
+            "neutron_edep_linked_lower_bound_pct": 0.0,
+            "neutron_edep_linked_plus_inferred_heuristic_pct": 0.0,
+            "neutron_edep_upper_bound_hidedx_pct": 0.0,
+            "neutron_edep_upper_bound_all_unmatched_pct": 0.0,
+            "link_mismatch_upper_bound_pct": 0.0,
+            "bc_missing_hits": 0,
+            "multi_in_vtx_hits": 0,
+            "no_prim_chain_hits": 0,
+            "noncausal_hits": 0,
+        }
+
+    # Clean fallback when running on legacy shards lacking g4_prov_* branches
+    if "g4_prov_nhits" not in ev:
+        nh = np.where(act_m, ev["g4_nhits"][m].astype(np.int64), 0) if "g4_nhits" in ev else np.zeros((n_events, 2), dtype=np.int64)
+        sum_e = np.where(act_m, ev["g4_sum_e_mev"][m].astype(np.float64), 0.0) if "g4_sum_e_mev" in ev else np.zeros((n_events, 2), dtype=np.float64)
+        zero_hit_events = int(np.count_nonzero(nh.sum(axis=1) == 0))
+        return {
+            "scope": scope_name,
+            "legacy_fallback": True,
+            "n_events": n_events,
+            "zero_hit_events": zero_hit_events,
+            "total_hits": int(nh.sum()),
+            "total_E_dep_MeV": float(sum_e.sum()),
+            "total_quenched_E_MeV": float("nan"),
+            "total_lead_E_MeV": float("nan"),
+            "provenance": _empty_prov(),
+            "neutron_edep_linked_lower_bound_pct": float("nan"),
+            "neutron_edep_linked_plus_inferred_heuristic_pct": float("nan"),
+            "neutron_edep_upper_bound_hidedx_pct": float("nan"),
+            "neutron_edep_upper_bound_all_unmatched_pct": float("nan"),
+            "link_mismatch_upper_bound_pct": float("nan"),
+            "bc_missing_hits": 0,
+            "multi_in_vtx_hits": 0,
+            "no_prim_chain_hits": 0,
+            "noncausal_hits": 0,
+        }
+
+    nh = np.where(act_m, ev["g4_nhits"][m].astype(np.int64), 0)
+    sum_e = np.where(act_m, ev["g4_sum_e_mev"][m].astype(np.float64), 0.0)
+    sum_qe = np.where(act_m, ev["g4_sum_quenched_e_mev"][m].astype(np.float64), 0.0)
+    prov_nh = np.where(act_m[:, :, None], ev["g4_prov_nhits"][m].astype(np.int64), 0)
+    prov_e = np.where(act_m[:, :, None], ev["g4_prov_sum_e_mev"][m].astype(np.float64), 0.0)
+    prov_qe = np.where(act_m[:, :, None], ev["g4_prov_charge_frac"][m].astype(np.float64) * sum_qe[:, :, None], 0.0)
+    prov_le = np.where(act_m[:, :, None], ev["g4_prov_lead_e_mev"][m].astype(np.float64), 0.0)
+
+    ev_prov_nh = prov_nh.sum(axis=1)  # (n_events, 3)
+    ev_prov_e = prov_e.sum(axis=1)    # (n_events, 3)
+    ev_nh_tot = ev_prov_nh.sum(axis=1)
+    ev_e_tot = ev_prov_e.sum(axis=1)
+    zero_hit_mask = ev_nh_tot == 0
+    zero_hit_events = int(np.count_nonzero(zero_hit_mask))
+
+    dom_score = np.where(ev_e_tot[:, None] > 0.0, ev_prov_e, ev_prov_nh.astype(np.float64))
+    dom_prov = np.where(zero_hit_mask, -1, np.argmax(dom_score, axis=1))
+
+    # Earliest hit provenance per event across included plates
+    t_first = ev["g4_t_first"][m].astype(np.float64)
+    lead_prov_pl = ev["g4_lead_prov"][m].astype(np.int64)
+    valid_lead = act_m & (nh > 0) & (lead_prov_pl >= 0) & np.isfinite(t_first)
+    t_first_masked = np.where(valid_lead, t_first, np.inf)
+    has_lead = np.any(valid_lead, axis=1)
+    earliest_pl = np.argmin(t_first_masked, axis=1)
+    earliest_from_pl = lead_prov_pl[np.arange(n_events), earliest_pl]
+    earliest_prov = np.where(zero_hit_mask, -1, np.where(has_lead, earliest_from_pl, dom_prov))
+
+    total_hits = int(nh.sum())
+    total_e_dep = float(sum_e.sum())
+    total_qe = float(sum_qe.sum())
+    total_le = float(prov_le.sum())
+
+    by_prov: dict[str, dict[str, float | int]] = {}
+    for p_idx, p_name in PROV_NAMES.items():
+        h_cnt = int(prov_nh[:, :, p_idx].sum())
+        e_sum = float(prov_e[:, :, p_idx].sum())
+        qe_sum = float(prov_qe[:, :, p_idx].sum())
+        le_sum = float(prov_le[:, :, p_idx].sum())
+        edep_frac = (100.0 * e_sum / total_e_dep) if total_e_dep > 0.0 else 0.0
+        q_frac = (100.0 * qe_sum / total_qe) if total_qe > 0.0 else edep_frac
+        le_frac = (100.0 * le_sum / total_le) if total_le > 0.0 else edep_frac
+        by_prov[p_name] = {
+            "hit_count": h_cnt,
+            "sum_E_dep_MeV": e_sum,
+            "event_count_dominant": int(np.count_nonzero(dom_prov == p_idx)),
+            "event_count_any": int(np.count_nonzero(ev_prov_nh[:, p_idx] > 0)),
+            "edep_fraction_pct": edep_frac,
+            "charge_fraction_pct": q_frac,
+            "leading_edge_pulse_fraction_pct": le_frac,
+            "leading_edge_earliest_event_count": int(np.count_nonzero(earliest_prov == p_idx)),
+        }
+
+    # Exact conservation assertions
+    assert sum(by_prov[n]["hit_count"] for n in PROV_NAMES.values()) == total_hits, (
+        f"Hit count conservation failed in {scope_name}"
+    )
+    assert sum(by_prov[n]["event_count_dominant"] for n in PROV_NAMES.values()) + zero_hit_events == n_events, (
+        f"Dominant event count conservation failed in {scope_name}"
+    )
+    assert sum(by_prov[n]["leading_edge_earliest_event_count"] for n in PROV_NAMES.values()) + zero_hit_events == n_events, (
+        f"Leading-edge earliest event count conservation failed in {scope_name}"
+    )
+    if total_e_dep > 0.0:
+        sum_prov_e = sum(float(by_prov[n]["sum_E_dep_MeV"]) for n in PROV_NAMES.values())
+        assert math.isclose(sum_prov_e, total_e_dep, rel_tol=1e-4, abs_tol=1e-2), (
+            f"sum(E_dep) conservation failed in {scope_name}: {sum_prov_e} vs {total_e_dep}"
+        )
+        assert math.isclose(sum(float(by_prov[n]["edep_fraction_pct"]) for n in PROV_NAMES.values()), 100.0, abs_tol=1e-2), (
+            f"edep_fraction_pct sum != 100 in {scope_name}"
+        )
+        assert math.isclose(sum(float(by_prov[n]["charge_fraction_pct"]) for n in PROV_NAMES.values()), 100.0, abs_tol=1e-2), (
+            f"charge_fraction_pct sum != 100 in {scope_name}"
+        )
+        assert math.isclose(sum(float(by_prov[n]["leading_edge_pulse_fraction_pct"]) for n in PROV_NAMES.values()), 100.0, abs_tol=1e-2), (
+            f"leading_edge_pulse_fraction_pct sum != 100 in {scope_name}"
+        )
+
+    e_linked_n = float(np.where(act_m, ev["g4_linked_neutron_e_mev"][m].astype(np.float64), 0.0).sum())
+    e_inferred_n = float(np.where(act_m, ev["g4_inferred_neutron_e_mev"][m].astype(np.float64), 0.0).sum())
+    e_unm_hidedx = float(np.where(act_m, ev["g4_unmatched_hidedx_e_mev"][m].astype(np.float64), 0.0).sum())
+    e_unm_tot = float(np.where(act_m, ev["g4_unmatched_tot_e_mev"][m].astype(np.float64), 0.0).sum())
+    e_link_mm = float(np.where(act_m, ev["g4_link_mismatch_bound_e_mev"][m].astype(np.float64), 0.0).sum())
+
+    if total_e_dep > 0.0:
+        lb_pct = 100.0 * e_linked_n / total_e_dep
+        heur_pct = 100.0 * (e_linked_n + e_inferred_n) / total_e_dep
+        ub_hi_pct = 100.0 * (e_linked_n + e_inferred_n + e_unm_hidedx) / total_e_dep
+        ub_all_pct = 100.0 * (e_linked_n + e_inferred_n + e_unm_tot) / total_e_dep
+        link_mm_pct = 100.0 * e_link_mm / total_e_dep
+    else:
+        lb_pct = heur_pct = ub_hi_pct = ub_all_pct = link_mm_pct = 0.0
+
+    assert lb_pct <= heur_pct + 1e-6 and heur_pct <= ub_hi_pct + 1e-6 and ub_hi_pct <= ub_all_pct + 1e-6, (
+        f"Neutron bound monotonicity violated in {scope_name}: {lb_pct} <= {heur_pct} <= {ub_hi_pct} <= {ub_all_pct}"
+    )
+
+    return {
+        "scope": scope_name,
+        "legacy_fallback": False,
+        "n_events": n_events,
+        "zero_hit_events": zero_hit_events,
+        "total_hits": total_hits,
+        "total_E_dep_MeV": total_e_dep,
+        "total_quenched_E_MeV": total_qe,
+        "total_lead_E_MeV": total_le,
+        "provenance": by_prov,
+        "neutron_edep_linked_lower_bound_pct": lb_pct,
+        "neutron_edep_linked_plus_inferred_heuristic_pct": heur_pct,
+        "neutron_edep_upper_bound_hidedx_pct": ub_hi_pct,
+        "neutron_edep_upper_bound_all_unmatched_pct": ub_all_pct,
+        "link_mismatch_upper_bound_pct": link_mm_pct,
+        "bc_missing_hits": int(np.where(act_m, ev["g4_nhits_bc_missing"][m], 0).sum()),
+        "multi_in_vtx_hits": int(np.where(act_m, ev["g4_nhits_multi_in_vtx"][m], 0).sum()),
+        "no_prim_chain_hits": int(np.where(act_m, ev["g4_nhits_no_prim_chain"][m], 0).sum()),
+        "noncausal_hits": int(np.where(act_m, ev["g4_nhits_noncausal"][m], 0).sum()),
     }
 
 
@@ -430,7 +656,7 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
         n_lead = int(np.count_nonzero(z_vtx >= -1850.0))
 
         # Primary active layer: higher q_red when both active, else the single active layer
-        q_red_b = ev["vn_q_red"][m_zb]
+        q_red_b = np.where(np.isfinite(ev["vn_q_red"][m_zb]), ev["vn_q_red"][m_zb], -1.0)
         prim_idx = np.where(topo_v0, 0, np.where(topo_v1, 1, np.where(q_red_b[:, 1] >= q_red_b[:, 0], 1, 0)))
         rows_b = np.arange(n_zb)
         prim_cat = ev["g4_dom_cat"][m_zb][rows_b, prim_idx]
@@ -526,6 +752,10 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
         }
         assert anomaly_counts["unexplained"] == 0, f"Unexplained S1 Zone B failures: {anomaly_counts}"
 
+        anc_zb = summarize_hits_ancestry_accounting(ev, mask=m_zb, scope_name=f"{scope_name}_zoneB_active", active_mask=sel["act"])
+        anc_s1 = summarize_hits_ancestry_accounting(ev, mask=m_zb & sel["passed_s1"], scope_name=f"{scope_name}_zoneB_s1_active", active_mask=sel["act"])
+        anc_sr = summarize_hits_ancestry_accounting(ev, mask=m_scope, scope_name=f"{scope_name}_sr_all_plates", active_mask=None)
+
         results[scope_name] = {
             "n_kin_sr": n_sr,
             "n_zoneA_s0": n_s0,
@@ -552,11 +782,41 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
             "aq_stats_v0": _core_stats(aq[topo_v0]),
             "species_rows": species_rows,
             "anomaly_accounting_s1_fail": anomaly_counts,
+            "ancestry_provenance": {
+                "zoneB_active": anc_zb,
+                "zoneB_s1_active": anc_s1,
+                "sr_all_plates": anc_sr,
+            },
         }
 
-    # Write combined TSV
+    # Write combined TSVs
     all_species_rows = results["nominal_ftfp_bert_30ab"]["species_rows"] + results["all_69_runs"]["species_rows"]
     write_tsv(out_dir / "t3_truth_species.tsv", all_species_rows)
+    anc_rows: list[dict[str, Any]] = []
+    for scope_name in ("nominal_ftfp_bert_30ab", "all_69_runs"):
+        for sub_key in ("zoneB_active", "zoneB_s1_active", "sr_all_plates"):
+            anc = results[scope_name]["ancestry_provenance"][sub_key]
+            for p_name, p_vals in anc["provenance"].items():
+                anc_rows.append({
+                    "scope": anc["scope"],
+                    "provenance": p_name,
+                    "legacy_fallback": anc["legacy_fallback"],
+                    "n_events": anc["n_events"],
+                    "zero_hit_events": anc["zero_hit_events"],
+                    "total_hits": anc["total_hits"],
+                    "total_E_dep_MeV": anc["total_E_dep_MeV"],
+                    **p_vals,
+                    "neutron_edep_linked_lower_bound_pct": anc["neutron_edep_linked_lower_bound_pct"],
+                    "neutron_edep_linked_plus_inferred_heuristic_pct": anc["neutron_edep_linked_plus_inferred_heuristic_pct"],
+                    "neutron_edep_upper_bound_hidedx_pct": anc["neutron_edep_upper_bound_hidedx_pct"],
+                    "neutron_edep_upper_bound_all_unmatched_pct": anc["neutron_edep_upper_bound_all_unmatched_pct"],
+                    "link_mismatch_upper_bound_pct": anc["link_mismatch_upper_bound_pct"],
+                    "bc_missing_hits": anc["bc_missing_hits"],
+                    "multi_in_vtx_hits": anc["multi_in_vtx_hits"],
+                    "no_prim_chain_hits": anc["no_prim_chain_hits"],
+                    "noncausal_hits": anc["noncausal_hits"],
+                })
+    write_tsv(out_dir / "t3_ancestry_provenance.tsv", anc_rows)
     return results
 
 
@@ -726,6 +986,452 @@ def _geom_runs_list(geom: str) -> list[int]:
     return sorted(runs)
 
 
+def _eval_paired_matched_group(
+    group_name: str,
+    models_dict: dict[str, tuple[int, ...]],
+    model_order: list[str],
+    ref_model: str,
+    run_summary: dict[int, dict[str, Any]],
+    ev: dict[str, np.ndarray],
+    strat_masks: list[np.ndarray],
+    n_boot: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Evaluate deterministic & shared-parent paired-bootstrap stats for a matched-geometry G4 group."""
+    run_arr = ev["run"]
+    eid_arr = ev["eventID"] if "eventID" in ev else np.arange(len(run_arr), dtype=np.int64)
+    n_models = len(model_order)
+    n_strats = len(G4_STRAT_SPECS)
+
+    # Number of flux components (e.g. 3 for (epos_pi, epos_k, charm_central))
+    n_comp = len(models_dict[model_order[0]])
+    for m in model_order:
+        if len(models_dict[m]) != n_comp:
+            raise ValueError(f"Mismatched component count in {group_name} model {m}")
+
+    slots_by_m: dict[str, list[np.ndarray]] = {m: [] for m in model_order}
+    pass_by_m: dict[str, list[np.ndarray]] = {m: [] for m in model_order}
+    slot_offset = 0
+
+    for c_idx in range(n_comp):
+        idx_c: dict[str, np.ndarray] = {}
+        eids_c: dict[str, np.ndarray] = {}
+        unique_ok = True
+        for m in model_order:
+            r = models_dict[m][c_idx]
+            mask_mc = run_arr == r
+            idx_c[m] = np.flatnonzero(mask_mc)
+            e_mc = eid_arr[idx_c[m]]
+            eids_c[m] = e_mc
+            if len(e_mc) > 0 and (np.any(e_mc < 0) or len(np.unique(e_mc)) != len(e_mc)):
+                unique_ok = False
+
+        if unique_ok:
+            non_empty = [eids_c[m] for m in model_order if len(eids_c[m]) > 0]
+            u_eids = np.unique(np.concatenate(non_empty)) if non_empty else np.empty(0, dtype=np.int64)
+            n_u = len(u_eids)
+            for m in model_order:
+                sl = slot_offset + np.searchsorted(u_eids, eids_c[m])
+                slots_by_m[m].append(sl.astype(np.int64))
+                pm = np.column_stack([sm[idx_c[m]] for sm in strat_masks]).astype(np.float64)
+                pass_by_m[m].append(pm)
+            slot_offset += n_u
+        else:
+            # Fallback to positional pairing when eventID is non-unique or negative (e.g. synthetic fixtures)
+            max_len = max((len(idx_c[m]) for m in model_order), default=0)
+            for m in model_order:
+                n_loc = len(idx_c[m])
+                slots_by_m[m].append(slot_offset + np.arange(n_loc, dtype=np.int64))
+                pm = np.column_stack([sm[idx_c[m]] for sm in strat_masks]).astype(np.float64)
+                pass_by_m[m].append(pm)
+            slot_offset += max_len
+
+    u_group = max(slot_offset, 0)
+    slots_cat = {m: np.concatenate(slots_by_m[m]) if slots_by_m[m] else np.empty(0, dtype=np.int64) for m in model_order}
+    pass_cat = {m: np.vstack(pass_by_m[m]) if pass_by_m[m] else np.zeros((0, n_strats), dtype=np.float64) for m in model_order}
+
+    n_fid_by_m = np.array([sum(run_summary[r]["n_fid_pz100"] for r in models_dict[m]) for m in model_order], dtype=np.float64)
+    n_fid_ref = float(np.mean(n_fid_by_m)) if n_models > 0 else 0.0
+    n_fid_non_sr = max(0.0, n_fid_ref - float(u_group))
+
+    n_sr_det = np.array([float(len(slots_cat[m])) for m in model_order], dtype=np.float64)
+    n_sel_det = np.array([pass_cat[m].sum(axis=0) for m in model_order], dtype=np.float64)
+    eff_det = n_sel_det / np.maximum(n_fid_by_m[:, None], 1.0)
+    vn_det = n_sel_det / np.maximum(n_sr_det[:, None], 1.0)
+
+    boot_n_fid = np.zeros((n_boot, n_models), dtype=np.float64)
+    boot_n_sr = np.zeros((n_boot, n_models), dtype=np.float64)
+    boot_n_sel = np.zeros((n_boot, n_models, n_strats), dtype=np.float64)
+    boot_eff = np.zeros((n_boot, n_models, n_strats), dtype=np.float64)
+    boot_vn = np.zeros((n_boot, n_models, n_strats), dtype=np.float64)
+
+    for b in range(n_boot):
+        w = rng.poisson(1.0, size=u_group).astype(np.float64) if u_group > 0 else np.empty(0, dtype=np.float64)
+        w_non = float(rng.poisson(n_fid_non_sr)) if n_fid_non_sr > 0.0 else 0.0
+        n_fid_base = float(w.sum()) + w_non
+        for mi, m in enumerate(model_order):
+            nf = max(n_fid_base + (n_fid_by_m[mi] - n_fid_ref), 1.0)
+            sl = slots_cat[m]
+            w_m = w[sl] if len(sl) > 0 else np.empty(0, dtype=np.float64)
+            nsr = max(float(w_m.sum()), 1.0)
+            nsel = (w_m @ pass_cat[m]) if len(sl) > 0 else np.zeros(n_strats, dtype=np.float64)
+            boot_n_fid[b, mi] = nf
+            boot_n_sr[b, mi] = nsr
+            boot_n_sel[b, mi, :] = nsel
+            boot_eff[b, mi, :] = nsel / nf
+            boot_vn[b, mi, :] = nsel / nsr
+
+    ref_idx = model_order.index(ref_model)
+    return {
+        "group_name": group_name,
+        "model_order": model_order,
+        "ref_idx": ref_idx,
+        "n_fid_det": n_fid_by_m,
+        "n_sr_det": n_sr_det,
+        "n_sel_det": n_sel_det,
+        "eff_det": eff_det,
+        "vn_det": vn_det,
+        "boot_n_fid": boot_n_fid,
+        "boot_n_sr": boot_n_sr,
+        "boot_n_sel": boot_n_sel,
+        "boot_eff": boot_eff,
+        "boot_vn": boot_vn,
+    }
+
+
+def _summarize_spread_rows(
+    geom_label: str,
+    eff_det: np.ndarray,
+    vn_det: np.ndarray,
+    yield_det: np.ndarray,
+    boot_eff: np.ndarray,
+    boot_vn: np.ndarray,
+    ref_idx: int,
+    n_models: int,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    n_boot = boot_eff.shape[0]
+    for si, (strat_key, _, _, _) in enumerate(G4_STRAT_SPECS):
+        vals = eff_det[:, si]
+        vns = vn_det[:, si]
+        ys = yield_det[:, si]
+        ref_e = float(vals[ref_idx])
+        ref_vn = float(vns[ref_idx])
+        ref_y = float(ys[ref_idx])
+        rel_env = 100.0 * float(np.max(vals) - np.min(vals)) / max(ref_e, 1e-12)
+        rel_rms = 100.0 * float(np.std(vals)) / max(float(np.mean(vals)), 1e-12)
+        vn_rel_env = 100.0 * float(np.max(vns) - np.min(vns)) / max(ref_vn, 1e-12)
+        vn_rel_rms = 100.0 * float(np.std(vns)) / max(float(np.mean(vns)), 1e-12)
+
+        if n_boot > 1:
+            b_e = boot_eff[:, :, si]
+            b_v = boot_vn[:, :, si]
+            b_env = 100.0 * (np.max(b_e, axis=1) - np.min(b_e, axis=1)) / np.maximum(b_e[:, ref_idx], 1e-12)
+            b_rms = 100.0 * np.std(b_e, axis=1) / np.maximum(np.mean(b_e, axis=1), 1e-12)
+            b_vn_env = 100.0 * (np.max(b_v, axis=1) - np.min(b_v, axis=1)) / np.maximum(b_v[:, ref_idx], 1e-12)
+            boot_rms_pct = float(np.std(b_env, ddof=1))
+            boot_rel_rms_err_pct = float(np.std(b_rms, ddof=1))
+            vn_boot_rms_pct = float(np.std(b_vn_env, ddof=1))
+        else:
+            boot_rms_pct = 0.0
+            boot_rel_rms_err_pct = 0.0
+            vn_boot_rms_pct = 0.0
+
+        rows.append({
+            "geometry": geom_label,
+            "strategy": strat_key,
+            "n_models": n_models,
+            "eff_ref_pct": 100.0 * ref_e,
+            "eff_min_pct": 100.0 * float(np.min(vals)),
+            "eff_max_pct": 100.0 * float(np.max(vals)),
+            "rel_envelope_pct": rel_env,
+            "rel_rms_pct": rel_rms,
+            "paired_boot_rms_pct": boot_rms_pct,
+            "paired_boot_rel_rms_err_pct": boot_rel_rms_err_pct,
+            "cond_vn_ref_pct": 100.0 * ref_vn,
+            "cond_vn_rel_envelope_pct": vn_rel_env,
+            "cond_vn_rel_rms_pct": vn_rel_rms,
+            "cond_vn_paired_boot_rms_pct": vn_boot_rms_pct,
+            "yield_ref": round(ref_y, 2),
+            "yield_rel_envelope_pct": 100.0 * float(np.max(ys) - np.min(ys)) / max(ref_y, 1e-9),
+        })
+    return rows
+
+
+def compute_decoupled_g4_spread_and_calonu_shift(
+    run_summary: dict[int, dict[str, Any]],
+    ev: dict[str, np.ndarray],
+    lumi_info: dict[str, float] | None = None,
+    winner_mode: str = "Trimmed3Sigma",
+    sel_red: dict[str, np.ndarray] | None = None,
+    sel_raw: dict[str, np.ndarray] | None = None,
+    n_boot: int = 200,
+    seed: int = 20261120,
+    geom_triplets: dict[str, dict[str, tuple[int, ...]]] | None = None,
+) -> dict[str, Any]:
+    """AUDIT-011: Decouple matched-geometry G4 physics-list spreads from CaloNu s0015 vs master_dev shift."""
+    if lumi_info is None:
+        if MANIFEST_PATH.exists():
+            manifest = json.loads(MANIFEST_PATH.read_text())
+            per_lumi = {p["period"]: float(p["lumi_fb_inverse"]) for p in manifest["periods"]}
+            lumi_info = {
+                "L_2022_2023_fb": per_lumi["2022"] + per_lumi["2023"],
+                "L_2024_noCaloNu_fb": per_lumi["2024_preCaloNu"] + per_lumi["2024_postCaloNu"],
+                "L_2024_CaloNu_fb": per_lumi["2024_CaloNu"],
+                "L_2024_2026_ord_fb": per_lumi["2024_preCaloNu"] + per_lumi["2024_postCaloNu"] + per_lumi["2025"] + per_lumi["2026"],
+            }
+        else:
+            lumi_info = {
+                "L_2022_2023_fb": 66.045139,
+                "L_2024_noCaloNu_fb": 50.096985,
+                "L_2024_CaloNu_fb": 70.033105,
+                "L_2024_2026_ord_fb": 199.841462,
+            }
+
+    if sel_red is None:
+        sel_red = evaluate_selection_masks(ev, mode=winner_mode, use_raw40=False)
+    if sel_raw is None:
+        sel_raw = evaluate_selection_masks(ev, mode=winner_mode, use_raw40=True)
+
+    strat_masks = [
+        np.ones(len(ev["run"]), dtype=bool),  # SR_preVetoNu
+        sel_red["passed_s0"],                 # S0_red30
+        sel_raw["passed_s0"],                 # S0_raw40
+        sel_red["passed_s1"],                 # S1_timing
+        sel_red["passed_s2"],                 # S2_pull_chi2
+        sel_raw["passed_s1"],                 # S1_raw40_timing
+        sel_raw["passed_s1_ext"],             # S1_raw40_ext
+    ]
+
+    triplets_src = GEOM_TRIPLETS if geom_triplets is None else geom_triplets
+    strict_missing = geom_triplets is not None
+    rng = np.random.default_rng(seed)
+
+    def _avail_models(g_dict: dict[str, tuple[int, ...]], order: list[str]) -> list[str]:
+        out: list[str] = []
+        for m in order:
+            if m not in g_dict:
+                continue
+            runs_m = g_dict[m]
+            missing = [r for r in runs_m if r not in run_summary]
+            if missing:
+                if strict_missing:
+                    raise KeyError(f"Missing runs {missing} for model {m} in run_summary")
+                continue
+            out.append(m)
+        return out
+
+    g4_spread_rows: list[dict[str, Any]] = []
+    calonu_shift_rows: list[dict[str, Any]] = []
+    group_results: dict[str, dict[str, Any]] = {}
+
+    # 1. 2022_2023 matched 5-model physics-list spread
+    if "2022_2023" in triplets_src:
+        m_2223 = _avail_models(triplets_src["2022_2023"], G4_MODEL_ORDER)
+        if len(m_2223) >= 2:
+            ref_m = "FTFP_BERT" if "FTFP_BERT" in m_2223 else m_2223[0]
+            g_res = _eval_paired_matched_group(
+                "2022_2023_matched_5models",
+                triplets_src["2022_2023"],
+                m_2223,
+                ref_m,
+                run_summary,
+                ev,
+                strat_masks,
+                n_boot,
+                rng,
+            )
+            group_results["2022_2023"] = g_res
+            lbl = "2022_2023_matched_5models" if len(m_2223) == 5 else f"2022_2023_matched_{len(m_2223)}models"
+            g4_spread_rows.extend(_summarize_spread_rows(
+                lbl, g_res["eff_det"], g_res["vn_det"], g_res["n_sel_det"],
+                g_res["boot_eff"], g_res["boot_vn"], g_res["ref_idx"], len(m_2223),
+            ))
+
+    # 2. 2024_noCaloNu matched 5-model physics-list spread
+    if "2024_noCaloNu" in triplets_src:
+        m_24no = _avail_models(triplets_src["2024_noCaloNu"], G4_MODEL_ORDER)
+        if len(m_24no) >= 2:
+            ref_m = "FTFP_BERT" if "FTFP_BERT" in m_24no else m_24no[0]
+            g_res = _eval_paired_matched_group(
+                "2024_noCaloNu_matched_5models",
+                triplets_src["2024_noCaloNu"],
+                m_24no,
+                ref_m,
+                run_summary,
+                ev,
+                strat_masks,
+                n_boot,
+                rng,
+            )
+            group_results["2024_noCaloNu"] = g_res
+            lbl = "2024_noCaloNu_matched_5models" if len(m_24no) == 5 else f"2024_noCaloNu_matched_{len(m_24no)}models"
+            g4_spread_rows.extend(_summarize_spread_rows(
+                lbl, g_res["eff_det"], g_res["vn_det"], g_res["n_sel_det"],
+                g_res["boot_eff"], g_res["boot_vn"], g_res["ref_idx"], len(m_24no),
+            ))
+
+    # 3. 2024_CaloNu: STRICTLY separate master_dev (4 models, caloNu EVNT, EnableEmulsion=True)
+    #    from nominal s0015 (FTFP_BERT, caloNu_v3 EVNT, EnableEmulsion=False)!
+    calo_nom_res: dict[str, Any] | None = None
+    calo_m4_res: dict[str, Any] | None = None
+    if "2024_CaloNu" in triplets_src:
+        calo_dict = triplets_src["2024_CaloNu"]
+        m_s0015 = _avail_models(calo_dict, ["FTFP_BERT"])
+        if m_s0015:
+            calo_nom_res = _eval_paired_matched_group(
+                "2024_CaloNu_s0015_FTFP_BERT",
+                calo_dict,
+                ["FTFP_BERT"],
+                "FTFP_BERT",
+                run_summary,
+                ev,
+                strat_masks,
+                n_boot,
+                rng,
+            )
+            group_results["2024_CaloNu_s0015"] = calo_nom_res
+
+        m4_avail = _avail_models(calo_dict, G4_MODEL_ORDER[1:])
+        if m4_avail:
+            ref_m4 = "FTF_BIC" if "FTF_BIC" in m4_avail else m4_avail[0]
+            calo_m4_res = _eval_paired_matched_group(
+                "2024_CaloNu_master_dev_matched_4models",
+                calo_dict,
+                m4_avail,
+                ref_m4,
+                run_summary,
+                ev,
+                strat_masks,
+                n_boot,
+                rng,
+            )
+            group_results["2024_CaloNu_master_dev"] = calo_m4_res
+            if len(m4_avail) >= 2:
+                lbl_c = "2024_CaloNu_master_dev_matched_4models" if len(m4_avail) == 4 else f"2024_CaloNu_master_dev_matched_{len(m4_avail)}models"
+                g4_spread_rows.extend(_summarize_spread_rows(
+                    lbl_c, calo_m4_res["eff_det"], calo_m4_res["vn_det"], calo_m4_res["n_sel_det"],
+                    calo_m4_res["boot_eff"], calo_m4_res["boot_vn"], calo_m4_res["ref_idx"], len(m4_avail),
+                ))
+
+        # Orthogonal CaloNu geometry/emulsion nuisance table (s0015 vs master_dev)
+        if calo_nom_res is not None and calo_m4_res is not None:
+            idx_bic = m4_avail.index("FTF_BIC") if "FTF_BIC" in m4_avail else 0
+            for si, (strat_key, _, _, _) in enumerate(G4_STRAT_SPECS):
+                eff_s15 = float(calo_nom_res["eff_det"][0, si])
+                vn_s15 = float(calo_nom_res["vn_det"][0, si])
+                eff_m4_mean = float(np.mean(calo_m4_res["eff_det"][:, si]))
+                vn_m4_mean = float(np.mean(calo_m4_res["vn_det"][:, si]))
+                eff_bic = float(calo_m4_res["eff_det"][idx_bic, si])
+                vn_bic = float(calo_m4_res["vn_det"][idx_bic, si])
+
+                rel_shift_pct = 100.0 * (eff_s15 - eff_m4_mean) / max(eff_m4_mean, 1e-12)
+                rel_shift_bic_pct = 100.0 * (eff_s15 - eff_bic) / max(eff_bic, 1e-12)
+                vn_rel_shift_pct = 100.0 * (vn_s15 - vn_m4_mean) / max(vn_m4_mean, 1e-12)
+
+                if n_boot > 1:
+                    b_s15_e = calo_nom_res["boot_eff"][:, 0, si]
+                    b_m4_e = np.mean(calo_m4_res["boot_eff"][:, :, si], axis=1)
+                    b_shift_e = 100.0 * (b_s15_e - b_m4_e) / np.maximum(b_m4_e, 1e-12)
+                    mc_err_e = float(np.std(b_shift_e, ddof=1))
+
+                    b_s15_v = calo_nom_res["boot_vn"][:, 0, si]
+                    b_m4_v = np.mean(calo_m4_res["boot_vn"][:, :, si], axis=1)
+                    b_shift_v = 100.0 * (b_s15_v - b_m4_v) / np.maximum(b_m4_v, 1e-12)
+                    mc_err_v = float(np.std(b_shift_v, ddof=1))
+                else:
+                    mc_err_e = 0.0
+                    mc_err_v = 0.0
+
+                calonu_shift_rows.append({
+                    "strategy": strat_key,
+                    "n_fid_s0015": int(calo_nom_res["n_fid_det"][0]),
+                    "n_sel_s0015": int(calo_nom_res["n_sel_det"][0, si]),
+                    "eff_s0015_pct": 100.0 * eff_s15,
+                    "cond_vn_s0015_pct": 100.0 * vn_s15,
+                    "n_fid_master_dev_mean4": float(np.mean(calo_m4_res["n_fid_det"])),
+                    "n_sel_master_dev_mean4": float(np.mean(calo_m4_res["n_sel_det"][:, si])),
+                    "eff_master_dev_mean4_pct": 100.0 * eff_m4_mean,
+                    "cond_vn_master_dev_mean4_pct": 100.0 * vn_m4_mean,
+                    "eff_master_dev_ftfbic_pct": 100.0 * eff_bic,
+                    "cond_vn_master_dev_ftfbic_pct": 100.0 * vn_bic,
+                    "calonu_geom_emulsion_rel_shift_pct": rel_shift_pct,
+                    "calonu_geom_emulsion_shift_mc_err_pct": mc_err_e,
+                    "calonu_geom_emulsion_cond_vn_rel_shift_pct": vn_rel_shift_pct,
+                    "calonu_geom_emulsion_cond_vn_mc_err_pct": mc_err_v,
+                    "calonu_geom_emulsion_rel_shift_vs_ftfbic_pct": rel_shift_bic_pct,
+                })
+
+    # 4. Run3_MatchedGeom_Combined_335.92fb:
+    #    Scale nominal CaloNu (s0015) by matched master_dev relative ratios eff_m / mean(eff_m4)
+    if (
+        "2022_2023" in group_results
+        and "2024_noCaloNu" in group_results
+        and calo_nom_res is not None
+        and calo_m4_res is not None
+    ):
+        g22 = group_results["2022_2023"]
+        g24 = group_results["2024_noCaloNu"]
+        comb_models = [m for m in G4_MODEL_ORDER if (m in g22["model_order"] and m in g24["model_order"] and (m == "FTFP_BERT" or m in calo_m4_res["model_order"]))]
+        if len(comb_models) >= 2:
+            sc_22 = lumi_info["L_2022_2023_fb"] / 10000.0
+            sc_24 = lumi_info["L_2024_2026_ord_fb"] / 10000.0
+            sc_cn = lumi_info["L_2024_CaloNu_fb"] / 10000.0
+            n_cm = len(comb_models)
+            n_strats = len(G4_STRAT_SPECS)
+
+            mean_m4_eff_det = np.mean(calo_m4_res["eff_det"], axis=0)  # (S,)
+            mean_m4_vn_det = np.mean(calo_m4_res["vn_det"], axis=0)
+            mean_m4_eff_boot = np.mean(calo_m4_res["boot_eff"], axis=1)  # (n_boot, S)
+            mean_m4_vn_boot = np.mean(calo_m4_res["boot_vn"], axis=1)
+
+            comb_eff_det = np.zeros((n_cm, n_strats), dtype=np.float64)
+            comb_vn_det = np.zeros((n_cm, n_strats), dtype=np.float64)
+            comb_y_det = np.zeros((n_cm, n_strats), dtype=np.float64)
+            comb_eff_boot = np.zeros((n_boot, n_cm, n_strats), dtype=np.float64)
+            comb_vn_boot = np.zeros((n_boot, n_cm, n_strats), dtype=np.float64)
+
+            for mi, m in enumerate(comb_models):
+                i22 = g22["model_order"].index(m)
+                i24 = g24["model_order"].index(m)
+                if m == "FTFP_BERT":
+                    r_eff_det = np.ones(n_strats, dtype=np.float64)
+                    r_sr_det = 1.0
+                    r_eff_boot = np.ones((n_boot, n_strats), dtype=np.float64)
+                    r_sr_boot = np.ones(n_boot, dtype=np.float64)
+                else:
+                    im4 = calo_m4_res["model_order"].index(m)
+                    r_eff_det = calo_m4_res["eff_det"][im4, :] / np.maximum(mean_m4_eff_det, 1e-12)
+                    r_sr_det = float(r_eff_det[0])
+                    r_eff_boot = calo_m4_res["boot_eff"][:, im4, :] / np.maximum(mean_m4_eff_boot, 1e-12)
+                    r_sr_boot = r_eff_boot[:, 0]
+
+                nf_tot = g22["n_fid_det"][i22] * sc_22 + g24["n_fid_det"][i24] * sc_24 + calo_nom_res["n_fid_det"][0] * sc_cn
+                nsr_tot = g22["n_sr_det"][i22] * sc_22 + g24["n_sr_det"][i24] * sc_24 + calo_nom_res["n_sr_det"][0] * r_sr_det * sc_cn
+                nsel_tot = g22["n_sel_det"][i22, :] * sc_22 + g24["n_sel_det"][i24, :] * sc_24 + calo_nom_res["n_sel_det"][0, :] * r_eff_det * sc_cn
+                comb_y_det[mi, :] = nsel_tot
+                comb_eff_det[mi, :] = nsel_tot / max(nf_tot, 1e-12)
+                comb_vn_det[mi, :] = nsel_tot / max(nsr_tot, 1e-12)
+
+                nf_b = g22["boot_n_fid"][:, i22] * sc_22 + g24["boot_n_fid"][:, i24] * sc_24 + calo_nom_res["boot_n_fid"][:, 0] * sc_cn
+                nsr_b = g22["boot_n_sr"][:, i22] * sc_22 + g24["boot_n_sr"][:, i24] * sc_24 + calo_nom_res["boot_n_sr"][:, 0] * r_sr_boot * sc_cn
+                nsel_b = g22["boot_n_sel"][:, i22, :] * sc_22 + g24["boot_n_sel"][:, i24, :] * sc_24 + calo_nom_res["boot_n_sel"][:, 0, :] * r_eff_boot * sc_cn
+                comb_eff_boot[:, mi, :] = nsel_b / np.maximum(nf_b[:, None], 1e-12)
+                comb_vn_boot[:, mi, :] = nsel_b / np.maximum(nsr_b[:, None], 1e-12)
+
+            ref_c = comb_models.index("FTFP_BERT") if "FTFP_BERT" in comb_models else 0
+            g4_spread_rows.extend(_summarize_spread_rows(
+                "Run3_MatchedGeom_Combined_335.92fb",
+                comb_eff_det, comb_vn_det, comb_y_det,
+                comb_eff_boot, comb_vn_boot, ref_c, n_cm,
+            ))
+
+    return {
+        "g4_spread_rows": g4_spread_rows,
+        "calonu_geometry_shift_rows": calonu_shift_rows,
+    }
+
+
 def task3_and_task4_evaluation(
     run_summary: dict[int, dict[str, Any]],
     ev: dict[str, np.ndarray],
@@ -851,10 +1557,8 @@ def task3_and_task4_evaluation(
 
     for geom, models in GEOM_TRIPLETS.items():
         lumi_r3 = geom_lumi_run3[geom]
-        m_res: dict[str, dict[str, Any]] = {}
         for g4_name in G4_MODEL_ORDER:
             res = eval_triplet(models[g4_name])
-            m_res[g4_name] = res
             scale = lumi_r3 / 10000.0
             row = {"geometry": geom, "g4_model": g4_name, "lumi_run3_fb": lumi_r3}
             row.update(res)
@@ -863,107 +1567,17 @@ def task3_and_task4_evaluation(
             row["yield_run3_s2"] = res["n_s2_red"] * scale
             g4_rows.append(row)
 
-        # Compute H5 spreads across the 5 Geant4 models (both fiducial and conditional VetoNu N_sel/N_sr)
-        for strat_key, eff_key, vn_key, n_key in [
-            ("SR_preVetoNu", "eff_sr", "eff_vn_sr", "n_sr"),
-            ("S0_red30", "eff_s0_red", "eff_vn_s0_red", "n_s0_red"),
-            ("S0_raw40", "eff_s0_raw", "eff_vn_s0_raw", "n_s0_raw"),
-            ("S1_timing", "eff_s1_red", "eff_vn_s1_red", "n_s1_red"),
-            ("S2_pull_chi2", "eff_s2_red", "eff_vn_s2_red", "n_s2_red"),
-            ("S1_raw40_timing", "eff_s1_raw", "eff_vn_s1_raw", "n_s1_raw"),
-            ("S1_raw40_ext", "eff_s1_raw_ext", "eff_vn_s1_raw_ext", "n_s1_raw_ext"),
-        ]:
-            vals = np.array([m_res[m][eff_key] for m in G4_MODEL_ORDER], dtype=np.float64)
-            vns = np.array([m_res[m][vn_key] for m in G4_MODEL_ORDER], dtype=np.float64)
-            y10 = np.array([m_res[m][n_key] for m in G4_MODEL_ORDER], dtype=np.float64)
-            nom_e = m_res["FTFP_BERT"][eff_key]
-            nom_vn = m_res["FTFP_BERT"][vn_key]
-            nom_y = float(m_res["FTFP_BERT"][n_key])
-            g4_spread_rows.append({
-                "geometry": geom,
-                "strategy": strat_key,
-                "eff_FTFP_BERT_pct": 100.0 * nom_e,
-                "eff_min_pct": 100.0 * float(np.min(vals)),
-                "eff_max_pct": 100.0 * float(np.max(vals)),
-                "rel_envelope_pct": 100.0 * float(np.max(vals) - np.min(vals)) / max(nom_e, 1e-12),
-                "rel_rms_pct": 100.0 * float(np.std(vals)) / max(float(np.mean(vals)), 1e-12),
-                "cond_vn_FTFP_BERT_pct": 100.0 * nom_vn,
-                "cond_vn_rel_envelope_pct": 100.0 * float(np.max(vns) - np.min(vns)) / max(nom_vn, 1e-12),
-                "cond_vn_rel_rms_pct": 100.0 * float(np.std(vns)) / max(float(np.mean(vns)), 1e-12),
-                "yield10ab_FTFP_BERT": int(nom_y),
-                "yield10ab_rel_envelope_pct": 100.0 * float(np.max(y10) - np.min(y10)) / max(nom_y, 1.0),
-            })
-
-        if geom == "2024_CaloNu":
-            # Apples-to-apples 4 master_dev models sharing identical caloNu EVNT & EnableEmulsion=True geometry
-            m4 = G4_MODEL_ORDER[1:]
-            for strat_key, eff_key, vn_key, n_key in [
-                ("SR_preVetoNu", "eff_sr", "eff_vn_sr", "n_sr"),
-                ("S0_red30", "eff_s0_red", "eff_vn_s0_red", "n_s0_red"),
-                ("S0_raw40", "eff_s0_raw", "eff_vn_s0_raw", "n_s0_raw"),
-                ("S1_timing", "eff_s1_red", "eff_vn_s1_red", "n_s1_red"),
-                ("S2_pull_chi2", "eff_s2_red", "eff_vn_s2_red", "n_s2_red"),
-                ("S1_raw40_timing", "eff_s1_raw", "eff_vn_s1_raw", "n_s1_raw"),
-                ("S1_raw40_ext", "eff_s1_raw_ext", "eff_vn_s1_raw_ext", "n_s1_raw_ext"),
-            ]:
-                vals = np.array([m_res[m][eff_key] for m in m4], dtype=np.float64)
-                vns = np.array([m_res[m][vn_key] for m in m4], dtype=np.float64)
-                y10 = np.array([m_res[m][n_key] for m in m4], dtype=np.float64)
-                ref_e = m_res["FTF_BIC"][eff_key]
-                ref_vn = m_res["FTF_BIC"][vn_key]
-                ref_y = float(m_res["FTF_BIC"][n_key])
-                g4_spread_rows.append({
-                    "geometry": "2024_CaloNu_master_dev_4models",
-                    "strategy": strat_key,
-                    "eff_FTFP_BERT_pct": 100.0 * ref_e,
-                    "eff_min_pct": 100.0 * float(np.min(vals)),
-                    "eff_max_pct": 100.0 * float(np.max(vals)),
-                    "rel_envelope_pct": 100.0 * float(np.max(vals) - np.min(vals)) / max(ref_e, 1e-12),
-                    "rel_rms_pct": 100.0 * float(np.std(vals)) / max(float(np.mean(vals)), 1e-12),
-                    "cond_vn_FTFP_BERT_pct": 100.0 * ref_vn,
-                    "cond_vn_rel_envelope_pct": 100.0 * float(np.max(vns) - np.min(vns)) / max(ref_vn, 1e-12),
-                    "cond_vn_rel_rms_pct": 100.0 * float(np.std(vns)) / max(float(np.mean(vns)), 1e-12),
-                    "yield10ab_FTFP_BERT": int(ref_y),
-                    "yield10ab_rel_envelope_pct": 100.0 * float(np.max(y10) - np.min(y10)) / max(ref_y, 1.0),
-                })
-
-    # Combined full Run 3 (335.92 fb^-1) and 2022-2024 (186.18 fb^-1) lumi-weighted efficiency & yields per G4 model
-    comb_eff_by_model: dict[str, dict[str, list[float]]] = {m: {"fid": [], "sr": [], "s0": [], "s1": [], "s2": [], "s0_raw": [], "s1_raw": [], "s1_raw_ext": [], "s2_raw": []} for m in G4_MODEL_ORDER}
-    for row in g4_rows:
-        m = row["g4_model"]
-        sc = row["lumi_run3_fb"] / 10000.0
-        comb_eff_by_model[m]["fid"].append(row["n_fid"] * sc)
-        comb_eff_by_model[m]["sr"].append(row["n_sr"] * sc)
-        comb_eff_by_model[m]["s0"].append(row["n_s0_red"] * sc)
-        comb_eff_by_model[m]["s1"].append(row["n_s1_red"] * sc)
-        comb_eff_by_model[m]["s2"].append(row["n_s2_red"] * sc)
-        comb_eff_by_model[m]["s0_raw"].append(row["n_s0_raw"] * sc)
-        comb_eff_by_model[m]["s1_raw"].append(row["n_s1_raw"] * sc)
-        comb_eff_by_model[m]["s1_raw_ext"].append(row["n_s1_raw_ext"] * sc)
-        comb_eff_by_model[m]["s2_raw"].append(row["n_s2_raw"] * sc)
-
-    for strat_key, k in [
-        ("SR_preVetoNu", "sr"), ("S0_red30", "s0"), ("S0_raw40", "s0_raw"),
-        ("S1_timing", "s1"), ("S2_pull_chi2", "s2"),
-        ("S1_raw40_timing", "s1_raw"), ("S1_raw40_ext", "s1_raw_ext"),
-    ]:
-        vals = np.array([sum(comb_eff_by_model[m][k]) / sum(comb_eff_by_model[m]["fid"]) for m in G4_MODEL_ORDER])
-        vns = np.array([sum(comb_eff_by_model[m][k]) / sum(comb_eff_by_model[m]["sr"]) for m in G4_MODEL_ORDER])
-        ys = np.array([sum(comb_eff_by_model[m][k]) for m in G4_MODEL_ORDER])
-        g4_spread_rows.append({
-            "geometry": "Run3_Combined_335.92fb",
-            "strategy": strat_key,
-            "eff_FTFP_BERT_pct": 100.0 * float(vals[0]),
-            "eff_min_pct": 100.0 * float(np.min(vals)),
-            "eff_max_pct": 100.0 * float(np.max(vals)),
-            "rel_envelope_pct": 100.0 * float(np.max(vals) - np.min(vals)) / max(float(vals[0]), 1e-12),
-            "rel_rms_pct": 100.0 * float(np.std(vals)) / max(float(np.mean(vals)), 1e-12),
-            "cond_vn_FTFP_BERT_pct": 100.0 * float(vns[0]),
-            "cond_vn_rel_envelope_pct": 100.0 * float(np.max(vns) - np.min(vns)) / max(float(vns[0]), 1e-12),
-            "cond_vn_rel_rms_pct": 100.0 * float(np.std(vns)) / max(float(np.mean(vns)), 1e-12),
-            "yield10ab_FTFP_BERT": round(float(ys[0]), 2),
-            "yield10ab_rel_envelope_pct": 100.0 * float(np.max(ys) - np.min(ys)) / max(float(ys[0]), 1e-9),
-        })
+    # AUDIT-011: Strict matched-geometry G4 spreads & orthogonal CaloNu s0015 vs master_dev shift
+    decoupled_res = compute_decoupled_g4_spread_and_calonu_shift(
+        run_summary=run_summary,
+        ev=ev,
+        lumi_info=lumi_info,
+        winner_mode=winner_mode,
+        sel_red=sel_red,
+        sel_raw=sel_raw,
+    )
+    g4_spread_rows = decoupled_res["g4_spread_rows"]
+    calonu_shift_rows = decoupled_res["calonu_geometry_shift_rows"]
 
     # 2022-2024 combined yields table for nominal FTFP_BERT (both 186.18 fb^-1 and 335.92 fb^-1)
     run3_yield_rows = []
@@ -1146,7 +1760,7 @@ def task3_and_task4_evaluation(
     # ML Domain Shift assessment (F7_pz0_raw_v1 includes VetoNu0/1_raw_charge and VetoNu0/1_reduced_charge)
     m_s1_nom = m_nom & sel_red["passed_s1"]
     m_s1_oob_red = m_s1_nom & sel_red["zone_b"]  # q_red >= 30 pC (strictly outside S0 reduced-charge <30 pC domain!)
-    m_s1_oob_raw = m_s1_nom & ((ev["vn_q_raw"][:, 0] >= 40.0) | (ev["vn_q_raw"][:, 1] >= 40.0))
+    m_s1_oob_raw = m_s1_nom & ((~np.isfinite(ev["vn_q_raw"][:, 0])) | (ev["vn_q_raw"][:, 0] >= 40.0) | (~np.isfinite(ev["vn_q_raw"][:, 1])) | (ev["vn_q_raw"][:, 1] >= 40.0))
     n_s1_nom = int(np.count_nonzero(m_s1_nom))
     y_nom = ev["truth_y_inel"]
     e_nom = ev["truth_E_nu_GeV"]
@@ -1184,6 +1798,7 @@ def task3_and_task4_evaluation(
 
     write_tsv(out_dir / "t3_5models_acceptance.tsv", g4_rows)
     write_tsv(out_dir / "t3_h5_model_spread.tsv", g4_spread_rows)
+    write_tsv(out_dir / "t3_calonu_geometry_shift.tsv", calonu_shift_rows)
     write_tsv(out_dir / "t3_run3_yields.tsv", run3_yield_rows)
     write_tsv(out_dir / "t3_flux_variations.tsv", flux_rows)
     write_tsv(out_dir / "t3_raw40_vs_red30.tsv", raw_vs_red_rows)
@@ -1192,6 +1807,7 @@ def task3_and_task4_evaluation(
 
     return {
         "g4_spread": g4_spread_rows,
+        "calonu_geometry_shift": calonu_shift_rows,
         "run3_yields": run3_yield_rows,
         "flux_rows": flux_rows,
         "ml_domain_shift": ml_domain,
@@ -1380,35 +1996,47 @@ def make_figures(
     plt.close(fig)
     figs.append(p4.name)
 
-    # Fig 5: 5 Geant4 physics lists across 3 geometries + H5 model spread compression
+    # Fig 5: Matched-geometry Geant4 physics lists + H5 model spread compression (s0015 strictly separated from master_dev)
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
     g4_path = out_dir / "t3_5models_acceptance.tsv"
     g4_loaded = list(csv.DictReader(g4_path.open(), delimiter="\t"))
     for gi, geom in enumerate(["2022_2023", "2024_noCaloNu", "2024_CaloNu"]):
         rows_g = [r for r in g4_loaded if r["geometry"] == geom]
-        e_s0 = [100.0 * float(r["eff_vn_s0_red"]) for r in rows_g]
-        e_s1 = [100.0 * float(r["eff_vn_s1_red"]) for r in rows_g]
-        axes[0].plot(np.arange(len(G4_MODEL_ORDER)), e_s0, marker="s", ls="--", label=f"{geom} S0" if gi == 0 else None, color=["#1f77b4", "#ff7f0e", "#2ca02c"][gi])
-        axes[0].plot(np.arange(len(G4_MODEL_ORDER)), e_s1, marker="o", ls="-", label=f"{geom} S1 ({'s0015+master_dev' if geom == '2024_CaloNu' else 'uniform geo'})", color=["#1f77b4", "#ff7f0e", "#2ca02c"][gi])
+        if geom == "2024_CaloNu":
+            # Plot matched master_dev models (indices 1..4) separately from s0015 FTFP_BERT (index 0)
+            xs_m4 = np.arange(1, len(G4_MODEL_ORDER))
+            rows_m4 = [r for r in rows_g if r["g4_model"] != "FTFP_BERT"]
+            rows_s15 = [r for r in rows_g if r["g4_model"] == "FTFP_BERT"]
+            axes[0].plot(xs_m4, [100.0 * float(r["eff_vn_s0_red"]) for r in rows_m4], marker="s", ls="--", color="#2ca02c")
+            axes[0].plot(xs_m4, [100.0 * float(r["eff_vn_s1_red"]) for r in rows_m4], marker="o", ls="-", label="2024_CaloNu S1 (master_dev matched 4 models)", color="#2ca02c")
+            if rows_s15:
+                axes[0].plot([0], [100.0 * float(rows_s15[0]["eff_vn_s0_red"])], marker="s", ls="none", color="#9467bd")
+                axes[0].plot([0], [100.0 * float(rows_s15[0]["eff_vn_s1_red"])], marker="D", ls="none", label="2024_CaloNu S1 (s0015 ortho geo)", color="#9467bd")
+        else:
+            e_s0 = [100.0 * float(r["eff_vn_s0_red"]) for r in rows_g]
+            e_s1 = [100.0 * float(r["eff_vn_s1_red"]) for r in rows_g]
+            axes[0].plot(np.arange(len(G4_MODEL_ORDER)), e_s0, marker="s", ls="--", label=f"{geom} S0" if gi == 0 else None, color=["#1f77b4", "#ff7f0e", "#2ca02c"][gi])
+            axes[0].plot(np.arange(len(G4_MODEL_ORDER)), e_s1, marker="o", ls="-", label=f"{geom} S1 (matched 5 models)", color=["#1f77b4", "#ff7f0e", "#2ca02c"][gi])
     axes[0].set_xticks(np.arange(len(G4_MODEL_ORDER)))
     axes[0].set_xticklabels(G4_MODEL_ORDER, rotation=20, ha="right", fontsize=8.5)
     axes[0].set_ylabel(r"Conditional VetoNu Survival $N_{\mathrm{sel}} / N_{\mathrm{SR}}$ [%]")
-    axes[0].set_title("5 Geant4 Physics Lists: S0 (dashed) vs S1 (solid)")
-    axes[0].legend(fontsize=8.2)
+    axes[0].set_title("Matched-Geometry Geant4 Physics Lists: S0 (dashed) vs S1 (solid)")
+    axes[0].legend(fontsize=8.0)
 
     spr_rows = [r for r in task34_res["g4_spread"] if r["strategy"] in ("S0_red30", "S1_timing", "S2_pull_chi2", "S1_raw40_ext")]
-    g_names = ["2022_2023", "2024_noCaloNu", "2024_CaloNu", "Run3_Combined_335.92fb"]
+    g_names = ["2022_2023_matched_5models", "2024_noCaloNu_matched_5models", "2024_CaloNu_master_dev_matched_4models", "Run3_MatchedGeom_Combined_335.92fb"]
     xsp = np.arange(len(g_names))
     for si, (sk, lbl, col) in enumerate([("S0_red30", "S0 (red < 30 pC)", "#d62728"),
                                          ("S1_timing", "S1 (timing window)", "#1f77b4"),
                                          ("S2_pull_chi2", "S2 (pull + dchi2)", "#2ca02c"),
                                          ("S1_raw40_ext", "S1 raw40 (+>32ns)", "#ff7f0e")]):
         vals = [next(r["cond_vn_rel_envelope_pct"] for r in spr_rows if r["geometry"] == g and r["strategy"] == sk) for g in g_names]
-        axes[1].bar(xsp + (si - 1.5) * 0.2, vals, width=0.2, label=lbl, color=col)
+        errs = [next(r["cond_vn_paired_boot_rms_pct"] for r in spr_rows if r["geometry"] == g and r["strategy"] == sk) for g in g_names]
+        axes[1].bar(xsp + (si - 1.5) * 0.2, vals, yerr=errs, capsize=2, width=0.2, label=lbl, color=col)
     axes[1].set_xticks(xsp)
-    axes[1].set_xticklabels(["2022-23", "2024 noCaloNu", "2024 CaloNu", "Run 3 Comb."])
-    axes[1].set_ylabel(r"5-Model Spread $(\epsilon_{\mathrm{VN},\max} - \epsilon_{\mathrm{VN},\min}) / \epsilon_{\mathrm{VN},\mathrm{nom}}$ [%]")
-    axes[1].set_title(r"Hypothesis H5: VetoNu Backscatter Model Envelope Compression")
+    axes[1].set_xticklabels(["2022-23\n(5 models)", "2024 noCaloNu\n(5 models)", "2024 CaloNu\n(master_dev 4)", "Run 3 Matched\n(335.92 fb$^{-1}$)"])
+    axes[1].set_ylabel(r"Matched-Geom Spread $(\epsilon_{\mathrm{VN},\max} - \epsilon_{\mathrm{VN},\min}) / \epsilon_{\mathrm{VN},\mathrm{ref}}$ [%]")
+    axes[1].set_title(r"Hypothesis H5: Matched-Geometry VetoNu Model Envelope Compression")
     axes[1].legend(fontsize=8.5)
     fig.tight_layout()
     p5 = out_dir / "fig5_g4_models_h5.png"
@@ -1535,6 +2163,7 @@ def main() -> int:
         "task1_truth_dissection": task1_res,
         "task2_downstream_audit": task2_res,
         "task34_h5_spread": task34_res["g4_spread"],
+        "task34_calonu_geometry_shift": task34_res["calonu_geometry_shift"],
         "task34_run3_yields": task34_res["run3_yields"],
         "task34_ml_domain_shift": task34_res["ml_domain_shift"],
         "task34_timing_syst_prelim": task34_res["timing_syst_prelim"],
