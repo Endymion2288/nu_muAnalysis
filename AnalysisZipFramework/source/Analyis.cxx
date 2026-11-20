@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <glob.h>
 #include "TInterpreter.h"
+#include "TLeaf.h"
 #include "MessageService.hpp"
 #include <set>
 #include <map>
@@ -9,8 +10,9 @@
 #include <filesystem>
 #include <numeric>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 #include "GRLUtils.h"
-#include <algorithm>
 
 
 std::vector<TString> Analysis::ExpandAndSort(TString pattern) {
@@ -110,34 +112,6 @@ void Analysis::addAuxFiles(TString auxFileTreeName, std::vector<TString> auxFile
     m_auxChainSet = true;   
 }
 
-// This would be the simple way to do it if the friend tree approach worked, but it doesn't seem to be working with the current file structure.
-//  Keeping this here for reference but implementing a manual map-lookup approach instead.
-// I think the fact that the branch is called "event" in the aux files, which apparerently is a reserved name in ROOT, is causing the friend tree approach to fail.
-// void Analysis::BuildDataFrame() {
-//     if (!m_mainChainSet) {
-//             std::cerr << "Error: Main chain is not set up. Please add main files before running the analysis." << std::endl;
-//             return;
-//         }
-
-//     if (m_auxChainSet) {
-//         m_mainChain->GetListOfFiles()->Sort();
-//         m_auxChain->GetListOfFiles()->Sort();
-
-//         m_mainChain->BuildIndex("run", "eventID");
-        
-//         m_auxChain->SetAlias("evtNum", "event");
-//         m_auxChain->BuildIndex("run", "evtNum");
-//         // m_auxChain->BuildIndex("run", "event");
-//         m_mainChain->AddFriend(m_auxChain, "aux");
-//     }
-
-//     // Construct the dataframe now that the chain is fully configured
-//     m_df = std::make_unique<ROOT::RDataFrame>(*m_mainChain);
-//     m_node = *m_df;
-        // m_node = m_node->Filter("aux.myVetoNu0_rawCharge35 < 40", "Reduced charge cut");
-
-// }
-
 void Analysis::setGRL(const std::vector<TString>& grlJsons, const std::vector<TString>& grlCSVs) {
     m_runLumiDict = GRLUtils::getRunNumberLumiDict(grlCSVs);
     m_grlTimes = std::make_shared<const GRLUtils::GRLTimes>(GRLUtils::readGRLTimes(grlJsons));
@@ -149,12 +123,91 @@ namespace {
     template <typename TTime>
     void defineGRLTimeColumnsImpl(Analysis& analysis, std::shared_ptr<const GRLUtils::GRLTimes> grl) {
         analysis.Define("GoodTimes",
-            [grl](Int_t run, TTime eventTime) { return grl->stable.contains(run, static_cast<long long>(eventTime)); },
-            {"run", "eventTime"}, DATA);
+            [grl](UInt_t run, TTime eventTime) { return grl->stable.contains(static_cast<int>(run), static_cast<long long>(eventTime)); },
+            {"_run_u32", "eventTime"}, DATA);
         // Always defined (false for every event if the GRL has no excluded periods)
         analysis.Define("ExcludedTimes",
-            [grl](Int_t run, TTime eventTime) { return grl->excluded.contains(run, static_cast<long long>(eventTime)); },
-            {"run", "eventTime"}, DATA);
+            [grl](UInt_t run, TTime eventTime) { return grl->excluded.contains(static_cast<int>(run), static_cast<long long>(eventTime)); },
+            {"_run_u32", "eventTime"}, DATA);
+    }
+
+    // Typed normalizers so compiled C++ lambdas work seamlessly regardless of branch storage width.
+    void defineAsU64(Analysis& analysis, const std::string& target, const std::string& src,
+                     const std::string& type, const std::string& origin) {
+        if      (type == "ULong64_t" || type == "unsigned long long" || type == "unsigned long")
+            analysis.Define(target, [](ULong64_t v) -> ULong64_t { return v; }, {src}, ALL, origin);
+        else if (type == "Long64_t"  || type == "long long"          || type == "long")
+            analysis.Define(target, [](Long64_t v)  -> ULong64_t { return static_cast<ULong64_t>(v); }, {src}, ALL, origin);
+        else if (type == "UInt_t"    || type == "unsigned int")
+            analysis.Define(target, [](UInt_t v)    -> ULong64_t { return static_cast<ULong64_t>(v); }, {src}, ALL, origin);
+        else if (type == "Int_t"     || type == "int")
+            analysis.Define(target, [](Int_t v)     -> ULong64_t { return static_cast<ULong64_t>(static_cast<uint32_t>(v)); }, {src}, ALL, origin);
+        else
+            throw std::runtime_error(origin + ": unsupported integer type '" + type + "' for column '" + src + "'");
+    }
+
+    void defineAsU32(Analysis& analysis, const std::string& target, const std::string& src,
+                     const std::string& type, const std::string& origin) {
+        if      (type == "UInt_t"    || type == "unsigned int")
+            analysis.Define(target, [](UInt_t v)    -> UInt_t { return v; }, {src}, ALL, origin);
+        else if (type == "Int_t"     || type == "int")
+            analysis.Define(target, [](Int_t v)     -> UInt_t { return static_cast<UInt_t>(v); }, {src}, ALL, origin);
+        else if (type == "ULong64_t" || type == "unsigned long long" || type == "unsigned long")
+            analysis.Define(target, [](ULong64_t v) -> UInt_t { return static_cast<UInt_t>(v); }, {src}, ALL, origin);
+        else if (type == "Long64_t"  || type == "long long"          || type == "long")
+            analysis.Define(target, [](Long64_t v)  -> UInt_t { return static_cast<UInt_t>(v); }, {src}, ALL, origin);
+        else
+            throw std::runtime_error(origin + ": unsupported integer type '" + type + "' for column '" + src + "'");
+    }
+
+    void defineAsI32(Analysis& analysis, const std::string& target, const std::string& src,
+                     const std::string& type, const std::string& origin) {
+        if      (type == "Int_t"     || type == "int")
+            analysis.Define(target, [](Int_t v)     -> Int_t { return v; }, {src}, ALL, origin);
+        else if (type == "UInt_t"    || type == "unsigned int")
+            analysis.Define(target, [](UInt_t v)    -> Int_t { return static_cast<Int_t>(v); }, {src}, ALL, origin);
+        else if (type == "Short_t"   || type == "short")
+            analysis.Define(target, [](Short_t v)   -> Int_t { return static_cast<Int_t>(v); }, {src}, ALL, origin);
+        else if (type == "UShort_t"  || type == "unsigned short")
+            analysis.Define(target, [](UShort_t v)  -> Int_t { return static_cast<Int_t>(v); }, {src}, ALL, origin);
+        else if (type == "Long64_t"  || type == "long long" || type == "long")
+            analysis.Define(target, [](Long64_t v)  -> Int_t { return static_cast<Int_t>(v); }, {src}, ALL, origin);
+        else if (type == "ULong64_t" || type == "unsigned long long" || type == "unsigned long")
+            analysis.Define(target, [](ULong64_t v) -> Int_t { return static_cast<Int_t>(v); }, {src}, ALL, origin);
+        else
+            throw std::runtime_error(origin + ": unsupported integer type '" + type + "' for column '" + src + "'");
+    }
+
+    void defineAsDouble(Analysis& analysis, const std::string& target, const std::string& src,
+                        const std::string& type, const std::string& origin) {
+        if      (type == "Double_t"  || type == "double")
+            analysis.Define(target, [](Double_t v)  -> Double_t { return v; }, {src}, ALL, origin);
+        else if (type == "Float_t"   || type == "float")
+            analysis.Define(target, [](Float_t v)   -> Double_t { return static_cast<Double_t>(v); }, {src}, ALL, origin);
+        else if (type == "Int_t"     || type == "int")
+            analysis.Define(target, [](Int_t v)     -> Double_t { return static_cast<Double_t>(v); }, {src}, ALL, origin);
+        else if (type == "UInt_t"    || type == "unsigned int")
+            analysis.Define(target, [](UInt_t v)    -> Double_t { return static_cast<Double_t>(v); }, {src}, ALL, origin);
+        else if (type == "Long64_t"  || type == "long long" || type == "long")
+            analysis.Define(target, [](Long64_t v)  -> Double_t { return static_cast<Double_t>(v); }, {src}, ALL, origin);
+        else if (type == "ULong64_t" || type == "unsigned long long" || type == "unsigned long")
+            analysis.Define(target, [](ULong64_t v) -> Double_t { return static_cast<Double_t>(v); }, {src}, ALL, origin);
+        else
+            throw std::runtime_error(origin + ": unsupported numeric type '" + type + "' for column '" + src + "'");
+    }
+
+    void defineAsFloat(Analysis& analysis, const std::string& target, const std::string& src,
+                       const std::string& type, const std::string& origin) {
+        if      (type == "Float_t"   || type == "float")
+            analysis.Define(target, [](Float_t v)   -> Float_t { return v; }, {src}, ALL, origin);
+        else if (type == "Double_t"  || type == "double")
+            analysis.Define(target, [](Double_t v)  -> Float_t { return static_cast<Float_t>(v); }, {src}, ALL, origin);
+        else if (type == "Int_t"     || type == "int")
+            analysis.Define(target, [](Int_t v)     -> Float_t { return static_cast<Float_t>(v); }, {src}, ALL, origin);
+        else if (type == "UInt_t"    || type == "unsigned int")
+            analysis.Define(target, [](UInt_t v)    -> Float_t { return static_cast<Float_t>(v); }, {src}, ALL, origin);
+        else
+            throw std::runtime_error(origin + ": unsupported float type '" + type + "' for column '" + src + "'");
     }
 }
 
@@ -388,6 +441,57 @@ void Analysis::applySelection() {
     INFO("Booked ", m_histResults.size(), " histograms (", m_nHistSkipped, " skipped for this sample / reduced charge source; use -v for details).");
 }
 
+void Analysis::defineNormalizedIdentityColumns() {
+    const std::string origin = "identity normalization";
+    defineAsU32(*this, "_run_u32", "run", m_node->GetColumnType("run"), origin);
+    m_internalTimingColumns.push_back("_run_u32");
+
+    defineAsU64(*this, "_eventID_u64", "eventID", m_node->GetColumnType("eventID"), origin);
+    m_internalTimingColumns.push_back("_eventID_u64");
+
+    if (isColumnDefined("BCID")) {
+        defineAsI32(*this, "_bcid_i32", "BCID", m_node->GetColumnType("BCID"), origin);
+    } else {
+        Define("_bcid_i32", [](UInt_t) -> Int_t { return -1; }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_bcid_i32");
+
+    if (isColumnDefined("longTracks")) {
+        defineAsI32(*this, "_longTracks_i32", "longTracks", m_node->GetColumnType("longTracks"), origin);
+    } else {
+        Define("_longTracks_i32", [](UInt_t) -> Int_t { return 0; }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_longTracks_i32");
+
+    if (isColumnDefined("VetoNu0_status")) {
+        defineAsI32(*this, "_vn0_status_i32", "VetoNu0_status", m_node->GetColumnType("VetoNu0_status"), origin);
+    } else {
+        Define("_vn0_status_i32", [](UInt_t) -> Int_t { return 0; }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_vn0_status_i32");
+
+    if (isColumnDefined("VetoNu1_status")) {
+        defineAsI32(*this, "_vn1_status_i32", "VetoNu1_status", m_node->GetColumnType("VetoNu1_status"), origin);
+    } else {
+        Define("_vn1_status_i32", [](UInt_t) -> Int_t { return 0; }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_vn1_status_i32");
+
+    if (isColumnDefined("VetoNu0_raw_charge")) {
+        defineAsFloat(*this, "_vn0_raw_f32", "VetoNu0_raw_charge", m_node->GetColumnType("VetoNu0_raw_charge"), origin);
+    } else {
+        Define("_vn0_raw_f32", [](UInt_t) -> Float_t { return std::numeric_limits<Float_t>::quiet_NaN(); }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_vn0_raw_f32");
+
+    if (isColumnDefined("VetoNu1_raw_charge")) {
+        defineAsFloat(*this, "_vn1_raw_f32", "VetoNu1_raw_charge", m_node->GetColumnType("VetoNu1_raw_charge"), origin);
+    } else {
+        Define("_vn1_raw_f32", [](UInt_t) -> Float_t { return std::numeric_limits<Float_t>::quiet_NaN(); }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_vn1_raw_f32");
+}
+
 // Main setup function that builds the dataframe and sets up the aux chain if present
 void Analysis::BuildDataFrame() {
 
@@ -417,10 +521,14 @@ void Analysis::BuildDataFrame() {
     // 2024 dual calorimeter readout: Calo* -> CaloLo* if there is no single-readout Calo
     setupCaloCompatibility();
 
+    // Normalized 64-bit eventID, 32-bit run, BCID, and VetoNu status/raw columns
+    defineNormalizedIdentityColumns();
+
     // ── Built-in definitions ────────────────────────────────────────────────
     // These stay in C++ because the built-in reduced-charge code relies on them.
     // All other definitions are in config/definitions.yaml (applied at the end of this function).
-    // Run periods (strictly non-overlapping across 2022–2026 DATA and MC families)
+    // Run periods (strictly non-overlapping across 2022–2026 DATA and MC families;
+    // 2023/2024 boundary unified at 14000 across Analyis.cxx and TimingCalibration.cxx).
     const bool hasNativeReducedCharge = isColumnDefined("VetoNu0_reduced_charge") && isColumnDefined("VetoNu1_reduced_charge");
     Define("isCaloNuPeriod", "15821 <= run  && run <= 16924", DATA);
     Define("isCaloNuPeriod", "(200137 <= run && run <= 200147) || (200172 <= run && run <= 200183)", ASIMOV);  // all MC
@@ -438,12 +546,50 @@ void Analysis::BuildDataFrame() {
     Define("isDeadVetoNuRun", "false", ASIMOV);
     Define("isBrokenPsP0013Run", hasNativeReducedCharge ? "false" : "(19413 <= run && run <= 20142)", DATA);
     Define("isBrokenPsP0013Run", "false", ASIMOV);
-    Define("Preshower0_charge_eff", "(isBrokenPsP0013Run && Preshower0_charge <= 0.0f) ? (0.928f * Preshower0_raw_charge) : Preshower0_charge", DATA);
-    Define("Preshower0_charge_eff", "Preshower0_charge", ASIMOV);
-    Define("Preshower1_charge_eff", "(isBrokenPsP0013Run && Preshower1_charge <= 0.0f) ? (0.928f * Preshower1_raw_charge) : Preshower1_charge", DATA);
-    Define("Preshower1_charge_eff", "Preshower1_charge", ASIMOV);
 
-    // Scintillator status flags (data only; used by the built-in GoodScintillatorStatus)
+    // Unified p0013 Preshower effective charge (AUDIT-006, identical across Analyis.cxx & scanners)
+    if (isColumnDefined("Preshower0_charge")) {
+        defineAsFloat(*this, "_ps0_fit_f32", "Preshower0_charge", m_node->GetColumnType("Preshower0_charge"), "p0013 PS");
+        m_internalTimingColumns.push_back("_ps0_fit_f32");
+        if (isColumnDefined("Preshower0_raw_charge")) {
+            defineAsFloat(*this, "_ps0_raw_f32", "Preshower0_raw_charge", m_node->GetColumnType("Preshower0_raw_charge"), "p0013 PS");
+        } else {
+            Define("_ps0_raw_f32", [](UInt_t) -> Float_t { return std::numeric_limits<Float_t>::quiet_NaN(); }, {"_run_u32"}, ALL, "p0013 PS");
+        }
+        m_internalTimingColumns.push_back("_ps0_raw_f32");
+        Define("Preshower0_charge_eff",
+            [](bool brokenPs, Float_t qFit, Float_t qRaw) -> Float_t {
+                return ReducedChargePolicy::computeEffectivePreshowerCharge(brokenPs, qFit, qRaw);
+            },
+            {"isBrokenPsP0013Run", "_ps0_fit_f32", "_ps0_raw_f32"}, DATA, "p0013 PS");
+        Define("Preshower0_charge_eff",
+            [](Float_t qFit) -> Float_t {
+                return ReducedChargePolicy::computeEffectivePreshowerCharge(false, qFit, qFit);
+            },
+            {"_ps0_fit_f32"}, ASIMOV, "p0013 PS");
+    }
+    if (isColumnDefined("Preshower1_charge")) {
+        defineAsFloat(*this, "_ps1_fit_f32", "Preshower1_charge", m_node->GetColumnType("Preshower1_charge"), "p0013 PS");
+        m_internalTimingColumns.push_back("_ps1_fit_f32");
+        if (isColumnDefined("Preshower1_raw_charge")) {
+            defineAsFloat(*this, "_ps1_raw_f32", "Preshower1_raw_charge", m_node->GetColumnType("Preshower1_raw_charge"), "p0013 PS");
+        } else {
+            Define("_ps1_raw_f32", [](UInt_t) -> Float_t { return std::numeric_limits<Float_t>::quiet_NaN(); }, {"_run_u32"}, ALL, "p0013 PS");
+        }
+        m_internalTimingColumns.push_back("_ps1_raw_f32");
+        Define("Preshower1_charge_eff",
+            [](bool brokenPs, Float_t qFit, Float_t qRaw) -> Float_t {
+                return ReducedChargePolicy::computeEffectivePreshowerCharge(brokenPs, qFit, qRaw);
+            },
+            {"isBrokenPsP0013Run", "_ps1_fit_f32", "_ps1_raw_f32"}, DATA, "p0013 PS");
+        Define("Preshower1_charge_eff",
+            [](Float_t qFit) -> Float_t {
+                return ReducedChargePolicy::computeEffectivePreshowerCharge(false, qFit, qFit);
+            },
+            {"_ps1_fit_f32"}, ASIMOV, "p0013 PS");
+    }
+
+    // Scintillator status flags (data only; used by the built-in GoodScintillatorStatus & CaloNu cleaning)
     if (!isMC) {
         Define("BadVetoStatus", "Veto20_status == 528 || Veto21_status == 528", DATA);
         Define("GoodVetoNuStatus", "((VetoNu0_status == 0 || VetoNu0_status == 1) && (VetoNu1_status == 0 || VetoNu1_status == 1)) || (VetoNu0_status == 0 && VetoNu1_status == 16)", DATA);
@@ -452,25 +598,24 @@ void Analysis::BuildDataFrame() {
     // ── VetoNu reduced charge ─────────────────────────────────────────────
     // Priority: 1) aux (waveform) NTuples, 2) branches already in the input NTuple, 3) stop with an error.
     // --no-reduced-charge skips all of this and the VetoNu veto uses the raw charge instead.
-    // TODO: once definitions/cuts/histograms are configurable, only load the reduced charge
-    //       if something actually depends on it.
-
     if (!useReducedCharge) {
         m_reducedChargeSource = ReducedChargeSource::None;
         INFO("Reduced charge disabled (--no-reduced-charge): VetoNu veto will use the raw charge.");
+        defineReducedChargeNativeOrNone();
     } else if (m_auxChainSet) {
         m_reducedChargeSource = ReducedChargeSource::Aux;
         if (hasNativeReducedCharge) {
             WARNING("Input NTuple already contains VetoNu*_reduced_charge, but aux files were provided: the aux values take priority and will overwrite them.");
         }
         INFO("Reduced charge source: aux (waveform) NTuples.");
-        defineReducedChargeFromAux();
+        defineReducedChargeFromAux(hasNativeReducedCharge);
     } else if (hasNativeReducedCharge) {
         m_reducedChargeSource = ReducedChargeSource::Native;
         INFO("Reduced charge source: branches in the input NTuple.");
         if (!isMC) {
             WARNING("Collision data is using native NTuple VetoNu*_reduced_charge without aux waveform override; ensure file_config_run3.yaml is passed for calibrated Run 3 reduced charge.");
         }
+        defineReducedChargeNativeOrNone();
     } else {
         ERROR("The selection uses the VetoNu reduced charge, but no aux (waveform) files were provided and the input NTuple has no VetoNu*_reduced_charge branches.");
         ERROR("Either add 'waveform_paths' for this run to the file config, or run with --no-reduced-charge to veto on the raw VetoNu charge.");
@@ -491,6 +636,13 @@ void Analysis::BuildDataFrame() {
     // After all built-in columns, so they can use them (period flags, reduced charge, GoodTimes, ...)
     applyDefinitions();
 
+    // ── MANDATORY COLLISION DATA BLINDING GUARD (AUDIT-001) ─────────────────
+    // Enforced as a single, conservative, versioned unnamed RDataFrame filter on DATA
+    // BEFORE m_eventIDNode, BEFORE nEventsBeforeCuts, BEFORE any pre-cut histograms,
+    // BEFORE cutflow, and BEFORE snapshots. Masked SR-ZoneB mock DATA events disappear
+    // with exact zero diff from every persisted output and count.
+    applyDataBlindingGuard();
+
     // Summary of all added columns (full list with -v)
     std::map<std::string, int> perOrigin;
     for (const auto& r : m_definitionLog) perOrigin[r.origin]++;
@@ -500,71 +652,152 @@ void Analysis::BuildDataFrame() {
     for (const auto& r : m_definitionLog) DEBUG("  ", r.kind, " ", r.name, " = ", r.expression, "  [", r.dataType, ", ", r.origin, "]");
 
 
-    // This needs to go at the end of all the definitions, otherwise the aux columns won't be available for cuts
+    // This needs to go AFTER all definitions AND AFTER applyDataBlindingGuard() so
+    // eventID_pass inherits the blinding filter and never contains blinded SR-ZoneB rows.
     m_eventIDNode = m_node;
 }
 
-// Load the reduced VetoNu charge from the aux (waveform) NTuples via an eventID lookup,
-// and define the columns needed to decide whether to trust it (with raw-charge fallback)
-void Analysis::defineReducedChargeFromAux() {
-    // Capture whether the main PHYS NTuple natively had reduced charge before Redefine()
-    // (distinguishes 2025/p0013 vs 2025/p0014 for broken Preshower localtime runs 19413..20142).
-    const bool hasNativeRedQ = isColumnDefined("VetoNu0_reduced_charge") && isColumnDefined("VetoNu1_reduced_charge");
+// Load the reduced VetoNu charge from the aux (waveform) NTuples via a full 96-bit
+// (uint32_t run, uint64_t eventID) lookup, detect duplicate keys fail-closed,
+// cross-check BCID when available, and evaluate the unified ReducedChargePolicy state machine.
+void Analysis::defineReducedChargeFromAux(bool hasNativeRedQ) {
+    struct AuxData {
+        float charge35_nu0{std::numeric_limits<float>::quiet_NaN()};
+        float charge35_nu1{std::numeric_limits<float>::quiet_NaN()};
+        uint16_t bcid{0xFFFFu};
+        uint32_t flags0{0u};
+        uint32_t flags1{0u};
+        bool hasMetaFlags{false};
+        bool duplicateConflict{false};
+    };
 
-    // Build a lookup map from the aux chain manually
-    // Key: ((uint64_t)run << 32) | (uint32_t)event, Value: struct of aux quantities
-    struct AuxData { float charge35_nu0; float charge35_nu1; };
-
-    auto auxMap = std::make_shared<std::unordered_map<uint64_t, AuxData>>();
-
-    Int_t  run, evt;
-    float charge35_nu0, charge35_nu1;
-
-    // Only read the four branches we need (GetEntry would otherwise decompress every branch)
-    m_auxChain->SetBranchStatus("*", false);
-    for (const char* b : {"run", "event", "myVetoNu0_rawCharge35", "myVetoNu1_rawCharge35"}) {
-        m_auxChain->SetBranchStatus(b, true);
-    }
-
-    m_auxChain->SetBranchAddress("run",                   &run);
-    m_auxChain->SetBranchAddress("event",                 &evt);
-    m_auxChain->SetBranchAddress("myVetoNu0_rawCharge35", &charge35_nu0);
-    m_auxChain->SetBranchAddress("myVetoNu1_rawCharge35", &charge35_nu1);
+    auto auxMap = std::make_shared<std::unordered_map<
+        ReducedChargePolicy::EventKey, AuxData, ReducedChargePolicy::EventKeyHash>>();
 
     Long64_t nAux = m_auxChain->GetEntries();
     if (nAux == 0) {
         ERROR("Warning: Aux chain has no entries. Check aux file paths and tree name.");
         throw std::runtime_error("Unable to open aux files.");
     }
-    auxMap->reserve(static_cast<size_t>(nAux));
-    INFO("Loading ", nAux, " aux entries into lookup map...");
-    for (Long64_t i = 0; i < nAux; ++i) {
-        m_auxChain->GetEntry(i);
-        const uint64_t key = getLookupKey(run, evt);
+    m_auxChain->LoadTree(0);
 
-        if (auxMap->find(key) != auxMap->end()) {
-            ERROR("Warning: Duplicate (run, event) pair in aux chain: (", run, ", ", evt, "). Overwriting previous entry.");
-        }
+    TLeaf* runLeaf = m_auxChain->GetLeaf("run");
+    TLeaf* evtLeaf = m_auxChain->GetLeaf("event");
+    if (!runLeaf || !evtLeaf) {
+        throw std::runtime_error("Aux tree is missing required 'run' or 'event' branch.");
+    }
+    const std::string runType = runLeaf->GetTypeName();
+    const std::string evtType = evtLeaf->GetTypeName();
 
-        (*auxMap)[key] = {charge35_nu0, charge35_nu1};
+    Int_t runI32 = 0;
+    UInt_t runU32 = 0;
+    const bool runIsU32 = (runType == "UInt_t" || runType == "unsigned int");
+
+    Int_t evtI32 = 0;
+    UInt_t evtU32 = 0;
+    Long64_t evtI64 = 0;
+    ULong64_t evtU64 = 0;
+    enum class EvtKind { I32, U32, I64, U64 } evtKind = EvtKind::I32;
+    if      (evtType == "ULong64_t" || evtType == "unsigned long long" || evtType == "ULong_t") evtKind = EvtKind::U64;
+    else if (evtType == "Long64_t"  || evtType == "long long"          || evtType == "Long_t")  evtKind = EvtKind::I64;
+    else if (evtType == "UInt_t"    || evtType == "unsigned int")                               evtKind = EvtKind::U32;
+    else if (evtType == "Int_t"     || evtType == "int")                                        evtKind = EvtKind::I32;
+    else throw std::runtime_error("Unsupported aux 'event' branch type: " + evtType);
+
+    Float_t charge35_nu0 = std::numeric_limits<Float_t>::quiet_NaN();
+    Float_t charge35_nu1 = std::numeric_limits<Float_t>::quiet_NaN();
+    UShort_t auxBcid = 0xFFFFu;
+    UInt_t auxFlags0 = 0u, auxFlags1 = 0u;
+    const bool hasAuxBcid = (m_auxChain->GetBranch("rc_bcid") != nullptr);
+    const bool hasAuxFlags = (m_auxChain->GetBranch("rc_flags_vn0") != nullptr &&
+                              m_auxChain->GetBranch("rc_flags_vn1") != nullptr);
+
+    // Only read the branches we need (GetEntry would otherwise decompress every branch)
+    m_auxChain->SetBranchStatus("*", false);
+    for (const char* b : {"run", "event", "myVetoNu0_rawCharge35", "myVetoNu1_rawCharge35"}) {
+        m_auxChain->SetBranchStatus(b, true);
+    }
+    if (runIsU32) m_auxChain->SetBranchAddress("run", &runU32);
+    else          m_auxChain->SetBranchAddress("run", &runI32);
+
+    switch (evtKind) {
+        case EvtKind::U64: m_auxChain->SetBranchAddress("event", &evtU64); break;
+        case EvtKind::I64: m_auxChain->SetBranchAddress("event", &evtI64); break;
+        case EvtKind::U32: m_auxChain->SetBranchAddress("event", &evtU32); break;
+        case EvtKind::I32: m_auxChain->SetBranchAddress("event", &evtI32); break;
+    }
+    m_auxChain->SetBranchAddress("myVetoNu0_rawCharge35", &charge35_nu0);
+    m_auxChain->SetBranchAddress("myVetoNu1_rawCharge35", &charge35_nu1);
+
+    if (hasAuxBcid) {
+        m_auxChain->SetBranchStatus("rc_bcid", true);
+        m_auxChain->SetBranchAddress("rc_bcid", &auxBcid);
+    }
+    if (hasAuxFlags) {
+        m_auxChain->SetBranchStatus("rc_flags_vn0", true);
+        m_auxChain->SetBranchStatus("rc_flags_vn1", true);
+        m_auxChain->SetBranchAddress("rc_flags_vn0", &auxFlags0);
+        m_auxChain->SetBranchAddress("rc_flags_vn1", &auxFlags1);
     }
 
-    INFO("Loaded ", auxMap->size(), " unique (run, event) pairs.");
+    auxMap->reserve(static_cast<size_t>(nAux));
+    m_nAuxDuplicateKeysLoaded = 0;
+    INFO("Loading ", nAux, " aux entries into 64-bit (run, eventID) lookup map (event type=", evtType,
+         ", has_bcid=", (hasAuxBcid ? 1 : 0), ", has_flags=", (hasAuxFlags ? 1 : 0), ")...");
+    for (Long64_t i = 0; i < nAux; ++i) {
+        m_auxChain->GetEntry(i);
+        const uint32_t rKey = runIsU32 ? static_cast<uint32_t>(runU32) : static_cast<uint32_t>(runI32);
+        uint64_t eKey = 0ull;
+        switch (evtKind) {
+            case EvtKind::U64: eKey = static_cast<uint64_t>(evtU64); break;
+            case EvtKind::I64: eKey = static_cast<uint64_t>(evtI64); break;
+            case EvtKind::U32: eKey = static_cast<uint64_t>(evtU32); break;
+            case EvtKind::I32: eKey = static_cast<uint64_t>(static_cast<uint32_t>(evtI32)); break;
+        }
+        const ReducedChargePolicy::EventKey key = makeEventKey(rKey, eKey);
+
+        AuxData row;
+        row.charge35_nu0 = charge35_nu0;
+        row.charge35_nu1 = charge35_nu1;
+        row.bcid = hasAuxBcid ? static_cast<uint16_t>(auxBcid) : 0xFFFFu;
+        row.flags0 = hasAuxFlags ? static_cast<uint32_t>(auxFlags0) : 0u;
+        row.flags1 = hasAuxFlags ? static_cast<uint32_t>(auxFlags1) : 0u;
+        row.hasMetaFlags = hasAuxFlags;
+        row.duplicateConflict = false;
+
+        auto [it, inserted] = auxMap->emplace(key, row);
+        if (!inserted) {
+            // Fail-closed: NEVER silently overwrite duplicate (run, eventID) aux keys
+            ++m_nAuxDuplicateKeysLoaded;
+            it->second.duplicateConflict = true;
+            it->second.charge35_nu0 = std::numeric_limits<float>::quiet_NaN();
+            it->second.charge35_nu1 = std::numeric_limits<float>::quiet_NaN();
+            it->second.flags0 |= ReducedChargePolicy::kDuplicateKey;
+            it->second.flags1 |= ReducedChargePolicy::kDuplicateKey;
+        }
+    }
+
+    INFO("Loaded ", auxMap->size(), " unique 64-bit (run, eventID) aux keys.");
+    if (m_nAuxDuplicateKeysLoaded > 0) {
+        ERROR("Detected ", m_nAuxDuplicateKeysLoaded,
+              " duplicate (run, eventID) entries in aux chain! All conflicting keys marked FAIL-CLOSED.");
+    }
     m_auxChain->ResetBranchAddresses(); // the addresses above point to local variables
 
-    // Inject aux quantities as new columns via Define()
-    // Capture auxMap by shared_ptr so it stays alive.
-    // Veto status bit 512 denotes a valid hit on the second digitizer (CaloNu period specific).
-    Define("GoodVeto20Hit",     [](int status) { return (status & ~512) == 0; }, {"Veto20_status"});
-    Define("GoodVeto21Hit",     [](int status) { return (status & ~512) == 0; }, {"Veto21_status"});
-    Define("GoodPreshower0Hit", [](int status) { return (status & ~512) == 0; }, {"Preshower0_status"});
-    Define("GoodPreshower1Hit", [](int status) { return (status & ~512) == 0; }, {"Preshower1_status"});
+    // Strict reference waveform status: passes ONLY 0 and 512 (rejects bit 4 = 16 GFIT_FAILED,
+    // bit 1 = 2 SECONDARY, bit 2 = 4 WAVE_OVERFLOW, negative sentinels, unknown bits).
+    Define("GoodVeto20Hit",     [](int status) { return ReducedChargePolicy::isStrictGoodTimingStatus(status); }, {"Veto20_status"});
+    Define("GoodVeto21Hit",     [](int status) { return ReducedChargePolicy::isStrictGoodTimingStatus(status); }, {"Veto21_status"});
+    Define("GoodPreshower0Hit", [](int status) { return ReducedChargePolicy::isStrictGoodTimingStatus(status); }, {"Preshower0_status"});
+    Define("GoodPreshower1Hit", [](int status) { return ReducedChargePolicy::isStrictGoodTimingStatus(status); }, {"Preshower1_status"});
     if (isColumnDefined("Timing0_status") && isColumnDefined("Timing1_status") &&
         isColumnDefined("Timing2_status") && isColumnDefined("Timing3_status")) {
         Define("GoodTimingHit",
             [](int s0, int s1, int s2, int s3) {
-                return ((s0 & ~512) == 0) || ((s1 & ~512) == 0) ||
-                       ((s2 & ~512) == 0) || ((s3 & ~512) == 0);
+                return ReducedChargePolicy::isStrictGoodTimingStatus(s0) ||
+                       ReducedChargePolicy::isStrictGoodTimingStatus(s1) ||
+                       ReducedChargePolicy::isStrictGoodTimingStatus(s2) ||
+                       ReducedChargePolicy::isStrictGoodTimingStatus(s3);
             },
             {"Timing0_status", "Timing1_status", "Timing2_status", "Timing3_status"});
     } else {
@@ -572,82 +805,227 @@ void Analysis::defineReducedChargeFromAux() {
     }
 
     Define("TimingOK",
-        [hasNativeRedQ](Int_t runNum, bool v20, bool v21, bool ps0, bool ps1, bool trig) -> bool {
-            if (runNum < 18500) {
+        [hasNativeRedQ](UInt_t runNum, bool v20, bool v21, bool ps0, bool ps1, bool trig) -> bool {
+            if (runNum < 18500u) {
                 // 2022-2024 Ben Wilson waveform files use Veto2 and Preshower0/1 only
                 return v20 || v21 || ps0 || ps1;
             }
             // 2025-2026 raw_reduced_charge_dumper uses Veto2 -> Preshower0/1 -> Timing0..3,
             // skipping broken Preshower localtime on 2025/p0013 runs 19413..20142.
-            const bool brokenP0013PS = (!hasNativeRedQ) && (runNum >= 19413 && runNum <= 20142);
+            const bool brokenP0013PS = (!hasNativeRedQ) && (runNum >= 19413u && runNum <= 20142u);
             return v20 || v21 || trig || (!brokenP0013PS && (ps0 || ps1));
         },
-        {"run", "GoodVeto20Hit", "GoodVeto21Hit", "GoodPreshower0Hit", "GoodPreshower1Hit", "GoodTimingHit"});
+        {"_run_u32", "GoodVeto20Hit", "GoodVeto21Hit", "GoodPreshower0Hit", "GoodPreshower1Hit", "GoodTimingHit"});
     if (!isMC) Define("GoodScintillatorStatus", "TimingOK && GoodVetoNuStatus && !BadVetoStatus", DATA);
 
-    // If the input also has native reduced-charge branches, Redefine them with the aux values
+    const bool sampleIsMC = isMC;
+    auto makeEvalFn = [auxMap, sampleIsMC](bool isLayer0) {
+        return [auxMap, sampleIsMC, isLayer0](UInt_t runNum, ULong64_t eventID64, Int_t physBcid,
+                                              Int_t longTracks, bool timingOK, Int_t vnStatus,
+                                              Float_t rawCharge) -> ReducedChargePolicy::LayerEvaluation {
+            ReducedChargePolicy::LayerInput in;
+            in.useReducedCharge = true;
+            in.isAuxSource = true;
+            in.isMC = sampleIsMC;
+            in.timingOK = timingOK;
+            in.longTracks = longTracks;
+            in.vnStatus = vnStatus;
+            in.qRaw = rawCharge;
+
+            const auto key = Analysis::makeEventKey(static_cast<uint32_t>(runNum), static_cast<uint64_t>(eventID64));
+            const auto it = auxMap->find(key);
+            if (it != auxMap->end()) {
+                in.auxFound = true;
+                in.auxDuplicateConflict = it->second.duplicateConflict;
+                in.hasAuxMetaFlags = it->second.hasMetaFlags;
+                in.auxMetaFlags = isLayer0 ? it->second.flags0 : it->second.flags1;
+                in.qRedIn = isLayer0 ? it->second.charge35_nu0 : it->second.charge35_nu1;
+                if (physBcid >= 0 && physBcid < 3564 && it->second.bcid != 0xFFFFu) {
+                    in.auxBcidMismatch = (static_cast<uint16_t>(physBcid) != it->second.bcid);
+                }
+            } else {
+                in.auxFound = false;
+                in.qRedIn = std::numeric_limits<float>::quiet_NaN();
+            }
+            return ReducedChargePolicy::evaluateLayer(in);
+        };
+    };
+
+    Define("_rc_eval_vn0", makeEvalFn(true),
+           {"_run_u32", "_eventID_u64", "_bcid_i32", "_longTracks_i32", "TimingOK", "_vn0_status_i32", "_vn0_raw_f32"},
+           ALL, "aux reduced charge");
+    Define("_rc_eval_vn1", makeEvalFn(false),
+           {"_run_u32", "_eventID_u64", "_bcid_i32", "_longTracks_i32", "TimingOK", "_vn1_status_i32", "_vn1_raw_f32"},
+           ALL, "aux reduced charge");
+    m_internalTimingColumns.push_back("_rc_eval_vn0");
+    m_internalTimingColumns.push_back("_rc_eval_vn1");
+
+    // If the input also has native reduced-charge branches, Redefine them with the unified aux state
     auto defineOrRedefine = [this](const std::string& name, auto f, const ROOT::RDF::ColumnNames_t& cols) {
         if (isColumnDefined(name)) Redefine(name, f, cols, "aux reduced charge");
         else                       Define(name, f, cols, ALL, "aux reduced charge");
     };
 
-    auto makeLookupFn = [this, auxMap](bool isLayer0) {
-        return [this, auxMap, isLayer0](Int_t runNum, Int_t eventID, Int_t longTracks,
-                                        bool TimingOK, float rawCharge) -> float {
-            const uint64_t key = getLookupKey(runNum, eventID);
-            const auto it = auxMap->find(key);
-            if (it != auxMap->end()) {
-                const float reduced_charge = isLayer0 ? it->second.charge35_nu0 : it->second.charge35_nu1;
-                // Stage T6 audit on run 11613 proved exact 0.0f aux reduced-charge on MIP muons (rawCharge > 30 pC)
-                // occurs in both Waveforms-2023 (e.g. ev 23803299 when Veto2 saturates) and 2024 aux files.
-                const bool isZeroBug = (reduced_charge == 0.0f) && (rawCharge > 30.0f);
-                if (!TimingOK || std::isnan(reduced_charge) || isZeroBug) {
-                    return -1.0f;
-                }
-                return std::max(reduced_charge, 0.0f);
+    defineOrRedefine("VetoNu0_reduced_charge",
+                     [](const ReducedChargePolicy::LayerEvaluation& e) -> Float_t { return e.effectiveRedQ; },
+                     {"_rc_eval_vn0"});
+    defineOrRedefine("VetoNu1_reduced_charge",
+                     [](const ReducedChargePolicy::LayerEvaluation& e) -> Float_t { return e.effectiveRedQ; },
+                     {"_rc_eval_vn1"});
+
+    Define("AuxLookupSuccess",
+        [auxMap](UInt_t runNum, ULong64_t eventID64, Int_t physBcid, Int_t longTracks) -> bool {
+            if (longTracks <= 0) return true;
+            const auto it = auxMap->find(Analysis::makeEventKey(static_cast<uint32_t>(runNum), static_cast<uint64_t>(eventID64)));
+            if (it == auxMap->end()) return false;
+            if (it->second.duplicateConflict) return false;
+            if (physBcid >= 0 && physBcid < 3564 && it->second.bcid != 0xFFFFu &&
+                static_cast<uint16_t>(physBcid) != it->second.bcid) {
+                return false;
             }
-            if (longTracks <= 0) {
-                return -1.0f;
-            }
-            ERROR("Warning: Missing aux data for eventID ", eventID, " in run ", runNum,
-                  " (longTracks=", longTracks, "). Setting reduced charge to -99999.");
-            if (isLayer0) m_NVetoNu0_missing_aux++;
-            else          m_NVetoNu1_missing_aux++;
-            return -99999.f;
-        };
-    };
+            return true;
+        },
+        {"_run_u32", "_eventID_u64", "_bcid_i32", "_longTracks_i32"}, ALL, "aux reduced charge");
 
-    defineOrRedefine("VetoNu0_reduced_charge", makeLookupFn(true),
-                     {"run", "eventID", "longTracks", "TimingOK", "VetoNu0_raw_charge"});
-    defineOrRedefine("VetoNu1_reduced_charge", makeLookupFn(false),
-                     {"run", "eventID", "longTracks", "TimingOK", "VetoNu1_raw_charge"});
+    Define("validReducedVetoNu0Charge",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.valid; },
+           {"_rc_eval_vn0"}, ALL, "aux reduced charge");
+    Define("validReducedVetoNu1Charge",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.valid; },
+           {"_rc_eval_vn1"}, ALL, "aux reduced charge");
 
-    Define("AuxLookupSuccess", [auxMap, this](Int_t runNum, Int_t eventID, Int_t longTracks) -> bool {
-        if (longTracks <= 0) return true;
-        return auxMap->count(getLookupKey(runNum, eventID)) > 0;
-    }, {"run", "eventID", "longTracks"});
-
-    Define("validReducedVetoNu0Charge", "AuxLookupSuccess && VetoNu0_reduced_charge >= 0");
-    Define("validReducedVetoNu1Charge", "AuxLookupSuccess && VetoNu1_reduced_charge >= 0");
-
+    // Side-effect-free fallback columns (post-guard counters computed lazily in Run()).
+    // Fail-closed: if fallback is required AND zoneA is false (e.g., duplicate/missing aux,
+    // nonfinite raw, missing waveform), return +99999.f so legacy cuts.yaml '< 40' rejects it.
     Define("fallbackVetoNu0Charge",
-        [this](bool validReducedVetoNu0Charge, float VetoNu0_raw_charge) -> float {
-            if (!validReducedVetoNu0Charge) {
-                m_NVetoNu0_fallbacks++;
-                return VetoNu0_raw_charge;
+        [](const ReducedChargePolicy::LayerEvaluation& e, Float_t qRaw) -> Float_t {
+            if (!e.usedFallback) return -1234.f;
+            if (!e.zoneA && (!std::isfinite(qRaw) || qRaw < ReducedChargePolicy::kRawChargeFallbackZoneACutPC)) {
+                return 99999.f;
             }
-            return -1234.f; // Return -1234.f to indicate no fallback needed
-        }, {"validReducedVetoNu0Charge", "VetoNu0_raw_charge"});
-
+            return qRaw;
+        }, {"_rc_eval_vn0", "_vn0_raw_f32"}, ALL, "aux reduced charge");
     Define("fallbackVetoNu1Charge",
-        [this](bool validReducedVetoNu1Charge, float VetoNu1_raw_charge) -> float {
-            if (!validReducedVetoNu1Charge) {
-                m_NVetoNu1_fallbacks++;
-                return VetoNu1_raw_charge;
+        [](const ReducedChargePolicy::LayerEvaluation& e, Float_t qRaw) -> Float_t {
+            if (!e.usedFallback) return -1234.f;
+            if (!e.zoneA && (!std::isfinite(qRaw) || qRaw < ReducedChargePolicy::kRawChargeFallbackZoneACutPC)) {
+                return 99999.f;
             }
-            return -1234.f; // Return -1234.f to indicate no fallback needed
-        }, {"validReducedVetoNu1Charge", "VetoNu1_raw_charge"});
+            return qRaw;
+        }, {"_rc_eval_vn1", "_vn1_raw_f32"}, ALL, "aux reduced charge");
 
+    Define("VetoNu0_rc_reason",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint8_t { return static_cast<uint8_t>(e.reason); },
+           {"_rc_eval_vn0"}, ALL, "aux reduced charge");
+    Define("VetoNu1_rc_reason",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint8_t { return static_cast<uint8_t>(e.reason); },
+           {"_rc_eval_vn1"}, ALL, "aux reduced charge");
+    Define("VetoNu0_rc_flags",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint32_t { return e.flags; },
+           {"_rc_eval_vn0"}, ALL, "aux reduced charge");
+    Define("VetoNu1_rc_flags",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint32_t { return e.flags; },
+           {"_rc_eval_vn1"}, ALL, "aux reduced charge");
+    Define("VetoNu0_rc_saturated",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.saturated; },
+           {"_rc_eval_vn0"}, ALL, "aux reduced charge");
+    Define("VetoNu1_rc_saturated",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.saturated; },
+           {"_rc_eval_vn1"}, ALL, "aux reduced charge");
+    Define("VetoNu0_zone_a",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.zoneA; },
+           {"_rc_eval_vn0"}, ALL, "aux reduced charge");
+    Define("VetoNu1_zone_a",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.zoneA; },
+           {"_rc_eval_vn1"}, ALL, "aux reduced charge");
+}
+
+// Unified reduced-charge state machine for Native NTuple branches and --no-reduced-charge
+// across ALL eras (2022-2026) and MC.
+void Analysis::defineReducedChargeNativeOrNone() {
+    const bool useRed = (m_reducedChargeSource == ReducedChargeSource::Native);
+    const bool sampleIsMC = isMC;
+    const std::string origin = useRed ? "native reduced charge" : "raw charge (--no-reduced-charge)";
+
+    if (useRed) {
+        defineAsFloat(*this, "_vn0_native_red_f32", "VetoNu0_reduced_charge", m_node->GetColumnType("VetoNu0_reduced_charge"), origin);
+        defineAsFloat(*this, "_vn1_native_red_f32", "VetoNu1_reduced_charge", m_node->GetColumnType("VetoNu1_reduced_charge"), origin);
+        m_internalTimingColumns.push_back("_vn0_native_red_f32");
+        m_internalTimingColumns.push_back("_vn1_native_red_f32");
+
+        auto evalNative = [sampleIsMC](Int_t longTracks, Int_t vnStatus, Float_t qRedIn, Float_t qRaw) -> ReducedChargePolicy::LayerEvaluation {
+            ReducedChargePolicy::LayerInput in;
+            in.useReducedCharge = true;
+            in.isAuxSource = false;
+            in.isMC = sampleIsMC;
+            in.longTracks = longTracks;
+            in.vnStatus = vnStatus;
+            in.qRedIn = qRedIn;
+            in.qRaw = qRaw;
+            return ReducedChargePolicy::evaluateLayer(in);
+        };
+
+        Define("_rc_eval_vn0", evalNative, {"_longTracks_i32", "_vn0_status_i32", "_vn0_native_red_f32", "_vn0_raw_f32"}, ALL, origin);
+        Define("_rc_eval_vn1", evalNative, {"_longTracks_i32", "_vn1_status_i32", "_vn1_native_red_f32", "_vn1_raw_f32"}, ALL, origin);
+        m_internalTimingColumns.push_back("_rc_eval_vn0");
+        m_internalTimingColumns.push_back("_rc_eval_vn1");
+
+        Redefine("VetoNu0_reduced_charge",
+                 [](const ReducedChargePolicy::LayerEvaluation& e) -> Float_t { return e.effectiveRedQ; },
+                 {"_rc_eval_vn0"}, origin);
+        Redefine("VetoNu1_reduced_charge",
+                 [](const ReducedChargePolicy::LayerEvaluation& e) -> Float_t { return e.effectiveRedQ; },
+                 {"_rc_eval_vn1"}, origin);
+
+        Define("validReducedVetoNu0Charge",
+               [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.valid; },
+               {"_rc_eval_vn0"}, ALL, origin);
+        Define("validReducedVetoNu1Charge",
+               [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.valid; },
+               {"_rc_eval_vn1"}, ALL, origin);
+    } else {
+        auto evalNone = [sampleIsMC](Int_t longTracks, Int_t vnStatus, Float_t qRaw) -> ReducedChargePolicy::LayerEvaluation {
+            ReducedChargePolicy::LayerInput in;
+            in.useReducedCharge = false;
+            in.isAuxSource = false;
+            in.isMC = sampleIsMC;
+            in.longTracks = longTracks;
+            in.vnStatus = vnStatus;
+            in.qRedIn = -1.0f;
+            in.qRaw = qRaw;
+            return ReducedChargePolicy::evaluateLayer(in);
+        };
+
+        Define("_rc_eval_vn0", evalNone, {"_longTracks_i32", "_vn0_status_i32", "_vn0_raw_f32"}, ALL, origin);
+        Define("_rc_eval_vn1", evalNone, {"_longTracks_i32", "_vn1_status_i32", "_vn1_raw_f32"}, ALL, origin);
+        m_internalTimingColumns.push_back("_rc_eval_vn0");
+        m_internalTimingColumns.push_back("_rc_eval_vn1");
+    }
+
+    Define("VetoNu0_rc_reason",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint8_t { return static_cast<uint8_t>(e.reason); },
+           {"_rc_eval_vn0"}, ALL, origin);
+    Define("VetoNu1_rc_reason",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint8_t { return static_cast<uint8_t>(e.reason); },
+           {"_rc_eval_vn1"}, ALL, origin);
+    Define("VetoNu0_rc_flags",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint32_t { return e.flags; },
+           {"_rc_eval_vn0"}, ALL, origin);
+    Define("VetoNu1_rc_flags",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> uint32_t { return e.flags; },
+           {"_rc_eval_vn1"}, ALL, origin);
+    Define("VetoNu0_rc_saturated",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.saturated; },
+           {"_rc_eval_vn0"}, ALL, origin);
+    Define("VetoNu1_rc_saturated",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.saturated; },
+           {"_rc_eval_vn1"}, ALL, origin);
+    Define("VetoNu0_zone_a",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.zoneA; },
+           {"_rc_eval_vn0"}, ALL, origin);
+    Define("VetoNu1_zone_a",
+           [](const ReducedChargePolicy::LayerEvaluation& e) -> bool { return e.zoneA; },
+           {"_rc_eval_vn1"}, ALL, origin);
 }
 
 namespace {
@@ -728,10 +1106,6 @@ void Analysis::addCountedFallback(const std::string& target, const std::string& 
 // 2024 dual calorimeter readout: from 2024 the calorimeter PMTs are read out with a low- and a
 // high-gain channel, CaloLo<N>_<var> / CaloHi<N>_<var> (and CaloLo_total_<var> / CaloHi_total_<var>),
 // instead of the single readout Calo<N>_<var> / Calo_total_<var> of earlier data (and of the MC).
-// If the input has CaloLo branches but no single-readout Calo branches, every Calo..._<var> is
-// defined as the corresponding CaloLo..._<var> (the low-gain readout stands in for the single
-// readout). Its use is counted, and a warning is printed at the end of the job for every
-// Calo column that was actually used.
 void Analysis::setupCaloCompatibility() {
     const auto columns = m_node->GetColumnNames();
     const std::regex singleReadout(R"(^Calo(\d+|_total)_.+$)");   // Calo0_charge, Calo_total_E_EM (not CaloNu*, CaloLo*, CaloHi*)
@@ -848,6 +1222,171 @@ struct TimingEventSummary {
     TimingCalib::BackwardHypoResult back;
 };
 
+// C++17 SFINAE hooks so Analyis.cxx compiles cleanly both standalone and with the
+// extended TimingCalibration.h API (AUDIT-003/005 station-independence & GLS covariance).
+template <typename T, typename = void>
+struct HasGoodTimingStatusFn : std::false_type {};
+template <typename T>
+struct HasGoodTimingStatusFn<T, std::void_t<decltype(T::isGoodTimingWaveformStatus(0))>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasRawStatusField : std::false_type {};
+template <typename T>
+struct HasRawStatusField<T, std::void_t<decltype(std::declval<T&>().rawStatus)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasNStationsUsedField : std::false_type {};
+template <typename T>
+struct HasNStationsUsedField<T, std::void_t<decltype(std::declval<const T&>().nStationsUsed)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasPassesStationGuardField : std::false_type {};
+template <typename T>
+struct HasPassesStationGuardField<T, std::void_t<decltype(std::declval<const T&>().passesStationGuard)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasUnwrapAnomalyField : std::false_type {};
+template <typename T>
+struct HasUnwrapAnomalyField<T, std::void_t<decltype(std::declval<const T&>().unwrapInterStationAnomaly)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasComputeDeltaTSigmaFn : std::false_type {};
+template <typename T>
+struct HasComputeDeltaTSigmaFn<T, std::void_t<decltype(T::computeDeltaTSigma(
+    std::declval<const TimingCalib::EventTimingOutput&>(),
+    std::declval<const TimingCalib::DownstreamRefResult&>(),
+    0))>> : std::true_type {};
+
+template <typename Cal = TimingCalib::TimingCalibrator>
+inline bool isGoodTimingStatusUnified(int st) noexcept {
+    if constexpr (HasGoodTimingStatusFn<Cal>::value) {
+        return Cal::isGoodTimingWaveformStatus(st);
+    } else {
+        return ReducedChargePolicy::isStrictGoodTimingStatus(st);
+    }
+}
+
+template <typename Slot>
+inline void setOptionalRawStatus(Slot& slot, int st) noexcept {
+    if constexpr (HasRawStatusField<Slot>::value) {
+        slot.rawStatus = st;
+        slot.isDigitizer2 = (st >= 0) && ((static_cast<uint32_t>(st) & ReducedChargePolicy::kWaveBitTimingShifted) != 0u);
+    }
+}
+
+inline int countDistinctDownstreamStationsFromMask(uint32_t mask) noexcept {
+    int n = 0;
+    if (mask & ((1u << 2) | (1u << 3))) ++n;                                      // Veto1
+    if (mask & ((1u << 4) | (1u << 5))) ++n;                                      // Veto2
+    if (mask & ((1u << 6) | (1u << 7))) ++n;                                      // Timing
+    if (mask & ((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11))) ++n;            // Preshower
+    if (mask & ((1u << 12) | (1u << 13))) ++n;                                    // Muon
+    return n;
+}
+
+template <typename D>
+inline int getDownstreamNStations(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return d.nStationsUsed;
+    } else {
+        return countDistinctDownstreamStationsFromMask(d.usedMask);
+    }
+}
+
+template <typename D>
+inline bool getDownstreamPassesStationGuard(const D& d) noexcept {
+    if constexpr (HasPassesStationGuardField<D>::value) {
+        return d.passesStationGuard;
+    } else {
+        return d.valid && d.nUsed >= 2 && getDownstreamNStations(d) >= 2 &&
+               std::isfinite(d.t0Ns) && std::abs(d.t0Ns) < 2.5 &&
+               (d.ndof <= 0 || (d.chi2 / static_cast<double>(std::max(d.ndof, 1))) < 10.0);
+    }
+}
+
+template <typename D>
+inline double getDownstreamT0Untrimmed(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return (d.nUsedUntrimmed > 0) ? d.t0UntrimmedNs : std::numeric_limits<double>::quiet_NaN();
+    } else {
+        return d.valid ? d.t0Ns : std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+template <typename D>
+inline double getDownstreamChi2Untrimmed(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return (d.nUsedUntrimmed > 0) ? d.chi2Untrimmed : std::numeric_limits<double>::quiet_NaN();
+    } else {
+        return d.valid ? d.chi2 : std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+template <typename D>
+inline int getDownstreamNTrimmed(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return d.nTrimmed;
+    } else {
+        return 0;
+    }
+}
+
+template <typename D>
+inline bool getDownstreamSplitValid(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return d.splitValid;
+    } else {
+        return false;
+    }
+}
+
+template <typename D>
+inline double getDownstreamSplitDiff(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return d.splitValid ? d.splitDiffNs : std::numeric_limits<double>::quiet_NaN();
+    } else {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+template <typename D>
+inline double getDownstreamSplitPull(const D& d) noexcept {
+    if constexpr (HasNStationsUsedField<D>::value) {
+        return d.splitValid ? d.splitPull : std::numeric_limits<double>::quiet_NaN();
+    } else {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+template <typename E>
+inline bool getEventUnwrapAnomaly(const E& evt) noexcept {
+    if constexpr (HasUnwrapAnomalyField<E>::value) {
+        return evt.unwrapInterStationAnomaly;
+    } else {
+        return false;
+    }
+}
+
+template <typename E>
+inline bool getEventSuspect16Ns(const E& evt) noexcept {
+    if constexpr (HasUnwrapAnomalyField<E>::value) {
+        return evt.hasSuspect16NsShift;
+    } else {
+        return false;
+    }
+}
+
+template <typename Cal = TimingCalib::TimingCalibrator, typename E, typename D>
+inline double computeVetoNuSigmaDt(const E& evt, const D& down, int chIdx) noexcept {
+    if constexpr (HasComputeDeltaTSigmaFn<Cal>::value) {
+        return Cal::computeDeltaTSigma(evt, down, chIdx);
+    } else {
+        const auto& cr = evt.channels[chIdx];
+        if (!down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
+        return std::hypot(cr.sigmaCalNs, down.sigmaT0Ns);
+    }
+}
+
 void extractLeadPos(const ROOT::VecOps::RVec<double>& tkPz,
                     const ROOT::VecOps::RVec<double>& tkX,
                     const ROOT::VecOps::RVec<double>& tkY,
@@ -884,7 +1423,8 @@ void attachSingleChannel(Analysis& owner,
             RawInputArray out = prev;
             auto& slot = out[chIdx];
             slot.present = true;
-            slot.goodStatus = TimingCalib::TimingCalibrator::isGoodWaveformStatus(st);
+            slot.goodStatus = isGoodTimingStatusUnified(st);
+            setOptionalRawStatus(slot, st);
             slot.bcidTime = static_cast<double>(bcid);
             slot.triggerTime = static_cast<double>(trig);
             slot.localTime = static_cast<double>(loc);
@@ -916,7 +1456,8 @@ void attachSingleChannelMC(Analysis& owner,
             RawInputArray out = prev;
             auto& slot = out[chIdx];
             slot.present = true;
-            slot.goodStatus = TimingCalib::TimingCalibrator::isGoodWaveformStatus(st);
+            slot.goodStatus = isGoodTimingStatusUnified(st);
+            setOptionalRawStatus(slot, st);
             slot.localTime = static_cast<double>(loc);
             slot.rawCharge = static_cast<double>(qRaw);
             slot.width = static_cast<double>(width);
@@ -948,8 +1489,8 @@ void attachTimingPair(Analysis& owner,
             bool validPos = false;
             extractLeadPos(tkPz, tkX, tkY, xMm, yMm, validPos);
             out[chIdx] = TimingCalib::TimingCalibrator::combineTimingPair(
-                TimingCalib::TimingCalibrator::isGoodWaveformStatus(st0), bcid0, trig0, loc0, q0, w0,
-                TimingCalib::TimingCalibrator::isGoodWaveformStatus(st1), bcid1, trig1, loc1, q1, w1,
+                isGoodTimingStatusUnified(st0), bcid0, trig0, loc0, q0, w0,
+                isGoodTimingStatusUnified(st1), bcid1, trig1, loc1, q1, w1,
                 xMm, yMm, validPos);
             return out;
         },
@@ -980,8 +1521,8 @@ void attachTimingPairMC(Analysis& owner,
             bool validPos = false;
             extractLeadPos(tkPz, tkX, tkY, xMm, yMm, validPos);
             out[chIdx] = TimingCalib::TimingCalibrator::combineTimingPairMC(
-                TimingCalib::TimingCalibrator::isGoodWaveformStatus(st0), loc0, q0, w0,
-                TimingCalib::TimingCalibrator::isGoodWaveformStatus(st1), loc1, q1, w1,
+                isGoodTimingStatusUnified(st0), loc0, q0, w0,
+                isGoodTimingStatusUnified(st1), loc1, q1, w1,
                 xMm, yMm, validPos);
             return out;
         },
@@ -1042,8 +1583,8 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
     }
 
     Define("_timing_raw_inputs",
-        [](Int_t) -> RawInputArray { return RawInputArray{}; },
-        {"run"}, ALL, origin);
+        [](UInt_t) -> RawInputArray { return RawInputArray{}; },
+        {"_run_u32"}, ALL, origin);
     m_internalTimingColumns.push_back("_timing_raw_inputs");
 
     struct SingleSpec {
@@ -1092,13 +1633,13 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
 
     const auto calib = m_timingCalib;
     const bool hasRedQ = (m_reducedChargeSource != ReducedChargeSource::None);
-    const std::string q0Col = hasRedQ ? "VetoNu0_reduced_charge" : "VetoNu0_raw_charge";
-    const std::string q1Col = hasRedQ ? "VetoNu1_reduced_charge" : "VetoNu1_raw_charge";
+    const std::string q0Col = hasRedQ ? "VetoNu0_reduced_charge" : "_vn0_raw_f32";
+    const std::string q1Col = hasRedQ ? "VetoNu1_reduced_charge" : "_vn1_raw_f32";
     if (!isMC) {
         Define("_timing_evt_summary",
-            [calib, hasRedQ](Int_t run, const RawInputArray& inputs, Float_t q0, Float_t q1) -> TimingEventSummary {
+            [calib](UInt_t run, const RawInputArray& inputs, bool za0, bool za1) -> TimingEventSummary {
                 TimingEventSummary s;
-                s.evt = calib->calibrateDataEvent(run, inputs, calib->hasTofMaps(), true);
+                s.evt = calib->calibrateDataEvent(static_cast<int>(run), inputs, calib->hasTofMaps(), true);
                 const auto& t01In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing01)];
                 const auto& t23In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing23)];
                 const double leadYTrig = t01In.validPos ? t01In.yMm
@@ -1106,17 +1647,15 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
                 s.down = TimingCalib::TimingCalibrator::fitDownstreamReferenceMode(
                     s.evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs);
                 s.speed = TimingCalib::TimingCalibrator::fitSpeedAndArrival(s.evt);
-                const bool act0 = hasRedQ ? ((q0 >= 0.0f) ? (q0 >= 30.0f) : (inputs[0].rawCharge >= 40.0)) : (inputs[0].rawCharge >= 40.0);
-                const bool act1 = hasRedQ ? ((q1 >= 0.0f) ? (q1 >= 30.0f) : (inputs[1].rawCharge >= 40.0)) : (inputs[1].rawCharge >= 40.0);
-                s.back = TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(s.evt, s.down, act0, act1);
+                s.back = TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(s.evt, s.down, !za0, !za1);
                 return s;
             },
-            {"run", "_timing_raw_inputs", q0Col, q1Col}, ALL, origin);
+            {"_run_u32", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"}, ALL, origin);
     } else {
         Define("_timing_evt_summary",
-            [calib, hasRedQ](Int_t run, Int_t eventID, const RawInputArray& inputs, Float_t q0, Float_t q1) -> TimingEventSummary {
+            [calib](UInt_t run, ULong64_t eventID64, const RawInputArray& inputs, bool za0, bool za1) -> TimingEventSummary {
                 TimingEventSummary s;
-                s.evt = calib->calibrateMCEvent(run, static_cast<int64_t>(eventID), inputs, true, true);
+                s.evt = calib->calibrateMCEvent(static_cast<int>(run), static_cast<int64_t>(eventID64), inputs, true, true);
                 const auto& t01In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing01)];
                 const auto& t23In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing23)];
                 const double leadYTrig = t01In.validPos ? t01In.yMm
@@ -1124,12 +1663,10 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
                 s.down = TimingCalib::TimingCalibrator::fitDownstreamReferenceMode(
                     s.evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs);
                 s.speed = TimingCalib::TimingCalibrator::fitSpeedAndArrival(s.evt);
-                const bool act0 = hasRedQ ? ((q0 >= 0.0f) ? (q0 >= 30.0f) : (inputs[0].rawCharge >= 40.0)) : (inputs[0].rawCharge >= 40.0);
-                const bool act1 = hasRedQ ? ((q1 >= 0.0f) ? (q1 >= 30.0f) : (inputs[1].rawCharge >= 40.0)) : (inputs[1].rawCharge >= 40.0);
-                s.back = TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(s.evt, s.down, act0, act1);
+                s.back = TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(s.evt, s.down, !za0, !za1);
                 return s;
             },
-            {"run", "eventID", "_timing_raw_inputs", q0Col, q1Col}, ALL, origin);
+            {"_run_u32", "_eventID_u64", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"}, ALL, origin);
     }
     m_internalTimingColumns.push_back("_timing_evt_summary");
 
@@ -1145,6 +1682,33 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
     }, {"_timing_evt_summary"}, ALL, origin);
     Define("ndof_down", [](const TimingEventSummary& s) { return s.down.ndof; }, {"_timing_evt_summary"}, ALL, origin);
     Define("n_down_used", [](const TimingEventSummary& s) { return s.down.nUsed; }, {"_timing_evt_summary"}, ALL, origin);
+    Define("n_down_stations", [](const TimingEventSummary& s) { return getDownstreamNStations(s.down); }, {"_timing_evt_summary"}, ALL, origin);
+    Define("down_passes_station_guard", [](const TimingEventSummary& s) { return getDownstreamPassesStationGuard(s.down); }, {"_timing_evt_summary"}, ALL, origin);
+
+    Define("t0_down_untrimmed", [](const TimingEventSummary& s) -> double {
+        return getDownstreamT0Untrimmed(s.down);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("chi2_down_untrimmed", [](const TimingEventSummary& s) -> double {
+        return getDownstreamChi2Untrimmed(s.down);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("n_down_trimmed", [](const TimingEventSummary& s) -> int {
+        return getDownstreamNTrimmed(s.down);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("down_split_valid", [](const TimingEventSummary& s) -> bool {
+        return getDownstreamSplitValid(s.down);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("down_split_diff", [](const TimingEventSummary& s) -> double {
+        return getDownstreamSplitDiff(s.down);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("down_split_pull", [](const TimingEventSummary& s) -> double {
+        return getDownstreamSplitPull(s.down);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("Timing_unwrap_anomaly", [](const TimingEventSummary& s) -> bool {
+        return getEventUnwrapAnomaly(s.evt);
+    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("Timing_suspect_16ns", [](const TimingEventSummary& s) -> bool {
+        return getEventSuspect16Ns(s.evt);
+    }, {"_timing_evt_summary"}, ALL, origin);
 
     Define("timing_beta", [](const TimingEventSummary& s) {
         return s.speed.valid ? s.speed.beta : std::numeric_limits<double>::quiet_NaN();
@@ -1170,6 +1734,7 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
         return s.back.valid ? s.back.deltaChi2Back : std::numeric_limits<double>::quiet_NaN();
     }, {"_timing_evt_summary"}, ALL, origin);
     Define("VetoNu_charge_asym", [](Float_t q0, Float_t q1) -> double {
+        if (!std::isfinite(q0) || !std::isfinite(q1)) return std::numeric_limits<double>::quiet_NaN();
         const double a0 = std::max(0.0, static_cast<double>(q0));
         const double a1 = std::max(0.0, static_cast<double>(q1));
         const double sum = a0 + a1;
@@ -1185,8 +1750,10 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
         Define(baseName + "_pull", [chIdx](const TimingEventSummary& s) {
             const auto& cr = s.evt.channels[chIdx];
             if (!s.down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
-            const double sig = std::hypot(cr.sigmaCalNs, s.down.sigmaT0Ns);
-            return (sig > 0.0) ? ((cr.tCalNs - s.down.t0Ns) / sig) : std::numeric_limits<double>::quiet_NaN();
+            const double sig = computeVetoNuSigmaDt(s.evt, s.down, chIdx);
+            return (std::isfinite(sig) && sig > 0.0)
+                ? ((cr.tCalNs - s.down.t0Ns) / sig)
+                : std::numeric_limits<double>::quiet_NaN();
         }, {"_timing_evt_summary"}, ALL, origin);
     };
     defineVetoNuDiff(static_cast<int>(TimingCalib::TimingChannel::VetoNu0), "VetoNu0");
@@ -1216,21 +1783,171 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
         }, {"_timing_evt_summary"}, ALL, origin);
     }
 
-    // Orthogonal blinding lock & Zone A charge definitions for YAML timing selection configs
-    Define("Timing_Allow_SR_ZoneB", [](Int_t) -> bool { return false; }, {"run"}, DATA, origin);
-    Define("Timing_Allow_SR_ZoneB", [](Int_t) -> bool { return true; }, {"run"}, ASIMOV, origin);
-    Define("VetoNu0_zone_a",
-        [hasRedQ](Float_t q0, const RawInputArray& inputs) -> bool {
-            const double qr = inputs[0].rawCharge;
-            return hasRedQ ? ((q0 >= 0.0f) ? (q0 < 30.0f) : (qr < 40.0)) : (qr < 40.0);
+    // Orthogonal blinding lock for YAML timing selection configs
+    Define("Timing_Allow_SR_ZoneB", [](UInt_t) -> bool { return false; }, {"_run_u32"}, DATA, origin);
+    Define("Timing_Allow_SR_ZoneB", [](UInt_t) -> bool { return true; }, {"_run_u32"}, ASIMOV, origin);
+}
+
+// Single, conservative, versioned DATA blinding guard enforced BEFORE any pre-cut
+// histograms, cutflow, eventID_pass ledger, counts, or output snapshots (AUDIT-001).
+void Analysis::applyDataBlindingGuard() {
+    if (isMC) {
+        INFO("TimingBlindingGuard ", TimingBlinding::kGuardVersion,
+             ": MC/ASIMOV mode (unblinded; SR-ZoneB open for simulation).");
+        return;
+    }
+
+    const std::string origin = std::string("TimingBlindingGuard ") + TimingBlinding::kGuardVersion;
+    const std::vector<std::string> requiredCols = {
+        "longTracks",
+        "Veto20_charge", "Veto21_charge",
+        "Timing_charge_top", "Timing_charge_bottom",
+        "Preshower0_charge", "Preshower1_charge",
+        "Lead_Track_Y_atTrig", "LeadTrack_pz0", "LeadTrack_nLayers",
+        "LeadTrack_nDoF", "LeadTrack_Chi2_NDF",
+        "LeadTrack_r_atMaxRadius", "LeadTrack_rIFT", "LeadTrack_rVetoNu", "LeadTrack_Theta",
+        "VetoNu0_raw_charge", "VetoNu1_raw_charge"
+    };
+    for (const auto& col : requiredCols) {
+        if (!isColumnDefined(col)) {
+            throw std::runtime_error(
+                origin + ": fail-closed refusal on collision DATA because required blinding column '" +
+                col + "' is not defined. Provide full definitions config.");
+        }
+    }
+
+    // Normalize input column types cleanly for compiled EventKinematicsAndVeto construction
+    if (isColumnDefined("distanceToCollidingBCID")) {
+        defineAsI32(*this, "_bg_distBCID", "distanceToCollidingBCID", m_node->GetColumnType("distanceToCollidingBCID"), origin);
+    } else {
+        // Fail-closed: if distanceToCollidingBCID is absent on DATA, treat conservatively as colliding (0)
+        Define("_bg_distBCID", [](UInt_t) -> Int_t { return 0; }, {"_run_u32"}, DATA, origin);
+    }
+    m_internalTimingColumns.push_back("_bg_distBCID");
+
+    auto normD = [&](const std::string& dst, const std::string& src) {
+        defineAsDouble(*this, dst, src, m_node->GetColumnType(src), origin);
+        m_internalTimingColumns.push_back(dst);
+    };
+    auto normF = [&](const std::string& dst, const std::string& src) {
+        defineAsFloat(*this, dst, src, m_node->GetColumnType(src), origin);
+        m_internalTimingColumns.push_back(dst);
+    };
+
+    normF("_bg_v20", "Veto20_charge");
+    normF("_bg_v21", "Veto21_charge");
+    normF("_bg_ttop", "Timing_charge_top");
+    normF("_bg_tbot", "Timing_charge_bottom");
+    normF("_bg_ps0", "Preshower0_charge");
+    normF("_bg_ps1", "Preshower1_charge");
+    if (isColumnDefined("Preshower0_charge_eff") && isColumnDefined("Preshower1_charge_eff")) {
+        normF("_bg_ps0_eff", "Preshower0_charge_eff");
+        normF("_bg_ps1_eff", "Preshower1_charge_eff");
+    } else {
+        Define("_bg_ps0_eff", [](UInt_t) -> Float_t { return -1.0f; }, {"_run_u32"}, DATA, origin);
+        Define("_bg_ps1_eff", [](UInt_t) -> Float_t { return -1.0f; }, {"_run_u32"}, DATA, origin);
+        m_internalTimingColumns.push_back("_bg_ps0_eff");
+        m_internalTimingColumns.push_back("_bg_ps1_eff");
+    }
+    normD("_bg_yTrig", "Lead_Track_Y_atTrig");
+    normD("_bg_pz0", "LeadTrack_pz0");
+    normD("_bg_nLay", "LeadTrack_nLayers");
+    normD("_bg_nDoF", "LeadTrack_nDoF");
+    normD("_bg_chi2", "LeadTrack_Chi2_NDF");
+    normD("_bg_rMax", "LeadTrack_r_atMaxRadius");
+    normD("_bg_rIFT", "LeadTrack_rIFT");
+    normD("_bg_rVN", "LeadTrack_rVetoNu");
+    normD("_bg_theta", "LeadTrack_Theta");
+
+    if (m_reducedChargeSource != ReducedChargeSource::None &&
+        isColumnDefined("VetoNu0_reduced_charge") && isColumnDefined("VetoNu1_reduced_charge")) {
+        normF("_bg_vn0_red", "VetoNu0_reduced_charge");
+        normF("_bg_vn1_red", "VetoNu1_reduced_charge");
+    } else {
+        Define("_bg_vn0_red", [](UInt_t) -> Float_t { return -1.0f; }, {"_run_u32"}, DATA, origin);
+        Define("_bg_vn1_red", [](UInt_t) -> Float_t { return -1.0f; }, {"_run_u32"}, DATA, origin);
+        m_internalTimingColumns.push_back("_bg_vn0_red");
+        m_internalTimingColumns.push_back("_bg_vn1_red");
+    }
+
+    Define("_bg_ev_kin",
+        [](Int_t distBcid, Int_t longTracks,
+           Float_t v20, Float_t v21, Float_t tTop, Float_t tBot,
+           Float_t ps0, Float_t ps1, Float_t ps0Eff, Float_t ps1Eff,
+           Double_t yTrig, Double_t pz0, Double_t nLay, Double_t nDoF, Double_t chi2Ndf,
+           Double_t rMax, Double_t rIFT, Double_t rVN, Double_t theta,
+           Float_t vn0Raw, Float_t vn1Raw, Float_t vn0Red, Float_t vn1Red,
+           bool vn0ZoneA, bool vn1ZoneA) -> TimingBlinding::EventKinematicsAndVeto {
+            TimingBlinding::EventKinematicsAndVeto ev;
+            ev.isMC = false;
+            ev.distanceToCollidingBCID = distBcid;
+            ev.longTracks = longTracks;
+            ev.veto20Charge = v20;
+            ev.veto21Charge = v21;
+            ev.timingChargeTop = tTop;
+            ev.timingChargeBottom = tBot;
+            ev.preshower0Charge = ps0;
+            ev.preshower1Charge = ps1;
+            ev.preshower0ChargeEff = ps0Eff;
+            ev.preshower1ChargeEff = ps1Eff;
+            ev.leadYatTrig = yTrig;
+            ev.leadPz0GeV = pz0;
+            ev.leadNLayers = (std::isfinite(nLay) && nLay >= 0.0) ? static_cast<uint32_t>(nLay) : 0u;
+            ev.leadNDoF = nDoF;
+            ev.leadChi2NDF = chi2Ndf;
+            ev.leadRMax = rMax;
+            ev.leadRIFT = rIFT;
+            ev.leadRVetoNu = rVN;
+            ev.leadThetaMrad = theta;
+            ev.vetoNu0RawCharge = vn0Raw;
+            ev.vetoNu1RawCharge = vn1Raw;
+            // Fail-closed: if the reduced-charge state machine already rejected Zone A
+            // (e.g. duplicate/missing aux, BCID mismatch, missing waveform), force Zone-B active.
+            ev.vetoNu0ReducedCharge = (!vn0ZoneA && std::isfinite(vn0Red) && vn0Red < 30.0f)
+                ? std::numeric_limits<float>::quiet_NaN() : vn0Red;
+            ev.vetoNu1ReducedCharge = (!vn1ZoneA && std::isfinite(vn1Red) && vn1Red < 30.0f)
+                ? std::numeric_limits<float>::quiet_NaN() : vn1Red;
+            return ev;
         },
-        {q0Col, "_timing_raw_inputs"}, ALL, origin);
-    Define("VetoNu1_zone_a",
-        [hasRedQ](Float_t q1, const RawInputArray& inputs) -> bool {
-            const double qr = inputs[1].rawCharge;
-            return hasRedQ ? ((q1 >= 0.0f) ? (q1 < 30.0f) : (qr < 40.0)) : (qr < 40.0);
-        },
-        {q1Col, "_timing_raw_inputs"}, ALL, origin);
+        {"_bg_distBCID", "_longTracks_i32",
+         "_bg_v20", "_bg_v21", "_bg_ttop", "_bg_tbot",
+         "_bg_ps0", "_bg_ps1", "_bg_ps0_eff", "_bg_ps1_eff",
+         "_bg_yTrig", "_bg_pz0", "_bg_nLay", "_bg_nDoF", "_bg_chi2",
+         "_bg_rMax", "_bg_rIFT", "_bg_rVN", "_bg_theta",
+         "_vn0_raw_f32", "_vn1_raw_f32", "_bg_vn0_red", "_bg_vn1_red",
+         "VetoNu0_zone_a", "VetoNu1_zone_a"},
+        DATA, origin);
+    m_internalTimingColumns.push_back("_bg_ev_kin");
+
+    const bool hasCalibTiming = isColumnDefined("_timing_evt_summary");
+    if (hasCalibTiming) {
+        INFO("Enforcing ", origin,
+             " on collision DATA (calibrated timing mode: SR-ZoneB masked before all histograms, cutflow, eventID_pass, counts, and snapshots).");
+        // UNNAMED filter (no cut name string) so cutflow/Report() NEVER exposes a blinded count side-channel.
+        m_node = m_node->Filter(
+            [](const TimingBlinding::EventKinematicsAndVeto& ev, const TimingEventSummary& s) -> bool {
+                constexpr int iVN0 = static_cast<int>(TimingCalib::TimingChannel::VetoNu0);
+                constexpr int iVN1 = static_cast<int>(TimingCalib::TimingChannel::VetoNu1);
+                const bool validDownRef = s.down.valid && s.down.nUsed >= 2 && std::isfinite(s.down.t0Ns);
+                const bool c0V = s.evt.channels[iVN0].valid;
+                const bool c1V = s.evt.channels[iVN1].valid;
+                const double dt0 = (validDownRef && c0V) ? (s.evt.channels[iVN0].tCalNs - s.down.t0Ns)
+                                                         : std::numeric_limits<double>::quiet_NaN();
+                const double dt1 = (validDownRef && c1V) ? (s.evt.channels[iVN1].tCalNs - s.down.t0Ns)
+                                                         : std::numeric_limits<double>::quiet_NaN();
+                return !TimingBlinding::isBlindedSRZoneB(ev, true, validDownRef, c0V, dt0, c1V, dt1);
+            },
+            {"_bg_ev_kin", "_timing_evt_summary"});
+    } else {
+        INFO("Enforcing ", origin,
+             " on collision DATA (uncalibrated/conservative mode: ALL SR-ZoneB masked before all histograms, cutflow, eventID_pass, counts, and snapshots).");
+        m_node = m_node->Filter(
+            [](const TimingBlinding::EventKinematicsAndVeto& ev) -> bool {
+                constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+                return !TimingBlinding::isBlindedSRZoneB(ev, false, false, false, kNaN, false, kNaN, kNaN);
+            },
+            {"_bg_ev_kin"});
+    }
 }
 
 // Main analysis function that runs the analysis and applies cuts, then saves the output to a file if specified.
@@ -1244,7 +1961,26 @@ void Analysis::Run(TString outputFileName) {
         return;
     }
 
+    // All actions below attach strictly to the post-guard m_node (never unguarded m_df).
     auto nEventsBeforeCuts = m_node->Count();
+    auto inputRunMin = m_node->Min<UInt_t>("_run_u32");
+    auto inputRunMax = m_node->Max<UInt_t>("_run_u32");
+
+    // Lazy post-guard reduced-charge diagnostic counts (booked on post-guard node so
+    // masked SR-ZoneB DATA events never contribute to counters or logs, in the same single event loop).
+    const bool trackAuxCounters = (m_reducedChargeSource == ReducedChargeSource::Aux);
+    ROOT::RDF::RResultPtr<ULong64_t> nFb0Res, nFb1Res, nMiss0Res, nMiss1Res, nDup0Res, nDup1Res, nBcid0Res, nBcid1Res;
+    if (trackAuxCounters) {
+        ROOT::RDF::RNode diagNode = *m_node;
+        nFb0Res = diagNode.Filter([](bool v) { return !v; }, {"validReducedVetoNu0Charge"}).Count();
+        nFb1Res = diagNode.Filter([](bool v) { return !v; }, {"validReducedVetoNu1Charge"}).Count();
+        nMiss0Res = diagNode.Filter([](uint8_t r) { return r == static_cast<uint8_t>(ReducedChargePolicy::ValidityReason::AuxMissingKey); }, {"VetoNu0_rc_reason"}).Count();
+        nMiss1Res = diagNode.Filter([](uint8_t r) { return r == static_cast<uint8_t>(ReducedChargePolicy::ValidityReason::AuxMissingKey); }, {"VetoNu1_rc_reason"}).Count();
+        nDup0Res = diagNode.Filter([](uint8_t r) { return r == static_cast<uint8_t>(ReducedChargePolicy::ValidityReason::AuxDuplicateKey); }, {"VetoNu0_rc_reason"}).Count();
+        nDup1Res = diagNode.Filter([](uint8_t r) { return r == static_cast<uint8_t>(ReducedChargePolicy::ValidityReason::AuxDuplicateKey); }, {"VetoNu1_rc_reason"}).Count();
+        nBcid0Res = diagNode.Filter([](uint8_t r) { return r == static_cast<uint8_t>(ReducedChargePolicy::ValidityReason::AuxBcidOrRunMismatch); }, {"VetoNu0_rc_reason"}).Count();
+        nBcid1Res = diagNode.Filter([](uint8_t r) { return r == static_cast<uint8_t>(ReducedChargePolicy::ValidityReason::AuxBcidOrRunMismatch); }, {"VetoNu1_rc_reason"}).Count();
+    }
 
     // ── Cuts and histograms from the selection config ──────────────────
     applySelection();
@@ -1252,10 +1988,6 @@ void Analysis::Run(TString outputFileName) {
     // ── Book ALL actions before triggering any event loop ──────────────────
     // TODO: Move to a Finalise() function
     auto cutReport = m_node->Report();
-    // Run range in the input (before any cuts), only used as a sanity check against m_runNumbers.
-    // Booked here so it is filled in the same event loop as everything else.
-    auto inputRunMin = m_df->Min<int>("run");
-    auto inputRunMax = m_df->Max<int>("run");
 
     if (outputFileName != "") {
         INFO("Saving snapshot to ", outputFileName, "...");
@@ -1295,12 +2027,14 @@ void Analysis::Run(TString outputFileName) {
             WARNING("No run numbers set (Analysis::setRunNumbers). The meta tree will have no runs.");
         }
         if (nEventsInput == 0) {
-            WARNING("No events in the input files. The nt tree will be empty.");
+            WARNING("No events in the input files (post blinding guard). The nt tree will be empty.");
         } else {
             // Sanity check: the input files should only contain the requested run(s)
             const std::set<int> requested(m_runNumbers.begin(), m_runNumbers.end());
-            if (!requested.count(*inputRunMin) || !requested.count(*inputRunMax)) {
-                WARNING("Input files contain run numbers in [", *inputRunMin, ", ", *inputRunMax,
+            const int rMin = static_cast<int>(*inputRunMin);
+            const int rMax = static_cast<int>(*inputRunMax);
+            if (!requested.count(rMin) || !requested.count(rMax)) {
+                WARNING("Input files contain run numbers in [", rMin, ", ", rMax,
                         "] which are not all in the requested run list. Check the file config!");
             }
         }
@@ -1320,12 +2054,17 @@ void Analysis::Run(TString outputFileName) {
         float totalLumi = std::accumulate(lumiBranch.begin(), lumiBranch.end(), 0.f);
         INFO("Total integrated luminosity for this job: ", totalLumi, " /pb");
 
-        meta_tree->Branch("run_number",     &runBranch);
-        meta_tree->Branch("lumi",           &lumiBranch);
-        meta_tree->Branch("n_events_input", &nEventsInput);
+        std::string guardVersion = isMC
+            ? (std::string(TimingBlinding::kGuardVersion) + " (MC-unblinded)")
+            : std::string(TimingBlinding::kGuardVersion);
+
+        meta_tree->Branch("run_number",             &runBranch);
+        meta_tree->Branch("lumi",                   &lumiBranch);
+        meta_tree->Branch("n_events_input",         &nEventsInput);
+        meta_tree->Branch("blinding_guard_version", &guardVersion);
         meta_tree->Fill();
         meta_tree->Write();
-        INFO("Saved metadata tree with ", runBranch.size(), " run(s).");
+        INFO("Saved metadata tree with ", runBranch.size(), " run(s), guard=", guardVersion, ".");
 
         // ── Cutflow tree (uses cached cutReport) ────────────────────────────
         TTree *cutflow_tree = new TTree("cutflow", "Cutflow tree");
@@ -1396,16 +2135,29 @@ void Analysis::Run(TString outputFileName) {
     // Veto11 -> Veto10 and Calo -> CaloLo fallbacks (only reported if used)
     reportColumnFallbacks();
 
-    // Sanity check fallbacks and missing aux data
-    // These go here, after event loop has run. If we put them before, they would be printed before the event loop runs and thus always show 0 fallbacks, which is misleading.
-    if (m_auxChainSet) {
-        INFO("Number of VetoNu0 reduced charge fallbacks: ", m_NVetoNu0_fallbacks.load());
-        INFO("Number of VetoNu1 reduced charge fallbacks: ", m_NVetoNu1_fallbacks.load());
-        if (m_NVetoNu0_missing_aux.load() > 0) {
-            ERROR(m_NVetoNu0_missing_aux.load(), " events had missing VetoNu0 auxiliary data. This should never happen! Fellback to raw charge. Check aux files for missing data or mismatched event IDs.");
+    // Post-guard aux diagnostic summary (evaluated lazily in the same single event loop)
+    if (trackAuxCounters) {
+        const ULong64_t nFb0 = nFb0Res.GetValue();
+        const ULong64_t nFb1 = nFb1Res.GetValue();
+        const ULong64_t nMiss0 = nMiss0Res.GetValue();
+        const ULong64_t nMiss1 = nMiss1Res.GetValue();
+        const ULong64_t nDup0 = nDup0Res.GetValue();
+        const ULong64_t nDup1 = nDup1Res.GetValue();
+        const ULong64_t nBcid0 = nBcid0Res.GetValue();
+        const ULong64_t nBcid1 = nBcid1Res.GetValue();
+        INFO("Number of VetoNu0 reduced charge fallbacks: ", nFb0);
+        INFO("Number of VetoNu1 reduced charge fallbacks: ", nFb1);
+        if (nMiss0 > 0) {
+            ERROR(nMiss0, " unblinded events had missing VetoNu0 auxiliary data (fail-closed). Check aux files.");
         }
-        if (m_NVetoNu1_missing_aux.load() > 0) {
-            ERROR(m_NVetoNu1_missing_aux.load(), " events had missing VetoNu1 auxiliary data. This should never happen! Fellback to raw charge. Check aux files for missing data or mismatched event IDs.");
+        if (nMiss1 > 0) {
+            ERROR(nMiss1, " unblinded events had missing VetoNu1 auxiliary data (fail-closed). Check aux files.");
+        }
+        if (nDup0 > 0 || nDup1 > 0) {
+            ERROR("Duplicate (run, eventID) aux conflicts hit by unblinded events: VN0=", nDup0, ", VN1=", nDup1, " (fail-closed).");
+        }
+        if (nBcid0 > 0 || nBcid1 > 0) {
+            ERROR("RAW/PHYS BCID mismatches hit by unblinded events: VN0=", nBcid0, ", VN1=", nBcid1, " (fail-closed).");
         }
     }
 }

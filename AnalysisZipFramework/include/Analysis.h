@@ -13,6 +13,7 @@
 #include "GRLUtils.h"
 #include "ConfigUtils.h"
 #include "TimingCalibration.h"
+#include "TimingBlindingGuard.h"
 #include <memory>
 #include <stdexcept>
 
@@ -63,7 +64,8 @@ class Analysis {
         void setSelection(const ConfigUtils::SelectionConfig& selection) { m_selection = selection; }
 
         // Optional Stage T1 Run 3 scintillator timing calibration tables directory.
-        // When unset, BuildDataFrame() leaves all columns and outputs bit-for-bit unchanged.
+        // When unset, BuildDataFrame() leaves calibrated timing columns unset while
+        // still enforcing the versioned DATA blinding guard and reduced-charge policy.
         void setTimingCalibration(const std::string& calibDir);
 
         // ── Adding columns ───────────────────────────────────────────────────
@@ -120,6 +122,11 @@ class Analysis {
             std::string origin;
         };
         const std::vector<DefinitionRecord>& definitionLog() const { return m_definitionLog; }
+
+        // Full 96-bit composite key (32-bit run + 64-bit eventID)
+        static ReducedChargePolicy::EventKey makeEventKey(uint32_t run, uint64_t event) noexcept {
+            return ReducedChargePolicy::EventKey{run, event};
+        }
     
     private:
         TString m_mainFileTreeName;
@@ -148,7 +155,10 @@ class Analysis {
         // Where the VetoNu reduced charge comes from (decided in BuildDataFrame)
         enum class ReducedChargeSource { None, Aux, Native };
         ReducedChargeSource m_reducedChargeSource{ReducedChargeSource::None};
-        void defineReducedChargeFromAux();
+        void defineNormalizedIdentityColumns();
+        void defineReducedChargeFromAux(bool hasNativeRedQ);
+        void defineReducedChargeNativeOrNone();
+        void applyDataBlindingGuard();
 
         std::vector<TString> ExpandAndSort(TString pattern);
 
@@ -174,15 +184,7 @@ class Analysis {
         void addCountedFallback(const std::string& target, const std::string& source,
                                 const std::string& origin, const std::string& reason);
 
-        std::atomic<int> m_NVetoNu0_fallbacks{0};
-        std::atomic<int> m_NVetoNu1_fallbacks{0};
-        std::atomic<int> m_NVetoNu0_missing_aux{0};
-        std::atomic<int> m_NVetoNu1_missing_aux{0};
-
-        uint64_t getLookupKey(int run, Int_t event) const {
-            return (static_cast<uint64_t>(static_cast<uint32_t>(run)) << 32) |
-                   static_cast<uint64_t>(static_cast<uint32_t>(event));
-        }
+        std::size_t m_nAuxDuplicateKeysLoaded{0};
 
         void applyCut(std::string cutExpression, std::string cutName, DataType dataType = ALL);
 

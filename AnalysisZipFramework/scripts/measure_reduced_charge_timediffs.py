@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-Step 1.1: High-statistics multi-process measurement of thoroughgoing-muon station
+Step 1.1: High-statistics multi-process measurement of throughgoing-muon station
 localtime differences relative to VetoNu (ch 4, 5) across all 7 Run-3 Data eras
 and MC (GENIE + FLUKA), matching MyWaveformTimeRangeAlg / NtupleDumperAlg semantics:
-  - accept hits with (status & ~512) == 0
-  - add +16.0 ns when (status & 512) != 0 (2nd digitizer offset)
+  - strict TimingBlindingGuard (v2.0-stage219-strict) exclusion on collision DATA:
+    100% of collision-DATA kinematic SR-ZoneB events are excluded BEFORE forming the
+    throughgoing mask (fail-closed if any blinding column is absent; AUDIT-001)
+  - accept hits with strict timing status: st >= 0 and (st & ~512) == 0
+  - reject non-finite or non-positive/sentinel localtime (lt <= 0 or lt >= 10000 ns)
+    BEFORE adding +16.0 ns when (status & 512) != 0 (2nd digitizer offset; AUDIT-003)
   - Veto2 = {Veto20, Veto21} (ch 6,7 / 22,23)
   - Timing = {Timing0..3} (ch 8,9,10,11)
   - Preshower01 = {Preshower0, Preshower1} (ch 12,13)
@@ -24,6 +28,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -34,9 +39,21 @@ import numpy as np
 from scipy.optimize import curve_fit
 import uproot
 
-REPO_DIR = Path("/eos/home-x/xcheng/FASER/nu_muAnalysis")
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from timing_blinding_guard import (
+    GUARD_VERSION,
+    compute_blinded_mask,
+    compute_effective_preshower_charge_arrays,
+)
+
+REPO_DIR = SCRIPT_DIR.parents[1]
 MANIFEST_PATH = REPO_DIR / "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json"
 OUT_DIR = REPO_DIR / "workbook/stage216_timing_t5"
+
+MAX_VALID_LOCALTIME_NS = 10000.0
 
 
 def _resolve_run_files(run: int, reco_tag: str, max_files: int = 8) -> list[str]:
@@ -67,8 +84,234 @@ def _resolve_run_files(run: int, reco_tag: str, max_files: int = 8) -> list[str]
     return good[:max_files]
 
 
+def _extract_lead_track_kinematics(a: dict[str, Any], n: int, vpre: str) -> dict[str, np.ndarray]:
+    """Extract leading-track (argmax Track_pz0) scalar kinematics for blinding guard."""
+    out = {
+        "lead_y_at_trig": np.full(n, np.nan, dtype=np.float64),
+        "lead_pz0_gev": np.full(n, np.nan, dtype=np.float64),
+        "lead_n_layers": np.zeros(n, dtype=np.uint32),
+        "lead_ndof": np.full(n, np.nan, dtype=np.float64),
+        "lead_chi2_ndf": np.full(n, np.nan, dtype=np.float64),
+        "lead_r_max": np.full(n, np.nan, dtype=np.float64),
+        "lead_r_ift": np.full(n, np.nan, dtype=np.float64),
+        "lead_r_vetonu": np.full(n, np.nan, dtype=np.float64),
+        "lead_theta_mrad": np.full(n, np.nan, dtype=np.float64),
+    }
+    pz_arr = a["Track_pz0"]
+    px_arr = a["Track_px0"]
+    py_arr = a["Track_py0"]
+    nl_arr = a["Track_nLayers"]
+    nd_arr = a["Track_nDoF"]
+    c2_arr = a["Track_Chi2"]
+    rm_arr = a["Track_r_atMaxRadius"]
+    x2_arr = a["Track_X_atVetoStation2"]
+    y2_arr = a["Track_Y_atVetoStation2"]
+    xvn_arr = a["Track_X_atVetoNu"]
+    yvn_arr = a["Track_Y_atVetoNu"]
+    ytr_arr = a["Track_Y_atTrig"]
+
+    for i in range(n):
+        pzs = pz_arr[i]
+        if len(pzs) == 0:
+            continue
+        pzs_np = np.asarray(pzs, dtype=np.float64)
+        idx = int(np.argmax(pzs_np))
+        pz = float(pzs_np[idx])
+        px = float(px_arr[i][idx]) if idx < len(px_arr[i]) else np.nan
+        py = float(py_arr[i][idx]) if idx < len(py_arr[i]) else np.nan
+        nd = float(nd_arr[i][idx]) if idx < len(nd_arr[i]) else np.nan
+        c2 = float(c2_arr[i][idx]) if idx < len(c2_arr[i]) else np.nan
+        nl = float(nl_arr[i][idx]) if idx < len(nl_arr[i]) else np.nan
+        out["lead_pz0_gev"][i] = pz / 1000.0
+        out["lead_n_layers"][i] = int(nl) if (np.isfinite(nl) and nl >= 0.0) else 0
+        out["lead_ndof"][i] = nd
+        out["lead_chi2_ndf"][i] = (c2 / nd) if (np.isfinite(c2) and np.isfinite(nd) and nd != 0.0) else np.nan
+        out["lead_r_max"][i] = float(rm_arr[i][idx]) if idx < len(rm_arr[i]) else np.nan
+        if idx < len(x2_arr[i]) and idx < len(y2_arr[i]):
+            out["lead_r_ift"][i] = float(np.hypot(x2_arr[i][idx], y2_arr[i][idx]))
+        if idx < len(xvn_arr[i]) and idx < len(yvn_arr[i]):
+            out["lead_r_vetonu"][i] = float(np.hypot(xvn_arr[i][idx], yvn_arr[i][idx]))
+        if idx < len(ytr_arr[i]):
+            out["lead_y_at_trig"][i] = float(ytr_arr[i][idx])
+        if np.isfinite(px) and np.isfinite(py) and np.isfinite(pz) and pz != 0.0:
+            out["lead_theta_mrad"][i] = float(np.arctan(np.hypot(px, py) / pz) * 1000.0)
+    return out
+
+
+def select_unblinded_throughgoing_timediffs(
+    a: dict[str, Any],
+    *,
+    is_mc: bool,
+    vpre: str = "Veto",
+    has_ps23: bool = False,
+    has_native_redq: bool = False,
+) -> dict[str, Any]:
+    """Select strictly unblinded throughgoing-muon station localtime diffs.
+
+    On collision DATA (`is_mc=False`), enforces `timing_blinding_guard.compute_blinded_mask`
+    in conservative pre-calibration mode (`has_calibrated_time=False, raw_delay_max_ns=None`),
+    guaranteeing 0 collision SR-ZoneB events can ever enter the throughgoing mask.
+    """
+    lt_arr = np.asarray(a["longTracks"])
+    n = len(lt_arr)
+    if n == 0:
+        return {"ok": False, "n_blinded": 0}
+
+    vn0_raw = np.asarray(a["VetoNu0_raw_charge"], dtype=np.float32)
+    vn1_raw = np.asarray(a["VetoNu1_raw_charge"], dtype=np.float32)
+    v20_q = np.asarray(a[f"{vpre}20_charge"], dtype=np.float32)
+    v21_q = np.asarray(a[f"{vpre}21_charge"], dtype=np.float32)
+
+    if is_mc:
+        blinded = np.zeros(n, dtype=bool)
+    else:
+        required_data_keys = [
+            "run",
+            "distanceToCollidingBCID",
+            "longTracks",
+            f"{vpre}20_charge",
+            f"{vpre}21_charge",
+            "Timing0_charge",
+            "Timing1_charge",
+            "Timing2_charge",
+            "Timing3_charge",
+            "Preshower0_charge",
+            "Preshower1_charge",
+            "Track_px0",
+            "Track_py0",
+            "Track_pz0",
+            "Track_nLayers",
+            "Track_nDoF",
+            "Track_Chi2",
+            "Track_r_atMaxRadius",
+            "Track_X_atVetoStation2",
+            "Track_Y_atVetoStation2",
+            "Track_X_atVetoNu",
+            "Track_Y_atVetoNu",
+            "Track_Y_atTrig",
+            "VetoNu0_raw_charge",
+            "VetoNu1_raw_charge",
+        ]
+        missing = [k for k in required_data_keys if k not in a]
+        if missing:
+            raise KeyError(
+                f"TimingBlindingGuard ({GUARD_VERSION}) fail-closed refusal on DATA: "
+                f"missing required blinding columns {missing}"
+            )
+
+        lead = _extract_lead_track_kinematics(a, n, vpre)
+        run_arr = np.asarray(a["run"], dtype=np.int64)
+        broken_ps = (~bool(has_native_redq)) & (run_arr >= 19413) & (run_arr <= 20142)
+        ps0_q = np.asarray(a["Preshower0_charge"], dtype=np.float32)
+        ps1_q = np.asarray(a["Preshower1_charge"], dtype=np.float32)
+        ps0_raw = np.asarray(a["Preshower0_raw_charge"], dtype=np.float32) if "Preshower0_raw_charge" in a else np.full(n, np.nan, dtype=np.float32)
+        ps1_raw = np.asarray(a["Preshower1_raw_charge"], dtype=np.float32) if "Preshower1_raw_charge" in a else np.full(n, np.nan, dtype=np.float32)
+        ps0_eff = compute_effective_preshower_charge_arrays(broken_ps, ps0_q, ps0_raw)
+        ps1_eff = compute_effective_preshower_charge_arrays(broken_ps, ps1_q, ps1_raw)
+
+        t_bot = np.asarray(a["Timing0_charge"], dtype=np.float32) + np.asarray(a["Timing1_charge"], dtype=np.float32)
+        t_top = np.asarray(a["Timing2_charge"], dtype=np.float32) + np.asarray(a["Timing3_charge"], dtype=np.float32)
+        vn0_red = np.asarray(a["VetoNu0_reduced_charge"], dtype=np.float32) if "VetoNu0_reduced_charge" in a else None
+        vn1_red = np.asarray(a["VetoNu1_reduced_charge"], dtype=np.float32) if "VetoNu1_reduced_charge" in a else None
+
+        # Conservative orthogonal blinding: exclude ALL collision-DATA kinematic SR-ZoneB events
+        # (has_calibrated_time=False, raw_delay_max_ns=None -> blinds every SR-ZoneB candidate).
+        blinded = compute_blinded_mask(
+            is_mc=False,
+            distance_to_colliding_bcid=np.asarray(a["distanceToCollidingBCID"], dtype=np.int32),
+            long_tracks=lt_arr.astype(np.int32),
+            veto20_charge=v20_q,
+            veto21_charge=v21_q,
+            timing_charge_top=t_top,
+            timing_charge_bottom=t_bot,
+            preshower0_charge=ps0_q,
+            preshower1_charge=ps1_q,
+            preshower0_charge_eff=ps0_eff,
+            preshower1_charge_eff=ps1_eff,
+            lead_y_at_trig=lead["lead_y_at_trig"],
+            lead_pz0_gev=lead["lead_pz0_gev"],
+            lead_n_layers=lead["lead_n_layers"],
+            lead_ndof=lead["lead_ndof"],
+            lead_chi2_ndf=lead["lead_chi2_ndf"],
+            lead_r_max=lead["lead_r_max"],
+            lead_r_ift=lead["lead_r_ift"],
+            lead_r_vetonu=lead["lead_r_vetonu"],
+            lead_theta_mrad=lead["lead_theta_mrad"],
+            vetonu0_raw_charge=vn0_raw,
+            vetonu1_raw_charge=vn1_raw,
+            vetonu0_reduced_charge=vn0_red,
+            vetonu1_reduced_charge=vn1_red,
+            has_calibrated_time=False,
+            raw_delay_max_ns=None,
+        )
+
+    # Strictly orthogonal throughgoing muon selection (never includes blinded SR-ZoneB DATA)
+    m = (
+        (~blinded)
+        & (lt_arr > 0)
+        & np.isfinite(vn0_raw)
+        & np.isfinite(vn1_raw)
+        & (vn0_raw > 40.0)
+        & (vn1_raw > 40.0)
+        & ((np.isfinite(v20_q) & (v20_q > 40.0)) | (np.isfinite(v21_q) & (v21_q > 40.0)))
+    )
+    if np.any(m & blinded):
+        raise RuntimeError("TimingBlindingGuard invariant violated in measure_reduced_charge_timediffs.py!")
+
+    n_blinded = int(np.sum(blinded))
+    if not np.any(m):
+        return {"ok": False, "n_blinded": n_blinded}
+
+    def _mean_lt(pairs: list[tuple[str, str]]) -> np.ndarray:
+        n_sel = int(np.count_nonzero(m))
+        s = np.zeros(n_sel, dtype=np.float64)
+        cnt = np.zeros(n_sel, dtype=np.int32)
+        for lk, sk in pairs:
+            st = np.asarray(a[sk])[m].astype(np.int64)
+            lt = np.asarray(a[lk])[m].astype(np.float64)
+            # Strict timing status (only 0 or 512) and physically valid positive localtime
+            # checked BEFORE adding +16 ns for digitizer 2 (AUDIT-003).
+            ok = (st >= 0) & ((st & ~512) == 0) & np.isfinite(lt) & (lt > 0.0) & (lt < MAX_VALID_LOCALTIME_NS)
+            corr = np.where((st & 512) != 0, 16.0, 0.0)
+            s += np.where(ok, lt + corr, 0.0)
+            cnt += ok.astype(np.int32)
+        return np.where(cnt > 0, s / np.maximum(cnt, 1), np.nan)
+
+    t_vn = _mean_lt([("VetoNu0_localtime", "VetoNu0_status"), ("VetoNu1_localtime", "VetoNu1_status")])
+    t_v2 = _mean_lt([(f"{vpre}20_localtime", f"{vpre}20_status"), (f"{vpre}21_localtime", f"{vpre}21_status")])
+    t_tr = _mean_lt(
+        [
+            ("Timing0_localtime", "Timing0_status"),
+            ("Timing1_localtime", "Timing1_status"),
+            ("Timing2_localtime", "Timing2_status"),
+            ("Timing3_localtime", "Timing3_status"),
+        ]
+    )
+    t_ps01 = _mean_lt([("Preshower0_localtime", "Preshower0_status"), ("Preshower1_localtime", "Preshower1_status")])
+    res: dict[str, Any] = {
+        "ok": True,
+        "n_blinded": n_blinded,
+        "n_selected": int(np.count_nonzero(m)),
+        "vv": (t_v2 - t_vn).astype(np.float32),
+        "vt": (t_tr - t_vn).astype(np.float32),
+        "vp01": (t_ps01 - t_vn).astype(np.float32),
+    }
+    if has_ps23:
+        t_ps0123 = _mean_lt(
+            [
+                ("Preshower0_localtime", "Preshower0_status"),
+                ("Preshower1_localtime", "Preshower1_status"),
+                ("Preshower2_localtime", "Preshower2_status"),
+                ("Preshower3_localtime", "Preshower3_status"),
+            ]
+        )
+        res["vp0123"] = (t_ps0123 - t_vn).astype(np.float32)
+    return res
+
+
 def _scan_single_file(task: tuple[str, str, int]) -> dict[str, Any]:
     group, path, max_entries = task
+    is_mc = group.startswith("MC_")
     try:
         f = uproot.open(path)
         if "nt" not in f:
@@ -79,6 +322,7 @@ def _scan_single_file(task: tuple[str, str, int]) -> dict[str, Any]:
         keys = set(nt.keys())
         vpre = "VetoSt" if "VetoSt20_localtime" in keys else "Veto"
         has_ps23 = "Preshower2_localtime" in keys and "Preshower3_localtime" in keys
+        has_native_redq = "VetoNu0_reduced_charge" in keys and "VetoNu1_reduced_charge" in keys
         cols = [
             "longTracks",
             "VetoNu0_raw_charge",
@@ -106,6 +350,34 @@ def _scan_single_file(task: tuple[str, str, int]) -> dict[str, Any]:
             "Preshower1_localtime",
             "Preshower1_status",
         ]
+        if not is_mc:
+            # Mandatory blinding guard branches on DATA (fail-closed if absent)
+            cols += [
+                "run",
+                "distanceToCollidingBCID",
+                "Timing0_charge",
+                "Timing1_charge",
+                "Timing2_charge",
+                "Timing3_charge",
+                "Preshower0_charge",
+                "Preshower1_charge",
+                "Track_px0",
+                "Track_py0",
+                "Track_pz0",
+                "Track_nLayers",
+                "Track_nDoF",
+                "Track_Chi2",
+                "Track_r_atMaxRadius",
+                "Track_X_atVetoStation2",
+                "Track_Y_atVetoStation2",
+                "Track_X_atVetoNu",
+                "Track_Y_atVetoNu",
+                "Track_Y_atTrig",
+            ]
+            if "Preshower0_raw_charge" in keys and "Preshower1_raw_charge" in keys:
+                cols += ["Preshower0_raw_charge", "Preshower1_raw_charge"]
+            if has_native_redq:
+                cols += ["VetoNu0_reduced_charge", "VetoNu1_reduced_charge"]
         if has_ps23:
             cols += [
                 "Preshower2_localtime",
@@ -118,56 +390,17 @@ def _scan_single_file(task: tuple[str, str, int]) -> dict[str, Any]:
     except Exception:
         return {"group": group, "ok": False}
 
-    # Thoroughgoing muon selection (clean MIPs in VetoNu + track + Veto2 hit)
-    m = (
-        (a["longTracks"] > 0)
-        & (a["VetoNu0_raw_charge"] > 40.0)
-        & (a["VetoNu1_raw_charge"] > 40.0)
-        & ((a[f"{vpre}20_charge"] > 40.0) | (a[f"{vpre}21_charge"] > 40.0))
-    )
-    if not np.any(m):
-        return {"group": group, "ok": False}
-
-    def _mean_lt(pairs: list[tuple[str, str]]) -> np.ndarray:
-        s = np.zeros(int(np.count_nonzero(m)), dtype=np.float64)
-        n = np.zeros(int(np.count_nonzero(m)), dtype=np.int32)
-        for lk, sk in pairs:
-            st = a[sk][m].astype(np.int64)
-            lt = a[lk][m].astype(np.float64)
-            ok = ((st & ~512) == 0) & np.isfinite(lt) & (lt != 0.0)
-            corr = np.where((st & 512) != 0, 16.0, 0.0)
-            s += np.where(ok, lt + corr, 0.0)
-            n += ok.astype(np.int32)
-        return np.where(n > 0, s / np.maximum(n, 1), np.nan)
-
-    t_vn = _mean_lt([("VetoNu0_localtime", "VetoNu0_status"), ("VetoNu1_localtime", "VetoNu1_status")])
-    t_v2 = _mean_lt([(f"{vpre}20_localtime", f"{vpre}20_status"), (f"{vpre}21_localtime", f"{vpre}21_status")])
-    t_tr = _mean_lt(
-        [
-            ("Timing0_localtime", "Timing0_status"),
-            ("Timing1_localtime", "Timing1_status"),
-            ("Timing2_localtime", "Timing2_status"),
-            ("Timing3_localtime", "Timing3_status"),
-        ]
-    )
-    t_ps01 = _mean_lt([("Preshower0_localtime", "Preshower0_status"), ("Preshower1_localtime", "Preshower1_status")])
-    res = {
-        "group": group,
-        "ok": True,
-        "vv": (t_v2 - t_vn).astype(np.float32),
-        "vt": (t_tr - t_vn).astype(np.float32),
-        "vp01": (t_ps01 - t_vn).astype(np.float32),
-    }
-    if has_ps23:
-        t_ps0123 = _mean_lt(
-            [
-                ("Preshower0_localtime", "Preshower0_status"),
-                ("Preshower1_localtime", "Preshower1_status"),
-                ("Preshower2_localtime", "Preshower2_status"),
-                ("Preshower3_localtime", "Preshower3_status"),
-            ]
+    try:
+        res = select_unblinded_throughgoing_timediffs(
+            a,
+            is_mc=is_mc,
+            vpre=vpre,
+            has_ps23=has_ps23,
+            has_native_redq=has_native_redq,
         )
-        res["vp0123"] = (t_ps0123 - t_vn).astype(np.float32)
+    except Exception:
+        return {"group": group, "ok": False}
+    res["group"] = group
     return res
 
 
@@ -253,7 +486,11 @@ def main() -> None:
         for fn in fl:
             tasks.append((gk, fn, args.max_entries_per_file))
 
-    print(f"[Step 1.1] Scanning {len(tasks)} files across {len(groups)} eras using {args.workers} processes...", flush=True)
+    print(
+        f"[Step 1.1] Scanning {len(tasks)} files across {len(groups)} eras using {args.workers} processes "
+        f"(TimingBlindingGuard={GUARD_VERSION})...",
+        flush=True,
+    )
     collected: dict[str, dict[str, list[np.ndarray]]] = {gk: {"vv": [], "vt": [], "vp01": [], "vp0123": []} for gk, _ in groups}
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         for res in ex.map(_scan_single_file, tasks):
@@ -331,7 +568,7 @@ def main() -> None:
             m_w = (fp["edges"] >= 10.0) & (fp["edges"] <= 58.0)
             y = fp["counts"][m_w] / max(float(np.max(fp["counts"][m_w])), 1.0)
             axes[1].plot(fp["edges"][m_w], y, color=col, ls=ls, lw=1.6, label=f"{lbl}: {fp['peak_ns']:.3f} ns")
-    axes[0].set_title(r"Veto2 $-$ VetoNu localtime (thoroughgoing $\mu$)")
+    axes[0].set_title(r"Veto2 $-$ VetoNu localtime (unblinded orthogonal $\mu$)")
     axes[0].set_xlabel(r"$t_{\mathrm{Veto2}} - t_{\mathrm{VetoNu}}$ [ns]")
     axes[0].set_ylabel("Normalized counts / 0.02 ns")
     axes[0].legend(fontsize=8)
