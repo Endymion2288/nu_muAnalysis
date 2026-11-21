@@ -60,6 +60,87 @@ OUT_DIR = REPO_DIR / "workbook/stage216_timing_t5"
 
 PERIODS = ["2022", "2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025", "2026"]
 DEAD_VETONU_RUNS = {20667, 20668, 20675, 20677}
+PERIOD_TO_GEOM: dict[str, str] = {
+    "2022": "2022_2023",
+    "2023": "2022_2023",
+    "2024_preCaloNu": "2024_noCaloNu",
+    "2024_CaloNu": "2024_CaloNu",
+    "2024_postCaloNu": "2024_noCaloNu",
+    "2025": "2024_noCaloNu",
+    "2026": "2024_noCaloNu",
+}
+_FALLBACK_ACTIVE_PERIOD_LUMI_FB: dict[str, float] = {
+    "2022": 36.346986,
+    "2023": 29.698153,
+    "2024_preCaloNu": 38.743464,
+    "2024_CaloNu": 70.033105,
+    "2024_postCaloNu": 11.353521,
+    "2025": 115.324943,
+    "2026": 31.898091,
+}
+
+
+def compute_active_period_luminosities_fb(manifest: dict[str, Any] | None) -> dict[str, float]:
+    """
+    Compute timing-valid active integrated luminosity (fb^-1) per Run-3 period from manifest["runs"],
+    strictly excluding DEAD_VETONU_RUNS, dead_vetonu_hv=True, and timing_valid=False runs.
+    Falls back to manifest["periods"] or exact manifest constants if per-run records are absent.
+    """
+    out: dict[str, float] = {p: 0.0 for p in PERIODS}
+    if not manifest:
+        return dict(_FALLBACK_ACTIVE_PERIOD_LUMI_FB)
+
+    runs = manifest.get("runs")
+    if isinstance(runs, dict) and len(runs) > 0:
+        for run_str, rinfo in runs.items():
+            if not isinstance(rinfo, dict):
+                continue
+            try:
+                run_num = int(run_str)
+            except (TypeError, ValueError):
+                continue
+            if run_num in DEAD_VETONU_RUNS:
+                continue
+            if rinfo.get("dead_vetonu_hv", False):
+                continue
+            if rinfo.get("timing_valid", True) is False:
+                continue
+            period = rinfo.get("period")
+            if period in out:
+                if rinfo.get("lumi_fb_inverse") is not None:
+                    out[period] += float(rinfo["lumi_fb_inverse"])
+                elif rinfo.get("lumi_pb_inverse") is not None:
+                    out[period] += float(rinfo["lumi_pb_inverse"]) / 1000.0
+        if sum(out.values()) > 0.0:
+            for p in PERIODS:
+                if out[p] <= 0.0:
+                    out[p] = _FALLBACK_ACTIVE_PERIOD_LUMI_FB[p]
+            return out
+
+    periods_meta = manifest.get("periods")
+    if isinstance(periods_meta, list):
+        for pentry in periods_meta:
+            if not isinstance(pentry, dict):
+                continue
+            p_name = pentry.get("period")
+            if p_name in out:
+                val = pentry.get("timing_valid_lumi_fb_inverse", pentry.get("lumi_fb_inverse"))
+                if val is not None:
+                    out[p_name] = float(val)
+    elif isinstance(periods_meta, dict):
+        for p_name, pentry in periods_meta.items():
+            if p_name in out:
+                if isinstance(pentry, dict):
+                    val = pentry.get("timing_valid_lumi_fb_inverse", pentry.get("lumi_fb_inverse"))
+                    if val is not None:
+                        out[p_name] = float(val)
+                elif pentry is not None:
+                    out[p_name] = float(pentry)
+
+    for p in PERIODS:
+        if out[p] <= 0.0:
+            out[p] = _FALLBACK_ACTIVE_PERIOD_LUMI_FB[p]
+    return out
 
 # Canonical Line-Of-Sight (LOS) sign locked strictly from independent Calypso ShiftLOS (yshift=+12 mm)
 # and TI12 survey / prompt-charm y_IP=+11.95 mm convention (NEVER selected via MC diagonal purity).
@@ -1415,26 +1496,36 @@ def eval_wp_mask(
     elif strategy == "S1":
         t2 = float(wp["t2"])
         t1 = float(wp["t1"])
+        allow_1h = bool(wp.get("allow_1hit", wp.get("enable_1hit", True)))
         dt0_t2 = evaluate_exact_window_mask(dt0, t2, tmax)
         dt1_t2 = evaluate_exact_window_mask(dt1, t2, tmax)
-        dt0_t1 = evaluate_exact_window_mask(dt0, t1, tmax)
-        dt1_t1 = evaluate_exact_window_mask(dt1, t1, tmax)
         z2 = (n_act == 2) & down_ok & act_wave_ok & q2_ok & dt0_t2 & dt1_t2
-        z10 = (n_act == 1) & act0 & down_ok & act_wave_ok & dt0_t1
-        z11 = (n_act == 1) & act1 & down_ok & act_wave_ok & dt1_t1
+        if allow_1h:
+            dt0_t1 = evaluate_exact_window_mask(dt0, t1, tmax)
+            dt1_t1 = evaluate_exact_window_mask(dt1, t1, tmax)
+            z10 = (n_act == 1) & act0 & down_ok & act_wave_ok & dt0_t1
+            z11 = (n_act == 1) & act1 & down_ok & act_wave_ok & dt1_t1
+        else:
+            z10 = np.zeros_like(s0, dtype=bool)
+            z11 = np.zeros_like(s0, dtype=bool)
         zb = z2 | z10 | z11
     elif strategy == "S2":
         z2_min = float(wp["z2"])
         z1_min = float(wp["z1"])
         dc_min = float(wp["dchi2"])
+        allow_1h = bool(wp.get("allow_1hit", wp.get("enable_1hit", True)))
         t_floor_2 = float(wp.get("t2_floor", 0.0))
         dt0_2 = evaluate_exact_window_mask(dt0, t_floor_2, tmax)
         dt1_2 = evaluate_exact_window_mask(dt1, t_floor_2, tmax)
-        dt0_1 = evaluate_exact_window_mask(dt0, 0.0, tmax)
-        dt1_1 = evaluate_exact_window_mask(dt1, 0.0, tmax)
         z2 = (n_act == 2) & down_ok & act_wave_ok & q2_ok & dt0_2 & dt1_2 & np.isfinite(dchi2) & (dchi2 > dc_min) & np.isfinite(pull0) & (pull0 > z2_min) & np.isfinite(pull1) & (pull1 > z2_min)
-        z10 = (n_act == 1) & act0 & down_ok & act_wave_ok & dt0_1 & np.isfinite(pull0) & (pull0 > z1_min)
-        z11 = (n_act == 1) & act1 & down_ok & act_wave_ok & dt1_1 & np.isfinite(pull1) & (pull1 > z1_min)
+        if allow_1h:
+            dt0_1 = evaluate_exact_window_mask(dt0, 0.0, tmax)
+            dt1_1 = evaluate_exact_window_mask(dt1, 0.0, tmax)
+            z10 = (n_act == 1) & act0 & down_ok & act_wave_ok & dt0_1 & np.isfinite(pull0) & (pull0 > z1_min)
+            z11 = (n_act == 1) & act1 & down_ok & act_wave_ok & dt1_1 & np.isfinite(pull1) & (pull1 > z1_min)
+        else:
+            z10 = np.zeros_like(s0, dtype=bool)
+            z11 = np.zeros_like(s0, dtype=bool)
         zb = z2 | z10 | z11
     else:
         raise ValueError(f"Unknown strategy {strategy}")
@@ -1541,10 +1632,12 @@ class BackgroundEngine:
                 raise ValueError(f"tmax={tmax} is not an exact edge of t_edges={self.t_edges.tolist()}")
 
         # 1. B1 decoupled ABCD strata
+        allow_2h = bool(wp.get("allow_2hit", wp.get("enable_2hit", True)))
+        allow_1h = bool(wp.get("allow_1hit", wp.get("enable_1hit", True)))
         b1_strata: list[B1StratumInput] = []
         b1_c_t0 = 1.0
         b1_sig_ln_ct0 = 0.15
-        if wp.get("allow_2hit", True):
+        if allow_2h:
             if wp["strategy"] == "S1":
                 t_lo = float(wp["t2"])
                 if strict_edges:
@@ -1627,7 +1720,10 @@ class BackgroundEngine:
         g_edge_sumw2 = float(np.sum(self.genie_w[m_g_edge] ** 2)) if np.any(m_g_edge) else 0.0
 
         # B5 (Accidental coincidence in [t1_floor, tmax))
-        t1_floor = float(wp.get("t1", 3.0)) if wp["strategy"] == "S1" else float(wp.get("z1", 5.0)) * 0.52
+        if wp["strategy"] == "S1":
+            t1_floor = float(wp.get("t1", 3.0)) if allow_1h else float(wp.get("t2", 3.0))
+        else:
+            t1_floor = float(wp.get("z1", 5.0)) * 0.52 if allow_1h else float(wp.get("z2", 5.0)) * 0.52
         if strict_edges:
             slice_histogram_exact(self.t_edges, t1_floor, tmax)
         acc_b1_hits = 0.0
@@ -1641,8 +1737,8 @@ class BackgroundEngine:
         n_nc_b1_zb = int(np.count_nonzero(self.m_d_ncb1 & dm["zb"]))
 
         res = evaluate_wp_from_counts(
-            allow_2hit=bool(wp.get("allow_2hit", True)),
-            allow_1hit=True,
+            allow_2hit=allow_2h,
+            allow_1hit=allow_1h,
             b1_strata=b1_strata,
             b1_c_t0=b1_c_t0,
             b1_sigma_ln_c_t0=b1_sig_ln_ct0,
@@ -2407,6 +2503,12 @@ def run_s3_nested_cv_evaluation(
     X_g_cr = np.column_stack([mc[c][m_g_cr] for c in S3_FEATURES]).astype(np.float32) if np.any(m_g_cr) else np.empty((0, len(S3_FEATURES)), dtype=np.float32)
     X_d_edge = np.column_stack([dev[c][m_d_edge] for c in S3_FEATURES]).astype(np.float32) if np.any(m_d_edge) else np.empty((0, len(S3_FEATURES)), dtype=np.float32)
     X_g_edge = np.column_stack([mc[c][m_g_edge] for c in S3_FEATURES]).astype(np.float32) if np.any(m_g_edge) else np.empty((0, len(S3_FEATURES)), dtype=np.float32)
+    grp_g_cr = assign_unified_parent_group_ids({k: v[m_g_cr] for k, v in mc.items() if k in ("run", "eventID")}, "genie") if np.any(m_g_cr) else np.empty(0, dtype=np.int64)
+    grp_d_edge = assign_unified_parent_group_ids({k: v[m_d_edge] for k, v in dev.items() if k in ("run", "eventID")}, "data") if np.any(m_d_edge) else np.empty(0, dtype=np.int64)
+    grp_g_edge = assign_unified_parent_group_ids({k: v[m_g_edge] for k, v in mc.items() if k in ("run", "eventID")}, "genie") if np.any(m_g_edge) else np.empty(0, dtype=np.int64)
+    w_g_cr = w_nom[m_g_cr].astype(np.float64) if np.any(m_g_cr) else np.empty(0, dtype=np.float64)
+    nact_g_cr = mc_sup["n_act"][m_g_cr] if np.any(m_g_cr) else np.empty(0, dtype=np.int32)
+    w_g_edge = w_nom[m_g_edge].astype(np.float64) if np.any(m_g_edge) else np.empty(0, dtype=np.float64)
 
     thr_grid = np.unique(np.round(np.concatenate([np.linspace(0.05, 0.95, 46), 1.0 - np.geomspace(0.05, 1e-4, 45)]), 6))
     base_kw = dict(b1_b5_base_kwargs or {})
@@ -2433,6 +2535,7 @@ def run_s3_nested_cv_evaluation(
         d_edge_sc: np.ndarray,
         g_edge_sc: np.ndarray,
         g_edge_wt: np.ndarray,
+        d_edge_wt: np.ndarray | None = None,
     ) -> tuple[float, list[dict[str, Any]]]:
         rows = []
         for thr in thr_grid:
@@ -2446,7 +2549,11 @@ def run_s3_nested_cv_evaluation(
             mu_2h_err = math.sqrt(float(np.sum(g_cr_wt[mg_cr & (g_cr_nact == 2)] ** 2))) if len(g_cr_sc) else 0.0
             mu_1h = float(np.sum(g_cr_wt[mg_cr & (g_cr_nact == 1)])) if len(g_cr_sc) else 0.0
             mu_1h_err = math.sqrt(float(np.sum(g_cr_wt[mg_cr & (g_cr_nact == 1)] ** 2))) if len(g_cr_sc) else 0.0
-            n_ed = float(np.count_nonzero(d_edge_sc >= thr)) if len(d_edge_sc) else 0.0
+            n_ed = (
+                float(np.sum(d_edge_wt[d_edge_sc >= thr]))
+                if (d_edge_wt is not None and len(d_edge_sc))
+                else (float(np.count_nonzero(d_edge_sc >= thr)) if len(d_edge_sc) else 0.0)
+            )
             mu_ed = float(np.sum(g_edge_wt[g_edge_sc >= thr])) if len(g_edge_sc) else 0.0
             mu_ed_err = math.sqrt(float(np.sum(g_edge_wt[g_edge_sc >= thr] ** 2))) if len(g_edge_sc) else 0.0
 
@@ -2476,6 +2583,7 @@ def run_s3_nested_cv_evaluation(
                 "B_CR_data_weighted": round(n_2h + n_1h, 3),
                 "B_SR_proj": round(jb_res["B_tot_central"], 4),
                 "B_SR_err": round(jb_res["B_tot_err_sym"], 4),
+                "B_tot_err_sym": round(jb_res["B_tot_err_sym"], 4),
                 "B_tot_central": round(jb_res["B_tot_central"], 4),
                 "B_tot_UL90": round(jb_res["B_tot_UL90"], 4),
                 "B_tot_UL95": round(jb_res["B_tot_UL95"], 4),
@@ -2483,6 +2591,12 @@ def run_s3_nested_cv_evaluation(
                 "dominant_ul90_component": jb_res["dominant_ul90_component"],
                 "n_prompt_leak": n_prompt_leak,
                 "B_over_Srec_pct": round(b_over_srec, 4),
+                "B1_central": float(jb_res.get("B1_central", 0.0)),
+                "B2_central": float(jb_res.get("B2_central", 0.0)),
+                "B3_2hit_central": float(jb_res.get("B3_2hit_central", 0.0)),
+                "B3_1hit_central": float(jb_res.get("B3_1hit_central", 0.0)),
+                "B4_central": float(jb_res.get("B4_central", 0.0)),
+                "B5_central": float(jb_res.get("B5_central", 0.0)),
             })
         frontier = select_zero_muon_frontier(rows, ul90_budget=ul90_budget, min_s_rec=0.0, s_key="S_rec_336fb")
         sel_row = frontier["best_in_budget"] if frontier["best_in_budget"] is not None else frontier["min_ul90_candidate"]
@@ -2491,7 +2605,8 @@ def run_s3_nested_cv_evaluation(
 
     for fold, (tr_val_idx, test_idx) in enumerate(outer_gkf.split(X_s3, y_s3, grp_s3)):
         outer_fold_of_idx[test_idx] = fold
-        for g in grp_s3[test_idx].tolist():
+        test_grp_set = set(grp_s3[test_idx].tolist())
+        for g in test_grp_set:
             parent_to_outer_fold[int(g)] = fold
 
         # Inner CV strictly inside tr_val_idx to choose thr_k without touching test_idx!
@@ -2499,14 +2614,68 @@ def run_s3_nested_cv_evaluation(
         n_unique_inner_grps = len(set(grp_s3[tr_val_idx].tolist()))
         n_in = min(n_inner, max(2, n_unique_inner_grps))
         inner_gkf = GroupKFold(n_splits=n_in)
+        inner_boosters: list[xgb.Booster] = []
+        inner_va_grp_sets: list[set[int]] = []
         for in_f, (in_tr, in_va) in enumerate(inner_gkf.split(X_s3[tr_val_idx], y_s3[tr_val_idx], grp_s3[tr_val_idx])):
             gi_tr = tr_val_idx[in_tr]
             gi_va = tr_val_idx[in_va]
-            _, _, _, p_in, _ = _fit_s3_gbdt_and_lr(
+            bst_in, _, _, p_in, _ = _fit_s3_gbdt_and_lr(
                 X_s3[gi_tr], y_s3[gi_tr], w_s3_true[gi_tr], X_s3[gi_va],
                 n_threads=n_threads, seed=20261200 + fold * 10 + in_f, num_boost_round=num_boost_round,
             )
             inner_oof[in_va] = p_in
+            inner_boosters.append(bst_in)
+            inner_va_grp_sets.append(set(grp_s3[gi_va].tolist()))
+
+        def _score_inner_aux(X_aux: np.ndarray, grp_aux: np.ndarray, mask_in: np.ndarray) -> np.ndarray:
+            if not np.any(mask_in):
+                return np.empty(0, dtype=np.float64)
+            dmat_aux = xgb.DMatrix(X_aux[mask_in], feature_names=S3_FEATURES)
+            preds_in = [b.predict(dmat_aux) for b in inner_boosters]
+            mean_in = np.mean(preds_in, axis=0)
+            grps_in = grp_aux[mask_in].tolist()
+            out_sc = np.empty(len(grps_in), dtype=np.float64)
+            for idx_a, g_a in enumerate(grps_in):
+                g_int = int(g_a)
+                assigned_f = -1
+                for inf_idx, va_set in enumerate(inner_va_grp_sets):
+                    if g_int in va_set:
+                        assigned_f = inf_idx
+                        break
+                out_sc[idx_a] = preds_in[assigned_f][idx_a] if assigned_f >= 0 else mean_in[idx_a]
+            return out_sc
+
+        test_grp_list = list(test_grp_set)
+        m_in_gcr = ~np.isin(grp_g_cr, test_grp_list) if len(grp_g_cr) else np.zeros(0, dtype=bool)
+        m_in_ded = ~np.isin(grp_d_edge, test_grp_list) if len(grp_d_edge) else np.zeros(0, dtype=bool)
+        m_in_ged = ~np.isin(grp_g_edge, test_grp_list) if len(grp_g_edge) else np.zeros(0, dtype=bool)
+
+        g_cr_sc_in = _score_inner_aux(X_g_cr, grp_g_cr, m_in_gcr)
+        d_edge_sc_in = _score_inner_aux(X_d_edge, grp_d_edge, m_in_ded)
+        g_edge_sc_in = _score_inner_aux(X_g_edge, grp_g_edge, m_in_ged)
+
+        if np.any(m_in_gcr):
+            scale_gcr = float(np.sum(w_g_cr)) / max(float(np.sum(w_g_cr[m_in_gcr])), 1e-12)
+            g_cr_wt_in = w_g_cr[m_in_gcr] * scale_gcr
+            g_cr_nact_in = nact_g_cr[m_in_gcr]
+        else:
+            g_cr_wt_in = np.empty(0, dtype=np.float64)
+            g_cr_nact_in = np.empty(0, dtype=np.int32)
+
+        if np.any(m_in_ged):
+            scale_ged = float(np.sum(w_g_edge)) / max(float(np.sum(w_g_edge[m_in_ged])), 1e-12)
+            g_edge_wt_in = w_g_edge[m_in_ged] * scale_ged
+        else:
+            g_edge_wt_in = np.empty(0, dtype=np.float64)
+
+        if np.any(m_in_ded):
+            d_edge_wt_in = np.full(
+                int(np.count_nonzero(m_in_ded)),
+                len(grp_d_edge) / max(float(np.count_nonzero(m_in_ded)), 1.0),
+                dtype=np.float64,
+            )
+        else:
+            d_edge_wt_in = np.empty(0, dtype=np.float64)
 
         in_sig_m = y_s3[tr_val_idx] == 1
         in_dcr_m = is_data_cr_s3[tr_val_idx]
@@ -2520,8 +2689,13 @@ def run_s3_nested_cv_evaluation(
             cr_wt=w_s3_true[tr_val_idx][in_dcr_m] * scale_inner,
             cr_nact=d_n_act[dcr_local],
             cr_prompt=d_is_prompt[dcr_local],
-            g_cr_sc=np.empty(0), g_cr_wt=np.empty(0), g_cr_nact=np.empty(0),
-            d_edge_sc=np.empty(0), g_edge_sc=np.empty(0), g_edge_wt=np.empty(0),
+            g_cr_sc=g_cr_sc_in,
+            g_cr_wt=g_cr_wt_in,
+            g_cr_nact=g_cr_nact_in,
+            d_edge_sc=d_edge_sc_in,
+            g_edge_sc=g_edge_sc_in,
+            g_edge_wt=g_edge_wt_in,
+            d_edge_wt=d_edge_wt_in,
         )
         outer_thresholds.append(thr_k)
 
@@ -2567,7 +2741,11 @@ def run_s3_nested_cv_evaluation(
     else:
         auc_full_ref = auc_delayed_gbdt
 
-    # Helper: score any MC/Data/systematic subset strictly using each parent's held-out outer model M_{k(parent)}
+    # Helpers: score and threshold any MC/Data/systematic subset strictly using each parent's held-out (M_{k(parent)}, thr_{k(parent)})
+    def _fold_indices_for_events(ev_sub: dict[str, np.ndarray], source_kind: str = "genie") -> list[int]:
+        ev_grps = assign_unified_parent_group_ids(ev_sub, source_kind)
+        return [parent_to_outer_fold.get(int(g), int(g) % n_outer) for g in ev_grps.tolist()]
+
     def score_with_heldout_models(ev_sub: dict[str, np.ndarray], source_kind: str = "genie", X_override: np.ndarray | None = None) -> np.ndarray:
         n_ev = len(ev_sub["run"])
         if n_ev == 0:
@@ -2575,20 +2753,94 @@ def run_s3_nested_cv_evaluation(
         X_mat = X_override if X_override is not None else np.column_stack([ev_sub[c] for c in S3_FEATURES]).astype(np.float32)
         dmat = xgb.DMatrix(X_mat, feature_names=S3_FEATURES)
         preds_per_model = [b.predict(dmat) for b in outer_models]
-        ev_grps = assign_unified_parent_group_ids(ev_sub, source_kind)
+        fold_ids = _fold_indices_for_events(ev_sub, source_kind)
         out_sc = np.empty(n_ev, dtype=np.float64)
-        mean_fallback = np.mean(preds_per_model, axis=0)
-        for i, g in enumerate(ev_grps.tolist()):
-            k_fold = parent_to_outer_fold.get(int(g), -1)
-            out_sc[i] = preds_per_model[k_fold][i] if k_fold >= 0 else mean_fallback[i]
+        for i, k_fold in enumerate(fold_ids):
+            out_sc[i] = preds_per_model[k_fold][i]
         return out_sc
 
-    s3_g_cr_scores = score_with_heldout_models({k: v[m_g_cr] for k, v in mc.items() if k in ("run", "eventID")}, "genie", X_override=X_g_cr)
-    s3_d_edge_scores = score_with_heldout_models({k: v[m_d_edge] for k, v in dev.items() if k in ("run", "eventID")}, "data", X_override=X_d_edge)
-    s3_g_edge_scores = score_with_heldout_models({k: v[m_g_edge] for k, v in mc.items() if k in ("run", "eventID")}, "genie", X_override=X_g_edge)
+    def threshold_for_events(ev_sub: dict[str, np.ndarray], source_kind: str = "genie") -> np.ndarray:
+        n_ev = len(ev_sub["run"])
+        if n_ev == 0:
+            return np.empty(0, dtype=np.float64)
+        fold_ids = _fold_indices_for_events(ev_sub, source_kind)
+        return np.array([outer_thresholds[k_fold] for k_fold in fold_ids], dtype=np.float64)
 
-    # Full OOF ROC scan with true weights and zero-muon B1-B5 UL90/UL95
+    g_cr_sub = {k: v[m_g_cr] for k, v in mc.items() if k in ("run", "eventID")}
+    d_edge_sub = {k: v[m_d_edge] for k, v in dev.items() if k in ("run", "eventID")}
+    g_edge_sub = {k: v[m_g_edge] for k, v in mc.items() if k in ("run", "eventID")}
+    s3_g_cr_scores = score_with_heldout_models(g_cr_sub, "genie", X_override=X_g_cr)
+    s3_d_edge_scores = score_with_heldout_models(d_edge_sub, "data", X_override=X_d_edge)
+    s3_g_edge_scores = score_with_heldout_models(g_edge_sub, "genie", X_override=X_g_edge)
+
+    # Strictly held-out Nested-CV evaluation: each event evaluated at its own parent's inner-tuned outer threshold thr_{k(parent)}
     s3_best_thr_median = float(np.median(outer_thresholds))
+    sig_thr_vec = np.array([outer_thresholds[outer_fold_of_idx[i]] for i in range(n_sig)], dtype=np.float64)
+    cr_thr_vec = np.array([outer_thresholds[outer_fold_of_idx[n_sig + i]] for i in range(n_d_cr)], dtype=np.float64)
+    g_cr_thr_vec = threshold_for_events(g_cr_sub, "genie")
+    d_ed_thr_vec = threshold_for_events(d_edge_sub, "data")
+    g_ed_thr_vec = threshold_for_events(g_edge_sub, "genie")
+
+    nested_pass = oof_gbdt[:n_sig] >= sig_thr_vec
+    nested_s_rec = float(np.sum(sig_w_true[nested_pass]))
+    m_cr_nested = oof_gbdt[n_sig : n_sig + n_d_cr] >= cr_thr_vec
+    n_2h_nested = float(np.sum(d_w_true[m_cr_nested & (d_n_act == 2)]))
+    n_1h_nested = float(np.sum(d_w_true[m_cr_nested & (d_n_act == 1)]))
+    n_prompt_leak_nested = int(np.count_nonzero(m_cr_nested & d_is_prompt))
+
+    mg_cr_nested = s3_g_cr_scores >= g_cr_thr_vec
+    mu_2h_nested = float(np.sum(w_g_cr[mg_cr_nested & (nact_g_cr == 2)])) if len(s3_g_cr_scores) else 0.0
+    mu_2h_err_nested = math.sqrt(float(np.sum(w_g_cr[mg_cr_nested & (nact_g_cr == 2)] ** 2))) if len(s3_g_cr_scores) else 0.0
+    mu_1h_nested = float(np.sum(w_g_cr[mg_cr_nested & (nact_g_cr == 1)])) if len(s3_g_cr_scores) else 0.0
+    mu_1h_err_nested = math.sqrt(float(np.sum(w_g_cr[mg_cr_nested & (nact_g_cr == 1)] ** 2))) if len(s3_g_cr_scores) else 0.0
+    n_ed_nested = float(np.count_nonzero(s3_d_edge_scores >= d_ed_thr_vec)) if len(s3_d_edge_scores) else 0.0
+    mg_ed_nested = s3_g_edge_scores >= g_ed_thr_vec
+    mu_ed_nested = float(np.sum(w_g_edge[mg_ed_nested])) if len(s3_g_edge_scores) else 0.0
+    mu_ed_err_nested = math.sqrt(float(np.sum(w_g_edge[mg_ed_nested] ** 2))) if len(s3_g_edge_scores) else 0.0
+
+    kw_nested = dict(base_kw)
+    kw_nested.update({
+        "allow_2hit": True,
+        "allow_1hit": True,
+        "n_cr_obs_2h": n_2h_nested,
+        "mu_cr_genie_2h": mu_2h_nested,
+        "mu_cr_genie_2h_sumw2": mu_2h_err_nested ** 2,
+        "n_cr_obs_1h": n_1h_nested,
+        "mu_cr_genie_1h": mu_1h_nested,
+        "mu_cr_genie_1h_sumw2": mu_1h_err_nested ** 2,
+        "n_tail_denom": max(float(np.sum(d_w_true[d_n_act == 1])), 1.0),
+        "transfer_sr_cr": t_sr_cr_tot,
+        "sigma_ln_transfer": t_sr_cr_rel_err if t_sr_cr_rel_err > 0.0 else 0.15,
+        "n_edge_obs": n_ed_nested,
+        "n_edge_denom": max(edge_vn_tot, 1.0),
+        "mu_edge_genie": mu_ed_nested,
+        "mu_edge_genie_sumw2": mu_ed_err_nested ** 2,
+    })
+    nested_jb_res = evaluate_wp_from_counts(**kw_nested)
+    nested_b_over_srec = (nested_jb_res["B_tot_central"] / nested_s_rec * 100.0) if nested_s_rec > 0 else 999.0
+    nested_eval_row = {
+        "threshold": round(s3_best_thr_median, 6),
+        "S_rec_336fb": round(nested_s_rec, 3),
+        "B_CR_data_weighted": round(n_2h_nested + n_1h_nested, 3),
+        "B_SR_proj": round(nested_jb_res["B_tot_central"], 4),
+        "B_SR_err": round(nested_jb_res["B_tot_err_sym"], 4),
+        "B_tot_err_sym": round(nested_jb_res["B_tot_err_sym"], 4),
+        "B_tot_central": round(nested_jb_res["B_tot_central"], 4),
+        "B_tot_UL90": round(nested_jb_res["B_tot_UL90"], 4),
+        "B_tot_UL95": round(nested_jb_res["B_tot_UL95"], 4),
+        "B_tot_zero_genie_UL90": round(nested_jb_res["B_tot_zero_genie_UL90"], 4),
+        "dominant_ul90_component": nested_jb_res["dominant_ul90_component"],
+        "n_prompt_leak": n_prompt_leak_nested,
+        "B_over_Srec_pct": round(nested_b_over_srec, 4),
+        "B1_central": float(nested_jb_res.get("B1_central", 0.0)),
+        "B2_central": float(nested_jb_res.get("B2_central", 0.0)),
+        "B3_2hit_central": float(nested_jb_res.get("B3_2hit_central", 0.0)),
+        "B3_1hit_central": float(nested_jb_res.get("B3_1hit_central", 0.0)),
+        "B4_central": float(nested_jb_res.get("B4_central", 0.0)),
+        "B5_central": float(nested_jb_res.get("B5_central", 0.0)),
+    }
+
+    # Exploratory full-OOF ROC curve ONLY (NEVER used to select or evaluate the frozen S3 working point!)
     _, s3_roc_rows = _scan_threshold(
         sig_sc=oof_gbdt[:n_sig],
         sig_wt=sig_w_true,
@@ -2597,21 +2849,13 @@ def run_s3_nested_cv_evaluation(
         cr_nact=d_n_act,
         cr_prompt=d_is_prompt,
         g_cr_sc=s3_g_cr_scores,
-        g_cr_wt=w_nom[m_g_cr] if np.any(m_g_cr) else np.empty(0),
-        g_cr_nact=mc_sup["n_act"][m_g_cr] if np.any(m_g_cr) else np.empty(0),
+        g_cr_wt=w_g_cr,
+        g_cr_nact=nact_g_cr,
         d_edge_sc=s3_d_edge_scores,
         g_edge_sc=s3_g_edge_scores,
-        g_edge_wt=w_nom[m_g_edge] if np.any(m_g_edge) else np.empty(0),
+        g_edge_wt=w_g_edge,
     )
-
-    frontier_res = select_zero_muon_frontier(s3_roc_rows, ul90_budget=ul90_budget, min_s_rec=0.0, s_key="S_rec_336fb")
-    best_row = frontier_res["best_in_budget"] if frontier_res["best_in_budget"] is not None else frontier_res["min_ul90_candidate"]
-    # Evaluate nested-CV per-fold held-out yield (each outer fold k evaluated at its own inner-tuned thr_k)
-    nested_pass = np.zeros(n_sig, dtype=bool)
-    for i in range(n_sig):
-        f_k = outer_fold_of_idx[i]
-        nested_pass[i] = oof_gbdt[i] >= outer_thresholds[f_k]
-    nested_s_rec = float(np.sum(sig_w_true[nested_pass]))
+    exploratory_oof_frontier = select_zero_muon_frontier(s3_roc_rows, ul90_budget=ul90_budget, min_s_rec=0.0, s_key="S_rec_336fb")
 
     # Map held-out outer scores back onto full mc array (and systematically shifted variants via score_with_heldout_models!)
     s3_score_mc = np.zeros(len(mc["run"]), dtype=np.float64)
@@ -2627,15 +2871,17 @@ def run_s3_nested_cv_evaluation(
         "s3_wall_s": wall_s,
         "outer_models": outer_models,
         "outer_thresholds": outer_thresholds,
-        "best_thr": float(best_row["threshold"]) if best_row else s3_best_thr_median,
+        "best_thr": s3_best_thr_median,
         "nested_thr_median": s3_best_thr_median,
         "nested_s_rec_336fb": nested_s_rec,
-        "best_row": best_row,
-        "frontier": frontier_res,
+        "nested_eval_row": nested_eval_row,
+        "best_row": nested_eval_row,
+        "exploratory_oof_frontier": exploratory_oof_frontier,
         "roc_rows": s3_roc_rows,
         "feat_importances": feat_imps,
         "s3_score_mc": s3_score_mc,
         "score_with_heldout_models": score_with_heldout_models,
+        "threshold_for_events": threshold_for_events,
         "mc_support_mask": mc_sup["support"],
         "parent_to_outer_fold": parent_to_outer_fold,
         "oof_gbdt": oof_gbdt,
@@ -2699,6 +2945,21 @@ def build_cr_data_driven_bkg_shape(
     else:
         sup = build_s3_support_mask(dev, wmax=float(wp.get("wmax", 16.0)), tmax=float(wp.get("tmax", 18.0)), q2hit_max=float(wp.get("q2hit_max", 180.0)))
         m_cr_zb = m_cr_all & sup["support"]
+        score_fn = wp.get("score_fn")
+        thr_fn = wp.get("thr_fn")
+        if callable(score_fn) and np.any(m_cr_zb) and all(c in dev for c in S3_FEATURES):
+            sub_cr = {k: v[m_cr_zb] for k, v in dev.items() if k in ("run", "eventID") or k in S3_FEATURES}
+            sc_cr = score_fn(sub_cr, "data")
+            if callable(thr_fn):
+                thr_cr = thr_fn(sub_cr, "data")
+            elif "thr" in wp:
+                thr_cr = float(wp["thr"])
+            else:
+                thr_cr = None
+            if thr_cr is not None:
+                pass_s3 = np.zeros(len(m_cr_zb), dtype=bool)
+                pass_s3[m_cr_zb] = sc_cr >= thr_cr
+                m_cr_zb = pass_s3
 
     h_zb = _cr_hist30(m_cr_zb)
     h_inc = _cr_hist30(m_cr_all)
@@ -3531,19 +3792,27 @@ def main() -> None:
             for t1 in [2.5, 3.0, 3.5, 4.0]:
                 candidates.append({
                     "name": f"S1_1hitOnly_t1_{t1}_w{int(wmax)}_tm{int(tmax)}",
-                    "strategy": "S1", "allow_2hit": False, "t2": 99.0, "t1": t1,
-                    "q2hit_max": 0.0, "wmax": wmax, "tmax": tmax,
+                    "strategy": "S1", "allow_2hit": False, "allow_1hit": True, "enable_1hit": True,
+                    "t2": 99.0, "t1": t1, "q2hit_max": 0.0, "wmax": wmax, "tmax": tmax,
                 })
             for drop2526 in [False, True]:
                 dtag = "no2526_" if drop2526 else ""
                 for qmax in [130.0, 150.0, 180.0, 1e9]:
-                    for t2 in [2.5, 3.0, 3.5, 4.0, 4.5, 5.0]:
-                        for t1 in [2.5, 3.0, 3.5, 4.0]:
-                            candidates.append({
-                                "name": f"S1_{dtag}t2_{t2}_t1_{t1}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
-                                "strategy": "S1", "allow_2hit": True, "drop_2526_2hit": drop2526,
-                                "t2": t2, "t1": t1, "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
-                            })
+                    for t2 in [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0]:
+                        candidates.append({
+                            "name": f"S1_2hitOnly_{dtag}t2_{t2}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
+                            "strategy": "S1", "allow_2hit": True, "allow_1hit": False, "enable_1hit": False,
+                            "drop_2526_2hit": drop2526, "t2": t2, "t1": 99.0,
+                            "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
+                        })
+                        if t2 <= 5.0:
+                            for t1 in [2.5, 3.0, 3.5, 4.0]:
+                                candidates.append({
+                                    "name": f"S1_{dtag}t2_{t2}_t1_{t1}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
+                                    "strategy": "S1", "allow_2hit": True, "allow_1hit": True, "enable_1hit": True,
+                                    "drop_2526_2hit": drop2526, "t2": t2, "t1": t1,
+                                    "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
+                                })
 
     for wmax in [12.0]:
         for tmax in [avail_tmax[0]]:
@@ -3647,35 +3916,52 @@ def main() -> None:
         },
     )
     s3_best_thr = float(s3_res["best_thr"])
-    wp_s3 = {"name": f"S3_GBDT_thr_{s3_best_thr:.4f}", "strategy": "S3", "thr": s3_best_thr, "wmax": 16.0, "tmax": 18.0, "q2hit_max": 180.0}
+    wp_s3 = {
+        "name": f"S3_GBDT_thr_{s3_best_thr:.4f}",
+        "strategy": "S3",
+        "thr": s3_best_thr,
+        "wmax": 16.0,
+        "tmax": 18.0,
+        "q2hit_max": 180.0,
+        "score_fn": s3_res["score_with_heldout_models"],
+        "thr_fn": s3_res["threshold_for_events"],
+    }
     s3_score_mc = s3_res["s3_score_mc"]
 
-    # Matched G4 spread for S3 using held-out outer models (never full-sample 5-model average!)
+    # Matched G4 spread for S3 using held-out outer models & held-out fold thresholds (never OOF-retuned median threshold!)
     s3_g4_22 = []
     s3_g4_24 = []
     for g4 in G4_MODELS:
         w22, m22 = g4_matched_masks_2223[g4]
         w24, m24 = g4_matched_masks_24no[g4]
-        sc22 = s3_res["score_with_heldout_models"]({k: v[m22] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}, "genie")
-        sc24 = s3_res["score_with_heldout_models"]({k: v[m24] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}, "genie")
+        sub22_s3 = {k: v[m22] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+        sub24_s3 = {k: v[m24] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+        sc22 = s3_res["score_with_heldout_models"](sub22_s3, "genie")
+        sc24 = s3_res["score_with_heldout_models"](sub24_s3, "genie")
+        thr22 = s3_res["threshold_for_events"](sub22_s3, "genie")
+        thr24 = s3_res["threshold_for_events"](sub24_s3, "genie")
         sup22 = build_s3_support_mask({k: v[m22] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
         sup24 = build_s3_support_mask({k: v[m24] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
         s0_22 = eval_wp_mask({k: v[m22] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
         s0_24 = eval_wp_mask({k: v[m24] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-        s3_g4_22.append(float(np.sum(w22[m22][s0_22 | (sup22 & (sc22 >= s3_best_thr))])))
-        s3_g4_24.append(float(np.sum(w24[m24][s0_24 | (sup24 & (sc24 >= s3_best_thr))])))
+        s3_g4_22.append(float(np.sum(w22[m22][s0_22 | (sup22 & (sc22 >= thr22))])))
+        s3_g4_24.append(float(np.sum(w24[m24][s0_24 | (sup24 & (sc24 >= thr24))])))
 
     s3_cn_md = []
     for g4 in G4_ALT_MODELS:
         wcn_m, mcn_m = g4_matched_masks_24cn_md[g4]
-        sccn = s3_res["score_with_heldout_models"]({k: v[mcn_m] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}, "genie")
+        subcn_s3 = {k: v[mcn_m] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+        sccn = s3_res["score_with_heldout_models"](subcn_s3, "genie")
+        thrcn = s3_res["threshold_for_events"](subcn_s3, "genie")
         supcn = build_s3_support_mask({k: v[mcn_m] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
         s0_cn = eval_wp_mask({k: v[mcn_m] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-        s3_cn_md.append(float(np.sum(wcn_m[mcn_m][s0_cn | (supcn & (sccn >= s3_best_thr))])))
-    sccn_nom = s3_res["score_with_heldout_models"]({k: v[mcn_nom] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}, "genie")
+        s3_cn_md.append(float(np.sum(wcn_m[mcn_m][s0_cn | (supcn & (sccn >= thrcn))])))
+    subcn_nom_s3 = {k: v[mcn_nom] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+    sccn_nom = s3_res["score_with_heldout_models"](subcn_nom_s3, "genie")
+    thrcn_nom = s3_res["threshold_for_events"](subcn_nom_s3, "genie")
     supcn_nom = build_s3_support_mask({k: v[mcn_nom] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
     s0_cn_nom = eval_wp_mask({k: v[mcn_nom] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-    s3_cn_nom_y = float(np.sum(wcn_nom[mcn_nom][s0_cn_nom | (supcn_nom & (sccn_nom >= s3_best_thr))]))
+    s3_cn_nom_y = float(np.sum(wcn_nom[mcn_nom][s0_cn_nom | (supcn_nom & (sccn_nom >= thrcn_nom))]))
     mean_s3_cn_md = float(np.mean(s3_cn_md)) if s3_cn_md else 1.0
     s3_matched_tot = [
         s3_g4_22[i] + s3_g4_24[i] + (s3_cn_nom_y if i == 0 else s3_cn_nom_y * (s3_cn_md[i - 1] / max(mean_s3_cn_md, 1e-9)))
@@ -3698,7 +3984,7 @@ def main() -> None:
     write_tsv(out_dir / "s3_roc_scan.tsv", s3_res["roc_rows"])
     print(
         f"[Task 5.2 S3 Nested 5x4] AUC_delayed={s3_res['auc_delayed_support']:.4f} (ref_full={s3_res['auc_full_zoneb_reference']:.4f}), "
-        f"thr={s3_best_thr:.4f}, B_UL90={s3_res['best_row']['B_tot_UL90']:.4f}, matched_G4_spread={s3_g4_spread_pct:.2f}%",
+        f"thr_med={s3_best_thr:.4f}, B_UL90={s3_res['nested_eval_row']['B_tot_UL90']:.4f}, matched_G4_spread={s3_g4_spread_pct:.2f}%",
         flush=True,
     )
 
@@ -3791,6 +4077,7 @@ def main() -> None:
             )
             m_s3_ev = kin_ok & s3_sup["support"]
             s3_sc = np.zeros(len(mc["run"]), dtype=np.float64)
+            s3_thr_vec = np.ones(len(mc["run"]), dtype=np.float64)
             if np.any(m_s3_ev):
                 x_var = np.column_stack([
                     mc["q0_raw"][m_s3_ev], mc["q1_raw"][m_s3_ev],
@@ -3798,12 +4085,14 @@ def main() -> None:
                     mc["w0"][m_s3_ev], mc["w1"][m_s3_ev],
                     mc["chi2_ndof_down"][m_s3_ev], mc["r_vn"][m_s3_ev],
                 ]).astype(np.float32)
+                sub_s3_ev = {k: v[m_s3_ev] for k, v in mc.items() if k in ("run", "eventID")}
                 s3_sc[m_s3_ev] = s3_res["score_with_heldout_models"](
-                    {k: v[m_s3_ev] for k, v in mc.items() if k in ("run", "eventID")},
+                    sub_s3_ev,
                     "genie",
                     X_override=x_var,
                 )
-            zb = m_s3_ev & (s3_sc >= wp_v["thr"])
+                s3_thr_vec[m_s3_ev] = s3_res["threshold_for_events"](sub_s3_ev, "genie")
+            zb = m_s3_ev & (s3_sc >= s3_thr_vec)
             sel = kin_ok & ((nact == 0) | zb)
         else:
             r = eval_wp_mask(
@@ -3839,6 +4128,12 @@ def main() -> None:
         ("S3_GBDT", wp_s3),
     ]
 
+    active_period_lumi = compute_active_period_luminosities_fb(manifest)
+    geom_active_lumi: dict[str, float] = {}
+    for p_name in PERIODS:
+        g_name = PERIOD_TO_GEOM[p_name]
+        geom_active_lumi[g_name] = geom_active_lumi.get(g_name, 0.0) + active_period_lumi[p_name]
+
     unfolding_rows: list[dict[str, Any]] = []
     syst_breakdown_rows: list[dict[str, Any]] = []
     wp_summary_metrics: dict[str, Any] = {}
@@ -3851,7 +4146,7 @@ def main() -> None:
 
         # Zone-B data-driven mu background + UL90 sigma + Data CR shape (NEVER GENIE signal shape!)
         if label == "S3_GBDT":
-            b_eval = s3_res["best_row"]
+            b_eval = s3_res["nested_eval_row"]
             b_zb_tot = float(b_eval["B_tot_central"])
             b_zb_err = float(b_eval["B_tot_err_sym"] if "B_tot_err_sym" in b_eval else b_eval["B_SR_err"])
             b_zb_ul90 = float(b_eval["B_tot_UL90"])
@@ -3918,15 +4213,18 @@ def main() -> None:
             nuisances.append(("Timing_DownChi2SF", "Timing_Calib", _diff_sym({"down_chi2_max": 10.0 / 1.49}, {"down_chi2_max": 10.0 * 1.49})))
             nuisances.append(("Timing_Channel_VN0_VN1_Asym", "Timing_Calib", _diff_sym({"dt0_shift": +0.15, "dt1_shift": -0.15}, {"dt0_shift": -0.15, "dt1_shift": +0.15})))
             nuisances.append(("Waveform_Width_Window", "Timing_Calib", _diff_sym({"wmax_shift": +1.0}, {"wmax_shift": -1.0})))
-            # 7-period Timing_Era_Offsets (scaled by era luminosity weights)
-            era_weights_lumi = {
-                "2022": 32.0 / 335.92, "2023": 34.0 / 335.92,
-                "2024_preCaloNu": 30.0 / 335.92, "2024_CaloNu": 70.03 / 335.92,
-                "2024_postCaloNu": 20.09 / 335.92, "2025": 75.0 / 335.92, "2026": 74.8 / 335.92,
-            }
-            dt_scale_base = _diff_sym({"dt_shift": +0.15}, {"dt_shift": -0.15})
+            # 7-period Timing_Era_Offsets (manifest-driven active period luminosities & geometry-specific +-0.15 ns shifts)
+            delta_dt_by_geom: dict[str, np.ndarray] = {}
+            for geom in GEOM_TRIPLETS:
+                cu_g = _compute_2d_components(wp, rw=g4_wmaps[(geom, "FTFP_BERT")], dt_shift=+0.15)
+                cd_g = _compute_2d_components(wp, rw=g4_wmaps[(geom, "FTFP_BERT")], dt_shift=-0.15)
+                vu_geom = np.sum(cu_g["Y_ik"], axis=1) + cu_g["B_nu_nonfid"] + cu_g["B_nu_other"]
+                vd_geom = np.sum(cd_g["Y_ik"], axis=1) + cd_g["B_nu_nonfid"] + cd_g["B_nu_other"]
+                delta_dt_by_geom[geom] = 0.5 * (vu_geom - vd_geom)
             for p_name in PERIODS:
-                nuisances.append((f"Timing_Era_Offsets_{p_name}", "Timing_Era_Offsets", era_weights_lumi.get(p_name, 1.0 / 7.0) * dt_scale_base))
+                geom = PERIOD_TO_GEOM[p_name]
+                frac_p = active_period_lumi[p_name] / max(geom_active_lumi.get(geom, 1.0), 1e-12)
+                nuisances.append((f"Timing_Era_Offsets_{p_name}", "Timing_Era_Offsets", frac_p * delta_dt_by_geom[geom]))
             nuisances.append(("ZoneB_Bkg_UL90_Transfer", "ZoneB_Bkg", B_mu_zb_ul_vec))
             nuisances.append(("ZoneB_CR_Bkg_Shape", "ZoneB_Bkg", B_cr_shape_vec))
         else:
@@ -4364,12 +4662,13 @@ def main() -> None:
                 "B_over_Srec_pct": r_match["B_over_Srec_pct"],
             }
         else:
+            b_eval_s3 = s3_res["nested_eval_row"]
             b_comp = {
-                "B1": float(s3_res["best_row"].get("B1_central", 0.0)),
-                "B2": float(s3_res["best_row"].get("B2_central", 0.0)),
-                "B3": float(s3_res["best_row"].get("B3_2hit_central", 0.0)),
-                "B4": float(s3_res["best_row"].get("B4_central", 0.0)),
-                "B5": float(s3_res["best_row"].get("B5_central", 0.0)),
+                "B1": float(b_eval_s3.get("B1_central", 0.0)),
+                "B2": float(b_eval_s3.get("B2_central", 0.0)),
+                "B3": float(b_eval_s3.get("B3_2hit_central", 0.0)) + float(b_eval_s3.get("B3_1hit_central", 0.0)),
+                "B4": float(b_eval_s3.get("B4_central", 0.0)),
+                "B5": float(b_eval_s3.get("B5_central", 0.0)),
                 "B_tot_central": wm["B_mu_zb"],
                 "B_tot_UL90": wm["B_tot_UL90"],
                 "B_tot_UL95": wm["B_tot_UL95"],
@@ -4408,7 +4707,13 @@ def main() -> None:
         "canonical_los_sign_mm": canon_sign,
         "s1_frontier_meets_budget": s1_frontier["meets_budget"],
         "s1_frontier_bottleneck": s1_frontier["bottleneck_component"],
-        "frozen_wps": {"S0": wp_s0, "WP_Primary": wp_primary, "WP_Strict": wp_strict, "WP_S2": wp_s2, "S3_GBDT": wp_s3},
+        "frozen_wps": {
+            "S0": wp_s0,
+            "WP_Primary": wp_primary,
+            "WP_Strict": wp_strict,
+            "WP_S2": wp_s2,
+            "S3_GBDT": {k: v for k, v in wp_s3.items() if not callable(v)},
+        },
         "frozen_metrics": frozen_rows,
         "s3_benchmark": {
             "auc_delayed_support": s3_res["auc_delayed_support"],
@@ -4418,6 +4723,7 @@ def main() -> None:
             "best_thr": s3_best_thr,
             "outer_thresholds": s3_res["outer_thresholds"],
             "nested_s_rec_336fb": s3_res["nested_s_rec_336fb"],
+            "nested_eval_row": s3_res["nested_eval_row"],
             "g4_spread_matched_pct": s3_g4_spread_pct,
         },
         "energy_ml_f7": {

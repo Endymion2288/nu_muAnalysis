@@ -252,21 +252,48 @@ class TestT5SystMlT3(unittest.TestCase):
         # 5x4 Nested GroupKFold CV zero leakage check (with >=10 Data runs & shared MC parent across runs)
         rng = np.random.default_rng(42)
         sig2 = _make_synthetic_events(250, run=200094, region=t5.REG_KIN_SR, seed=201)
-        sig2["q0_raw"][:] = rng.uniform(35.0, 60.0, size=250)  # genuine discrimination
+        sig2["q0_raw"][:] = rng.uniform(35.0, 58.0, size=250)  # genuine discrimination
         sig2_alt = dict(sig2)
         sig2_alt["run"] = np.full(250, 200164, dtype=np.int32)
-        mc_comb = {k: np.concatenate([sig2[k], sig2_alt[k]]) for k in sig2}
+
+        # Realistic GENIE CR-Geom events (Data CR delayed events are mostly GENIE neutrinos!)
         dev_comb = _make_synthetic_events(300, run=15000, region=t5.REG_CR_GEOM_OUTER, seed=202)
         dev_comb["run"] = np.repeat(np.arange(15000, 15030, dtype=np.int32), 10)
-        dev_comb["q0_raw"][:] = rng.uniform(100.0, 160.0, size=300)
+        is_nu_cr = (np.arange(300) % 10) < 9  # 270 neutrino-like CR events across all runs, 30 muon-like
+        dev_comb["q0_raw"][is_nu_cr] = rng.uniform(48.0, 75.0, size=int(np.count_nonzero(is_nu_cr)))
+        dev_comb["q0_raw"][~is_nu_cr] = rng.uniform(115.0, 160.0, size=int(np.count_nonzero(~is_nu_cr)))
+
+        g_cr = _make_synthetic_events(270, run=200094, region=t5.REG_CR_GEOM_OUTER, seed=203)
+        g_cr["eventID"] = np.arange(10001, 10271, dtype=np.int64)
+        g_cr["q0_raw"][:] = rng.uniform(48.0, 75.0, size=270)
+
+        mc_comb = {k: np.concatenate([sig2[k], sig2_alt[k], g_cr[k]]) for k in sig2}
+        w_comb = np.concatenate([np.ones(500), np.full(270, 1.05)])
+        m_fid_comb = mc_comb["region"] == t5.REG_KIN_SR
+        b_kw = {"n_acc_denom_beam1": 1e6, "n_acc_denom_emp_unp": 1e6, "grazing_sr_za_bound": 0.05}
+
         s3_out = t5.run_s3_nested_cv_evaluation(
-            mc=mc_comb, w_nom=np.ones(len(mc_comb["run"])), m_fid_sr=np.ones(len(mc_comb["run"]), dtype=bool),
-            dev=dev_comb, n_outer=5, n_inner=4, n_threads=2, num_boost_round=30,
+            mc=mc_comb, w_nom=w_comb, m_fid_sr=m_fid_comb, dev=dev_comb,
+            t_sr_cr_tot=0.015, t_sr_cr_rel_err=0.10, ul90_budget=0.50, b1_b5_base_kwargs=b_kw,
+            n_outer=5, n_inner=4, n_threads=2, num_boost_round=30,
+        )
+        mc_no_gcr = {k: np.concatenate([sig2[k], sig2_alt[k]]) for k in sig2}
+        s3_no_gcr = t5.run_s3_nested_cv_evaluation(
+            mc=mc_no_gcr, w_nom=np.ones(500), m_fid_sr=np.ones(500, dtype=bool), dev=dev_comb,
+            t_sr_cr_tot=0.015, t_sr_cr_rel_err=0.10, ul90_budget=0.50, b1_b5_base_kwargs=b_kw,
+            n_outer=5, n_inner=4, n_threads=2, num_boost_round=30,
         )
         # Verify shared MC parent (200094 eid k and 200164 eid k) landed in the EXACT same outer fold
         for eid in range(250):
             self.assertEqual(s3_out["outer_fold_of_idx"][eid], s3_out["outer_fold_of_idx"][250 + eid])
         self.assertGreater(s3_out["auc_delayed_support"], 0.90)
+        # Verify inner CV subtracts GENIE CR so outer_thresholds rescue signal rather than over-tightening
+        self.assertLess(float(np.median(s3_out["outer_thresholds"])), float(np.median(s3_no_gcr["outer_thresholds"])))
+        self.assertGreater(s3_out["nested_s_rec_336fb"], s3_no_gcr["nested_s_rec_336fb"])
+        self.assertGreater(s3_out["nested_s_rec_336fb"], 400.0)
+        # Verify S3 is NOT re-tuned on outer oof_gbdt
+        self.assertIs(s3_out["best_row"], s3_out["nested_eval_row"])
+        self.assertEqual(s3_out["nested_eval_row"]["S_rec_336fb"], round(s3_out["nested_s_rec_336fb"], 3))
 
     # ------------------------------------------------------------------
     # (3) AUDIT-008: 30-Bin Covariance, No +1 Hack, Estimands, Bootstrap & Toys
@@ -519,6 +546,30 @@ class TestT5SystMlT3(unittest.TestCase):
         self.assertIsNone(front["best_in_budget"])
         self.assertEqual(front["min_ul90_candidate"]["name"], "WP_Fake")
         self.assertEqual(front["bottleneck_component"], "B3_2hit")
+
+        # 4e. Manifest-driven active period luminosities (AUDIT-008, excluding DEAD_VETONU_RUNS)
+        self.assertTrue(t5.MANIFEST_PATH.exists(), f"Missing manifest: {t5.MANIFEST_PATH}")
+        manifest_data = json.loads(t5.MANIFEST_PATH.read_text())
+        period_lumis = t5.compute_active_period_luminosities_fb(manifest_data)
+        self.assertAlmostEqual(period_lumis["2026"], 31.898091, places=3)
+        self.assertAlmostEqual(period_lumis["2024_CaloNu"], 70.033105, places=3)
+        self.assertGreaterEqual(period_lumis["2025"], 115.0)
+        self.assertLessEqual(period_lumis["2025"], 117.85)
+        self.assertAlmostEqual(period_lumis["2022"] + period_lumis["2023"], 66.045139, places=3)
+        self.assertEqual(set(t5.PERIOD_TO_GEOM.keys()), set(t5.PERIODS))
+
+        # S1_2hitOnly (enable_1hit=False) rejects all 1-hit events while keeping 2-hit
+        ev_1h_2h = _make_synthetic_events(4, seed=555)
+        ev_1h_2h["q1_raw"][:2] = 10.0  # 1-hit only (vn0 active, vn1 quiet)
+        ev_1h_2h["q1_red"][:2] = 10.0
+        ev_1h_2h["dt0"][:] = 7.0
+        ev_1h_2h["dt1"][:] = 7.0
+        wp_2h_only = {"strategy": "S1", "allow_2hit": True, "enable_1hit": False, "t2": 6.0, "t1": 99.0, "tmax": 16.0, "wmax": 12.0, "q2hit_max": 180.0}
+        res_2h_only = t5.eval_wp_mask(ev_1h_2h, wp_2h_only)
+        self.assertFalse(np.any(res_2h_only["zb"][:2]))
+        self.assertFalse(np.any(res_2h_only["z10"]))
+        self.assertFalse(np.any(res_2h_only["z11"]))
+        self.assertTrue(np.all(res_2h_only["z2"][2:]))
 
     # ------------------------------------------------------------------
     # (5) AUDIT-009: T3 Ancestry Conservation & --mode self-test
