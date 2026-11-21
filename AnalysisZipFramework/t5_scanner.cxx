@@ -2641,7 +2641,7 @@ void printUsage(const char* argv0) {
               << " --mode data|fluka|genie --output <out.root> --timing-calib <dir>"
               << " [(--task-ids <id1,id2,...> --manifest <json>) | --input-list <list.txt> | --input-files <f1,f2,...>]"
               << " [--aux-list <list.txt> | --aux-files <f1,f2,...>]"
-              << " [--grl-config <yaml>] [--threads <n>] [--max-events <n>] [--summary-json <path>]\n";
+              << " [--grl-config <yaml>] [--threads <n>] [--max-events <n>] [--summary-json <path>] [--strict-aux]\n";
 }
 
 } // namespace
@@ -2663,6 +2663,7 @@ int main(int argc, char* argv[]) {
     std::string auxListArg;
     int threads = 1;
     Long64_t maxEvents = -1;
+    bool strictAux = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -2683,6 +2684,7 @@ int main(int argc, char* argv[]) {
         else if (arg == "--aux-list") auxListArg = needVal(arg);
         else if (arg == "--threads" || arg == "-j") threads = std::stoi(needVal(arg));
         else if (arg == "--max-events") maxEvents = std::stoll(needVal(arg));
+        else if (arg == "--strict-aux") strictAux = true;
         else { printUsage(argv[0]); return 1; }
     }
 
@@ -3148,6 +3150,7 @@ int main(int argc, char* argv[]) {
                 rcIn1.qRedIn = aux.vetoNu1ReducedCharge;
                 rcIn1.qRaw = static_cast<float>(raw[iVN1].rawCharge);
 
+                bool missingAuxThisEvent = false;
                 if (useAuxForGroup) {
                     AuxLookupRow keyRow;
                     keyRow.run = static_cast<uint32_t>(run);
@@ -3156,13 +3159,7 @@ int main(int argc, char* argv[]) {
                     if (itAux == auxRows.end() || itAux->run != keyRow.run || itAux->eventID != keyRow.eventID) {
                         rcIn0.auxFound = false;
                         rcIn1.auxFound = false;
-                        if (longTracks > 0) {
-                            const uint64_t prevMiss = nMissingAux.fetch_add(1, std::memory_order_relaxed);
-                            if (prevMiss == 0) {
-                                std::lock_guard<std::mutex> lk(missingAuxMtx);
-                                firstMissingAuxMsg = "run=" + std::to_string(run) + ", eventID=" + std::to_string(eventID_u64);
-                            }
-                        }
+                        missingAuxThisEvent = true;
                     } else {
                         const bool v20Good = isGoodTimingStatusUnified(aux.v20Status);
                         const bool v21Good = isGoodTimingStatusUnified(aux.v21Status);
@@ -3241,9 +3238,21 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
+                // Only track missing-aux telemetry AFTER mandatory blinding exits cleanly
+                if (missingAuxThisEvent && longTracks > 0) {
+                    const uint64_t prevMiss = nMissingAux.fetch_add(1, std::memory_order_relaxed);
+                    if (prevMiss == 0) {
+                        std::lock_guard<std::mutex> lk(missingAuxMtx);
+                        firstMissingAuxMsg = "run=" + std::to_string(run) + ", eventID=" + std::to_string(eventID_u64);
+                    }
+                }
+
+                const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
+                const bool downGuardOk = (diag.passes_station_guard != 0) && (diag.unwrap_anomaly == 0) &&
+                    std::isfinite(down.t0Ns) && (std::abs(down.t0Ns) < 2.5);
                 const double c2nd = down.valid ? (down.chi2 / static_cast<double>(std::max(1, down.ndof))) : kNaN;
-                const bool downOk = down.valid && down.nUsed >= 2 && (down.ndof <= 0 || c2nd < 10.0);
-                const bool downOk5 = down.valid && down.nUsed >= 2 && (down.ndof <= 0 || c2nd < 5.0);
+                const bool downOk = down.valid && down.nUsed >= 2 && downGuardOk && (down.ndof <= 0 || c2nd < 10.0);
+                const bool downOk5 = down.valid && down.nUsed >= 2 && downGuardOk && (down.ndof <= 0 || c2nd < 5.0);
                 const double c2ndA = downA.valid ? (downA.chi2 / static_cast<double>(std::max(1, downA.ndof))) : kNaN;
                 const double c2ndB = downB.valid ? (downB.chi2 / static_cast<double>(std::max(1, downB.ndof))) : kNaN;
                 const bool downAOk = downA.valid && downA.nUsed >= 1 && (downA.ndof <= 0 || c2ndA < 5.0);
@@ -3405,7 +3414,6 @@ int main(int argc, char* argv[]) {
                         (inGeomCR && (pos2Tail || oneHitAny || isPromptSub)) ||
                         ((region == REG_NONCOLL_UNPAIRED || region == REG_NONCOLL_EMPTY) && passNomGeom && (!za0Era || !za1Era) && (pos2Tail || oneHitAny));
                     if (keepBkg) {
-                        const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
                         T5BkgRecord rec;
                         rec.run = run;
                         rec.eventID = eventID;
@@ -3492,7 +3500,6 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
-                const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
                 T5McRecord rec;
                 rec.run = run;
                 rec.eventID = eventID;
@@ -3598,9 +3605,11 @@ int main(int argc, char* argv[]) {
 
     const uint64_t missingAuxCount = nMissingAux.load();
     if (missingAuxCount > 0) {
-        ERROR("Missing aux reduced charge for ", missingAuxCount,
-              " longTracks>0 events (first: ", firstMissingAuxMsg, ")");
-        throw std::runtime_error("Missing aux reduced-charge rows for longTracks>0 events.");
+        WARNING("Unblinded missing aux reduced charge for ", missingAuxCount,
+                " longTracks>0 events (fail-closed zoneA=false, qRed=-99999; first: ", firstMissingAuxMsg, ")");
+        if (strictAux) {
+            throw std::runtime_error("Missing aux reduced-charge rows for unblinded longTracks>0 events (--strict-aux).");
+        }
     }
 
     uint64_t totEvents = 0, totBlinded = 0, totSrZaRed = 0, totSrZaEra = 0;

@@ -510,10 +510,16 @@ class TestT4EstimatorUnifiedLogic(unittest.TestCase):
             "pull0": np.full(n, 6.0),
             "pull1": np.full(n, 6.0),
             "passes_station_guard": np.array([1, 1, 1, 1, 0], dtype=np.int32),
+            "unwrap_anomaly": np.array([0, 0, 0, 0, 0], dtype=np.int32),
         }
-        m = self.t4._s1_s2_masks(te, use_raw40=False, t2=4.0, t1=3.0, wmax=16.0, t_max=18.0, q2hit_max=180.0, require_station_guard=True)
+        # Default require_station_guard=True must reject event 4 without explicit kwarg!
+        m = self.t4._s1_s2_masks(te, use_raw40=False, t2=4.0, t1=3.0, wmax=16.0, t_max=18.0, q2hit_max=180.0)
         # Event 0 passes; event 1 fails 18 ns (dt=21); event 2 fails NaN q0_raw; event 3 fails NaN w0; event 4 fails station guard!
         np.testing.assert_array_equal(m["s1_2"], np.array([True, False, False, False, False]))
+        # Unwrap anomaly also rejected by default station guard (event 0 rejected; event 4 now has guard=1 -> passes):
+        te_unw = dict(te, passes_station_guard=np.ones(n, dtype=np.int32), unwrap_anomaly=np.array([1, 0, 0, 0, 0], dtype=np.int32))
+        m_unw = self.t4._s1_s2_masks(te_unw, use_raw40=False, t2=4.0, t1=3.0, wmax=16.0, t_max=18.0, q2hit_max=180.0)
+        np.testing.assert_array_equal(m_unw["s1_2"], np.array([False, False, False, False, True]))
 
     def test_blinding_leak_detector_catches_nan_and_delayed_sr_zoneb(self) -> None:
         te_leak = {

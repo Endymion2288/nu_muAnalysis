@@ -1663,7 +1663,7 @@ void printUsage(const char* argv0) {
               << " --mode data|fluka|genie --output <out.root> --timing-calib <dir>"
               << " [(--task-ids <id1,id2,...> --manifest <json>) | --input-list <list.txt> | --input-files <f1,f2,...>]"
               << " [--aux-list <list.txt> | --aux-files <f1,f2,...>]"
-              << " [--grl-config <yaml>] [--threads <n>] [--max-events <n>] [--summary-json <path>]\n";
+              << " [--grl-config <yaml>] [--threads <n>] [--max-events <n>] [--summary-json <path>] [--strict-aux]\n";
 }
 
 } // namespace
@@ -1685,6 +1685,7 @@ int main(int argc, char* argv[]) {
     std::string auxListArg;
     int threads = 1;
     Long64_t maxEvents = -1;
+    bool strictAux = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1705,6 +1706,7 @@ int main(int argc, char* argv[]) {
         else if (arg == "--aux-list") auxListArg = needVal(arg);
         else if (arg == "--threads" || arg == "-j") threads = std::stoi(needVal(arg));
         else if (arg == "--max-events") maxEvents = std::stoll(needVal(arg));
+        else if (arg == "--strict-aux") strictAux = true;
         else { printUsage(argv[0]); return 1; }
     }
 
@@ -2321,6 +2323,7 @@ int main(int argc, char* argv[]) {
                 rcIn1.qRedIn = aux.vetoNu1ReducedCharge;
                 rcIn1.qRaw = static_cast<float>(raw[iVN1].rawCharge);
 
+                bool missingAuxThisEvent = false;
                 if (useAuxForGroup) {
                     AuxLookupRow keyRow;
                     keyRow.run = static_cast<uint32_t>(run);
@@ -2329,11 +2332,7 @@ int main(int argc, char* argv[]) {
                     if (itAux == auxRows.end() || itAux->run != keyRow.run || itAux->eventID != keyRow.eventID) {
                         rcIn0.auxFound = false;
                         rcIn1.auxFound = false;
-                        const uint64_t prevMiss = nMissingAux.fetch_add(1, std::memory_order_relaxed);
-                        if (prevMiss == 0) {
-                            std::lock_guard<std::mutex> lk(missingAuxMtx);
-                            firstMissingAuxMsg = "run=" + std::to_string(run) + ", eventID=" + std::to_string(eventID_u64);
-                        }
+                        missingAuxThisEvent = true;
                     } else {
                         const bool v20Good = isGoodTimingStatusUnified(aux.v20Status);
                         const bool v21Good = isGoodTimingStatusUnified(aux.v21Status);
@@ -2453,14 +2452,27 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
-                // Downstream reference quality + WP_Primary evaluator helper
-                auto evalDownOk = [](const TimingCalib::DownstreamRefResult& d) -> bool {
+                // Only track missing-aux telemetry AFTER mandatory blinding exits cleanly
+                if (missingAuxThisEvent && tk.nTracks > 0) {
+                    const uint64_t prevMiss = nMissingAux.fetch_add(1, std::memory_order_relaxed);
+                    if (prevMiss == 0) {
+                        std::lock_guard<std::mutex> lk(missingAuxMtx);
+                        firstMissingAuxMsg = "run=" + std::to_string(run) + ", eventID=" + std::to_string(eventID_u64);
+                    }
+                }
+
+                // Downstream reference quality + station/unwrap guard + WP_Primary evaluator helper
+                const auto diagW = computeDownstreamDiagnostics(evt, downW, leadYTrig, raw, kMaskDownWithPS23);
+                const auto diagN = computeDownstreamDiagnostics(evt, downN, leadYTrig, raw, kMaskDownNoPS23);
+                auto evalDownOk = [](const TimingCalib::DownstreamRefResult& d, const DownstreamDiagnostics& dg) -> bool {
                     const double c2nd = d.valid ? (d.chi2 / static_cast<double>(std::max(1, d.ndof))) : kNaN;
-                    return d.valid && d.nUsed >= 2 && std::isfinite(d.t0Ns) && std::abs(d.t0Ns) < 2.5 &&
+                    return d.valid && d.nUsed >= 2 &&
+                           (dg.passes_station_guard != 0) && (dg.unwrap_anomaly == 0) &&
+                           std::isfinite(d.t0Ns) && std::abs(d.t0Ns) < 2.5 &&
                            (d.ndof <= 0 || c2nd < 10.0);
                 };
-                const bool downOkW = evalDownOk(downW);
-                const bool downOkN = evalDownOk(downN);
+                const bool downOkW = evalDownOk(downW, diagW);
+                const bool downOkN = evalDownOk(downN, diagN);
 
                 const double qMaxVn = (std::isfinite(raw[iVN0].rawCharge) && std::isfinite(raw[iVN1].rawCharge))
                     ? std::max(raw[iVN0].rawCharge, raw[iVN1].rawCharge) : kNaN;
@@ -2839,7 +2851,7 @@ int main(int argc, char* argv[]) {
                     }
 
                     if (keepRec) {
-                        const auto diag = computeDownstreamDiagnostics(evt, downW, leadYTrig, raw, kMaskDownWithPS23);
+                        const auto& diag = diagW;
                         T6VetoGmRecord rec;
                         rec.run = run;
                         rec.eventID = eventID;
@@ -2926,9 +2938,11 @@ int main(int argc, char* argv[]) {
 
     const uint64_t missingAuxCount = nMissingAux.load();
     if (missingAuxCount > 0) {
-        ERROR("Missing aux reduced charge for ", missingAuxCount,
-              " passing events (first: ", firstMissingAuxMsg, ")");
-        throw std::runtime_error("Missing aux reduced-charge rows for passing events.");
+        WARNING("Unblinded missing aux reduced charge for ", missingAuxCount,
+                " passing events (fail-closed zoneA=false, qRed=-99999; first: ", firstMissingAuxMsg, ")");
+        if (strictAux) {
+            throw std::runtime_error("Missing aux reduced-charge rows for unblinded passing events (--strict-aux).");
+        }
     }
 
     if (!isMC && hasManifestJson && manifestJson.contains("runs")) {

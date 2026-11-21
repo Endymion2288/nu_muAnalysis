@@ -261,7 +261,7 @@ def _s1_s2_masks(
     q2hit_max: float = 1e9,
     require_intime_t0: bool = True,
     t0_abs_max: float = 2.5,
-    require_station_guard: bool = False,
+    require_station_guard: bool = True,
 ) -> dict[str, np.ndarray]:
     flags = te["flags"]
     act0, act1, n_act = _zone_a_masks(te, use_raw40)
@@ -273,6 +273,8 @@ def _s1_s2_masks(
             down_ok = down_ok & (te["passes_station_guard"] != 0)
         elif "n_down_stations" in te:
             down_ok = down_ok & (te["n_down_stations"] >= 2)
+        if "unwrap_anomaly" in te:
+            down_ok = down_ok & (te["unwrap_anomaly"] == 0)
     w0 = te["w0"]
     w1 = te["w1"]
     vn0_ok = ((flags & FLAG_VN0_VALID) != 0) & np.isfinite(te["dt0"]) & np.isfinite(w0) & (w0 > 1.5) & (w0 < wmax)

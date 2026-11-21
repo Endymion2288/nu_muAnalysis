@@ -2105,8 +2105,11 @@ int main(int argc, char* argv[]) {
                 const bool zoneARed = za0Red && za1Red;
                 const bool zoneARaw = za0Raw && za1Raw;
 
+                const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
+                const bool downGuardOk = (diag.passes_station_guard != 0) && (diag.unwrap_anomaly == 0) &&
+                    std::isfinite(down.t0Ns) && (std::abs(down.t0Ns) < 2.5);
                 const double c2nd = down.valid ? (down.chi2 / static_cast<double>(std::max(1, down.ndof))) : kNaN;
-                const bool downOk = down.valid && down.nUsed >= 2 && (down.ndof <= 0 || c2nd < 5.0);
+                const bool downOk = down.valid && down.nUsed >= 2 && downGuardOk && (down.ndof <= 0 || c2nd < 5.0);
                 const double c2ndA = downA.valid ? (downA.chi2 / static_cast<double>(std::max(1, downA.ndof))) : kNaN;
                 const double c2ndB = downB.valid ? (downB.chi2 / static_cast<double>(std::max(1, downB.ndof))) : kNaN;
                 const bool downAOk = downA.valid && downA.nUsed >= 1 && (downA.ndof <= 0 || c2ndA < 5.0);
@@ -2289,7 +2292,6 @@ int main(int argc, char* argv[]) {
                 if (!keepRec) return;
 
                 const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0Red, !za1Red);
-                const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
                 const bool v2SatFlag = ((aux.v20Status >= 0) && ((static_cast<uint32_t>(aux.v20Status) & 4u) != 0u)) ||
                                        ((aux.v21Status >= 0) && ((static_cast<uint32_t>(aux.v21Status) & 4u) != 0u));
 
