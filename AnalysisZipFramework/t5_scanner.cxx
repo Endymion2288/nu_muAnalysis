@@ -12,6 +12,7 @@
 #include <TH1D.h>
 #include <TH2D.h>
 #include <TH3D.h>
+#include <TLeaf.h>
 #include <TROOT.h>
 #include <TTree.h>
 
@@ -36,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -51,6 +53,473 @@ using RawInputArray = std::array<TimingCalib::RawChannelInput, kNumChannels>;
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr float kNaNF = std::numeric_limits<float>::quiet_NaN();
+
+// ── C++17 SFINAE hooks for pre-merge main & post-merge #11/#12/#21 headers ──
+template <typename T, typename = void>
+struct HasGoodTimingStatusFn : std::false_type {};
+template <typename T>
+struct HasGoodTimingStatusFn<T, std::void_t<decltype(T::isGoodTimingWaveformStatus(0))>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasGoodChargeStatusFn : std::false_type {};
+template <typename T>
+struct HasGoodChargeStatusFn<T, std::void_t<decltype(T::isGoodChargeWaveformStatus(0, true))>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasRawStatusField : std::false_type {};
+template <typename T>
+struct HasRawStatusField<T, std::void_t<decltype(std::declval<T&>().rawStatus)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasDigitizer2Field : std::false_type {};
+template <typename T>
+struct HasDigitizer2Field<T, std::void_t<decltype(std::declval<T&>().isDigitizer2)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasNStationsUsedField : std::false_type {};
+template <typename T>
+struct HasNStationsUsedField<T, std::void_t<decltype(std::declval<const T&>().nStationsUsed)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasPassesDownstreamGuardFn : std::false_type {};
+template <typename T>
+struct HasPassesDownstreamGuardFn<T, std::void_t<decltype(T::passesDownstreamRefGuard(
+    std::declval<const TimingCalib::DownstreamRefResult&>(),
+    std::declval<const TimingCalib::EventTimingOutput*>()))>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasUnwrapAnomalyField : std::false_type {};
+template <typename T>
+struct HasUnwrapAnomalyField<T, std::void_t<decltype(std::declval<const T&>().unwrapInterStationAnomaly)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasComputeDeltaTSigmaFn : std::false_type {};
+template <typename T>
+struct HasComputeDeltaTSigmaFn<T, std::void_t<decltype(T::computeDeltaTSigma(
+    std::declval<const TimingCalib::EventTimingOutput&>(),
+    std::declval<const TimingCalib::DownstreamRefResult&>(),
+    0))>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasPreshowerChargeEffField : std::false_type {};
+template <typename T>
+struct HasPreshowerChargeEffField<T, std::void_t<decltype(std::declval<T&>().preshower0ChargeEff)>> : std::true_type {};
+
+template <typename Cal = TimingCalibrator>
+inline bool isGoodTimingStatusUnified(int st) noexcept {
+    if constexpr (HasGoodTimingStatusFn<Cal>::value) {
+        return Cal::isGoodTimingWaveformStatus(st);
+    } else {
+        return st >= 0 && ((static_cast<uint32_t>(st) & ~512u) == 0u);
+    }
+}
+
+template <typename Cal = TimingCalibrator>
+inline bool isGoodChargeStatusUnified(int st, bool allowOverflow = true) noexcept {
+    if constexpr (HasGoodChargeStatusFn<Cal>::value) {
+        return Cal::isGoodChargeWaveformStatus(st, allowOverflow);
+    } else {
+        if (st < 0) return false;
+        const uint32_t u = static_cast<uint32_t>(st);
+        if (u >= 1024u) return false;
+        if ((u & (8u | 64u | 128u | 256u)) != 0u) return false;
+        if (!allowOverflow && ((u & 4u) != 0u)) return false;
+        return true;
+    }
+}
+
+template <typename Slot>
+inline void setOptionalRawStatus(Slot& slot, int st, bool isPs23 = false) noexcept {
+    if constexpr (HasRawStatusField<Slot>::value) {
+        slot.rawStatus = st;
+    }
+    if constexpr (HasDigitizer2Field<Slot>::value) {
+        slot.isDigitizer2 = isPs23 || ((st >= 0) && ((static_cast<uint32_t>(st) & 512u) != 0u));
+    }
+}
+
+inline std::string canonicalPeriodForDataRun(int run) {
+    if (run >= 10000 && run < 14000) return "2023";
+    return TimingCalibrator::periodForDataRun(run);
+}
+
+inline float computeEffectivePreshowerChargeUnified(bool isBrokenPsP0013Run, float qFit, float qRaw) noexcept {
+    if (isBrokenPsP0013Run && (!std::isfinite(qFit) || qFit <= 0.0f)) {
+        return std::isfinite(qRaw) ? (0.928f * qRaw) : kNaNF;
+    }
+    return std::isfinite(qFit) ? qFit : kNaNF;
+}
+
+struct UnifiedRcInput {
+    bool useReducedCharge{true};
+    bool isAuxSource{false};
+    bool isMC{false};
+    bool auxFound{true};
+    bool auxDuplicateConflict{false};
+    bool auxBcidMismatch{false};
+    bool auxRunMismatch{false};
+    bool hasAuxMetaFlags{false};
+    uint32_t auxMetaFlags{0u};
+    bool timingOK{true};
+    int longTracks{1};
+    int vnStatus{0};
+    float qRedIn{-1.0f};
+    float qRaw{0.0f};
+};
+
+struct UnifiedRcEval {
+    bool valid{false};
+    bool zoneA{false};
+    bool saturated{false};
+    bool usedFallback{false};
+    float effectiveRedQ{-1.0f};
+};
+
+inline UnifiedRcEval evaluateReducedChargeLayer(const UnifiedRcInput& in) noexcept {
+    UnifiedRcEval out;
+    out.saturated = (in.vnStatus >= 0) && ((static_cast<uint32_t>(in.vnStatus) & 4u) != 0u);
+    const bool rawFinite = std::isfinite(in.qRaw);
+    const bool rawZoneA = rawFinite && (in.qRaw < 40.0f);
+
+    if (!rawFinite) {
+        out.valid = false;
+        out.zoneA = false;
+        out.usedFallback = true;
+        out.effectiveRedQ = -1.0f;
+        return out;
+    }
+    if (!in.useReducedCharge) {
+        out.valid = false;
+        out.zoneA = rawZoneA;
+        out.usedFallback = true;
+        out.effectiveRedQ = -1.0f;
+        return out;
+    }
+
+    const bool waveStatusOk = isGoodChargeStatusUnified(in.vnStatus, true);
+    if (!waveStatusOk) {
+        const bool isMissingOrInvalid =
+            (in.vnStatus < 0) ||
+            (static_cast<uint32_t>(in.vnStatus) >= 1024u) ||
+            ((static_cast<uint32_t>(in.vnStatus) & (128u | 256u)) != 0u);
+        out.valid = false;
+        out.usedFallback = true;
+        out.effectiveRedQ = -1.0f;
+        out.zoneA = isMissingOrInvalid ? false : rawZoneA;
+        return out;
+    }
+
+    if (in.isAuxSource) {
+        if (in.auxDuplicateConflict || (in.hasAuxMetaFlags && ((in.auxMetaFlags & 128u) != 0u))) {
+            out.valid = false;
+            out.zoneA = false;
+            out.usedFallback = true;
+            out.effectiveRedQ = -1.0f;
+            return out;
+        }
+        if (in.auxBcidMismatch || in.auxRunMismatch ||
+            (in.hasAuxMetaFlags && ((in.auxMetaFlags & (256u | 512u)) != 0u))) {
+            out.valid = false;
+            out.zoneA = false;
+            out.usedFallback = true;
+            out.effectiveRedQ = -1.0f;
+            return out;
+        }
+        if (!in.auxFound) {
+            out.valid = false;
+            out.usedFallback = true;
+            if (in.longTracks <= 0) {
+                out.effectiveRedQ = -1.0f;
+                out.zoneA = rawZoneA;
+            } else {
+                out.effectiveRedQ = -99999.0f;
+                out.zoneA = false;
+            }
+            return out;
+        }
+        if (in.hasAuxMetaFlags) {
+            if ((in.auxMetaFlags & 1024u) != 0u) {
+                out.valid = false;
+                out.usedFallback = true;
+                out.effectiveRedQ = -1.0f;
+                out.zoneA = rawZoneA;
+                return out;
+            }
+            constexpr uint32_t kReqMeta = 1u | 2u | 4u | 8u | 16u | 32u;
+            constexpr uint32_t kErrMeta = 128u | 256u | 512u | 1024u | 2048u;
+            if (((in.auxMetaFlags & kReqMeta) != kReqMeta) || ((in.auxMetaFlags & kErrMeta) != 0u)) {
+                out.valid = false;
+                out.usedFallback = true;
+                out.effectiveRedQ = -1.0f;
+                out.zoneA = rawZoneA;
+                return out;
+            }
+        }
+        if (!in.timingOK) {
+            out.valid = false;
+            out.usedFallback = true;
+            out.effectiveRedQ = -1.0f;
+            out.zoneA = rawZoneA;
+            return out;
+        }
+    }
+
+    if (!std::isfinite(in.qRedIn)) {
+        out.valid = false;
+        out.usedFallback = true;
+        out.effectiveRedQ = -1.0f;
+        out.zoneA = rawZoneA;
+        return out;
+    }
+    if (in.qRedIn == 0.0f && in.qRaw > 30.0f) {
+        out.valid = false;
+        out.usedFallback = true;
+        out.effectiveRedQ = -1.0f;
+        out.zoneA = rawZoneA;
+        return out;
+    }
+    if (in.qRedIn <= -50000.0f) {
+        out.valid = false;
+        out.usedFallback = true;
+        out.effectiveRedQ = -99999.0f;
+        out.zoneA = false;
+        return out;
+    }
+
+    const bool isExplicitSentinel =
+        (!in.hasAuxMetaFlags && (std::abs(in.qRedIn + 1.0f) < 1e-6f || in.qRedIn <= -999.0f));
+    const bool isUnphysicalNegative = (in.qRedIn < -5.0f);
+    if (isExplicitSentinel || isUnphysicalNegative) {
+        out.valid = false;
+        out.usedFallback = true;
+        out.effectiveRedQ = -1.0f;
+        out.zoneA = rawZoneA;
+        return out;
+    }
+
+    out.valid = true;
+    out.usedFallback = false;
+    out.effectiveRedQ = std::max(in.qRedIn, 0.0f);
+    out.zoneA = (out.effectiveRedQ < 30.0f);
+    return out;
+}
+
+template <typename Ev>
+inline void setBlindChargesFailClosed(
+    Ev& ev,
+    float ps0Nom, float ps1Nom, float ps0Eff, float ps1Eff,
+    float vn0Raw, float vn1Raw, float vn0Red, float vn1Red,
+    bool vn0ZoneA, bool vn1ZoneA) noexcept {
+    auto finiteSupersetMax = [](float a, float b) -> float {
+        if (std::isfinite(a) && std::isfinite(b)) return std::max(a, b);
+        if (std::isfinite(a)) return a;
+        if (std::isfinite(b)) return b;
+        return kNaNF;
+    };
+    if constexpr (HasPreshowerChargeEffField<Ev>::value) {
+        ev.preshower0Charge = ps0Nom;
+        ev.preshower1Charge = ps1Nom;
+        ev.preshower0ChargeEff = ps0Eff;
+        ev.preshower1ChargeEff = ps1Eff;
+        ev.vetoNu0RawCharge = vn0Raw;
+        ev.vetoNu1RawCharge = vn1Raw;
+        ev.vetoNu0ReducedCharge = (!vn0ZoneA && std::isfinite(vn0Red) && vn0Red < 30.0f) ? kNaNF : vn0Red;
+        ev.vetoNu1ReducedCharge = (!vn1ZoneA && std::isfinite(vn1Red) && vn1Red < 30.0f) ? kNaNF : vn1Red;
+    } else {
+        ev.preshower0Charge = finiteSupersetMax(ps0Nom, ps0Eff);
+        ev.preshower1Charge = finiteSupersetMax(ps1Nom, ps1Eff);
+        ev.vetoNu0RawCharge = std::isfinite(vn0Raw) ? vn0Raw : 30.0f;
+        ev.vetoNu1RawCharge = std::isfinite(vn1Raw) ? vn1Raw : 30.0f;
+        const bool forceAct0 = !std::isfinite(vn0Raw) || !std::isfinite(vn0Red) || !vn0ZoneA;
+        const bool forceAct1 = !std::isfinite(vn1Raw) || !std::isfinite(vn1Red) || !vn1ZoneA;
+        ev.vetoNu0ReducedCharge = forceAct0
+            ? (std::isfinite(vn0Red) ? std::max(vn0Red, 30.0f) : 30.0f) : vn0Red;
+        ev.vetoNu1ReducedCharge = forceAct1
+            ? (std::isfinite(vn1Red) ? std::max(vn1Red, 30.0f) : 30.0f) : vn1Red;
+    }
+}
+
+inline int countDistinctDownstreamStationsFromMask(uint32_t mask) noexcept {
+    int n = 0;
+    if (mask & ((1u << 2) | (1u << 3))) ++n;
+    if (mask & ((1u << 4) | (1u << 5))) ++n;
+    if (mask & ((1u << 6) | (1u << 7))) ++n;
+    if (mask & ((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11))) ++n;
+    if (mask & ((1u << 12) | (1u << 13))) ++n;
+    return n;
+}
+
+struct DownstreamDiagnostics {
+    int32_t n_down_used{0};
+    int32_t n_down_stations{0};
+    float t0_down_untrimmed{kNaNF};
+    float chi2_down_untrimmed{kNaNF};
+    int32_t n_down_trimmed{0};
+    float trim_shift_ns{kNaNF};
+    float max_station_spread{kNaNF};
+    uint8_t split_valid{0};
+    float split_station_dt{kNaNF};
+    float split_station_pull{kNaNF};
+    uint8_t passes_station_guard{0};
+    uint8_t unwrap_anomaly{0};
+};
+
+template <typename Cal = TimingCalibrator, typename EvtT = TimingCalib::EventTimingOutput, typename DownT = TimingCalib::DownstreamRefResult>
+inline DownstreamDiagnostics computeDownstreamDiagnostics(
+    const EvtT& evt,
+    const DownT& down,
+    double leadYTrig,
+    const RawInputArray& raw,
+    uint32_t allowedMask) {
+    DownstreamDiagnostics d;
+    if constexpr (HasNStationsUsedField<DownT>::value &&
+                  HasPassesDownstreamGuardFn<Cal>::value &&
+                  HasUnwrapAnomalyField<EvtT>::value) {
+        d.n_down_used = down.valid ? down.nUsed : 0;
+        d.n_down_stations = down.valid ? down.nStationsUsed : 0;
+        d.t0_down_untrimmed = (down.nUsedUntrimmed > 0) ? static_cast<float>(down.t0UntrimmedNs) : kNaNF;
+        d.chi2_down_untrimmed = (down.nUsedUntrimmed > 0) ? static_cast<float>(down.chi2Untrimmed) : kNaNF;
+        d.n_down_trimmed = down.nTrimmed;
+        d.trim_shift_ns = (down.valid && down.nUsedUntrimmed > 0) ? static_cast<float>(down.trimShiftNs) : kNaNF;
+        d.max_station_spread = down.valid ? static_cast<float>(down.maxStationSpreadNs) : kNaNF;
+        d.split_valid = down.splitValid ? 1 : 0;
+        d.split_station_dt = down.splitValid ? static_cast<float>(down.splitDiffNs) : kNaNF;
+        d.split_station_pull = down.splitValid ? static_cast<float>(down.splitPull) : kNaNF;
+        d.passes_station_guard = Cal::passesDownstreamRefGuard(down, &evt) ? 1 : 0;
+        d.unwrap_anomaly = (evt.unwrapInterStationAnomaly || evt.hasSuspect16NsShift ||
+                            evt.dig2ShiftAnomaly || evt.anchorBcidPhaseAnomaly) ? 1 : 0;
+    } else {
+        auto solveSimple = [&](uint32_t mask, double& tOut, double& sigOut, int& nOut) -> bool {
+            double wsum = 0.0, wt = 0.0;
+            nOut = 0;
+            for (int c = 2; c < kNumChannels; ++c) {
+                if ((mask & (1u << c)) == 0u) continue;
+                const auto& cr = evt.channels[c];
+                if (!cr.valid || !std::isfinite(cr.tCalNs) || !(cr.sigmaCalNs > 0.0) || !std::isfinite(cr.sigmaCalNs)) continue;
+                const double w = 1.0 / (cr.sigmaCalNs * cr.sigmaCalNs);
+                wsum += w;
+                wt += w * cr.tCalNs;
+                ++nOut;
+            }
+            if (!(wsum > 0.0)) return false;
+            tOut = wt / wsum;
+            sigOut = 1.0 / std::sqrt(wsum);
+            return true;
+        };
+
+        d.n_down_used = down.valid ? down.nUsed : 0;
+        d.n_down_stations = down.valid ? countDistinctDownstreamStationsFromMask(down.usedMask) : 0;
+
+        if (down.valid) {
+            constexpr std::array<uint32_t, 5> kStMasks = {{
+                (1u << 2) | (1u << 3),
+                (1u << 4) | (1u << 5),
+                (1u << 6) | (1u << 7),
+                (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11),
+                (1u << 12) | (1u << 13)
+            }};
+            double minSt = std::numeric_limits<double>::infinity();
+            double maxSt = -std::numeric_limits<double>::infinity();
+            int nSt = 0;
+            for (uint32_t sm : kStMasks) {
+                double ts = 0.0, ss = 0.0;
+                int ns = 0;
+                if (solveSimple(down.usedMask & sm, ts, ss, ns)) {
+                    minSt = std::min(minSt, ts);
+                    maxSt = std::max(maxSt, ts);
+                    ++nSt;
+                }
+            }
+            d.max_station_spread = (nSt >= 2) ? static_cast<float>(maxSt - minSt) : 0.0f;
+        }
+
+        constexpr uint32_t kFrontMask = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
+        constexpr uint32_t kBackMask = (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13);
+        double tF = 0.0, sF = 0.0, tB = 0.0, sB = 0.0;
+        int nF = 0, nB = 0;
+        if (down.valid && solveSimple(down.usedMask & kFrontMask, tF, sF, nF) &&
+            solveSimple(down.usedMask & kBackMask, tB, sB, nB)) {
+            d.split_valid = 1;
+            d.split_station_dt = static_cast<float>(tF - tB);
+            d.split_station_pull = static_cast<float>(std::abs(tF - tB) / std::hypot(sF, sB));
+        }
+
+        const auto untrim = TimingCalibrator::fitDownstreamReferenceMode(
+            evt, DownstreamMode::TimingGeom, leadYTrig, &raw, allowedMask, 0u);
+        d.t0_down_untrimmed = untrim.valid ? static_cast<float>(untrim.t0Ns) : kNaNF;
+        d.chi2_down_untrimmed = untrim.valid ? static_cast<float>(untrim.chi2) : kNaNF;
+        d.n_down_trimmed = (down.valid && untrim.valid) ? std::max(0, untrim.nUsed - down.nUsed) : 0;
+        d.trim_shift_ns = (down.valid && untrim.valid) ? static_cast<float>(down.t0Ns - untrim.t0Ns) : kNaNF;
+
+        bool splitUntrimValid = false;
+        double splitUntrimDiff = 0.0;
+        double tFU = 0.0, sFU = 0.0, tBU = 0.0, sBU = 0.0;
+        int nFU = 0, nBU = 0;
+        if (untrim.valid && solveSimple(untrim.usedMask & kFrontMask, tFU, sFU, nFU) &&
+            solveSimple(untrim.usedMask & kBackMask, tBU, sBU, nBU)) {
+            splitUntrimValid = true;
+            splitUntrimDiff = tFU - tBU;
+        }
+
+        bool unwrapAnom = false;
+        if (evt.anchorChannel >= 0 && evt.anchorChannel < kNumChannels &&
+            std::abs(evt.channels[evt.anchorChannel].t1Ns) > 6.25) {
+            unwrapAnom = true;
+        }
+        for (int c = 2; c < kNumChannels; ++c) {
+            if (evt.channels[c].unwrapFailed) unwrapAnom = true;
+            if (down.valid && evt.channels[c].valid &&
+                std::abs(evt.channels[c].tCalNs - down.t0Ns) > 6.25) {
+                unwrapAnom = true;
+            }
+        }
+        d.unwrap_anomaly = unwrapAnom ? 1 : 0;
+
+        bool guard = down.valid &&
+            (down.nUsed >= 2) &&
+            (d.n_down_stations >= 2) &&
+            std::isfinite(down.t0Ns) && (std::abs(down.t0Ns) < 2.5) &&
+            (down.ndof > 0) && std::isfinite(down.chi2) && ((down.chi2 / static_cast<double>(down.ndof)) < 10.0) &&
+            std::isfinite(d.max_station_spread) && (d.max_station_spread <= 2.0f) &&
+            (d.unwrap_anomaly == 0);
+        if (guard) {
+            if (d.split_valid) {
+                guard = std::isfinite(d.split_station_dt) && (std::abs(d.split_station_dt) <= 1.5f) &&
+                        std::isfinite(d.split_station_pull) && (d.split_station_pull <= 3.5f);
+            } else {
+                guard = (d.n_down_stations >= 3);
+            }
+        }
+        if (guard && d.n_down_trimmed > 0) {
+            if (splitUntrimValid && !d.split_valid && std::abs(splitUntrimDiff) > 1.5) {
+                guard = false;
+            }
+            const int nUntrim = untrim.valid ? untrim.nUsed : down.nUsed;
+            const bool highMult = (down.nUsed >= 4) && (d.n_down_stations >= 3) && (d.split_valid != 0) &&
+                                  (d.n_down_trimmed * 3 <= nUntrim);
+            if (!highMult && (!std::isfinite(d.trim_shift_ns) || std::abs(d.trim_shift_ns) > 0.75f)) {
+                guard = false;
+            }
+        }
+        d.passes_station_guard = guard ? 1 : 0;
+    }
+    return d;
+}
+
+template <typename Cal = TimingCalibrator>
+inline double computeDeltaTSigmaUnified(
+    const TimingCalib::EventTimingOutput& evt,
+    const TimingCalib::DownstreamRefResult& down,
+    int targetCh) noexcept {
+    if (!down.valid || targetCh < 0 || targetCh >= kNumChannels || !evt.channels[targetCh].valid) {
+        return kNaN;
+    }
+    if constexpr (HasComputeDeltaTSigmaFn<Cal>::value) {
+        return Cal::computeDeltaTSigma(evt, down, targetCh);
+    } else {
+        return std::hypot(evt.channels[targetCh].sigmaCalNs, down.sigmaT0Ns);
+    }
+}
 constexpr double kDistLosMm = 480000.0;
 constexpr double kLosYShiftMm = 12.3;
 constexpr double kConeRadiusMm = 75.0;
@@ -243,16 +712,20 @@ std::vector<std::string> expandLocalGlob(const std::string& pattern) {
 }
 
 struct AuxLookupRow {
-    uint64_t key{0};
+    uint32_t run{0u};
+    uint64_t eventID{0ull};
     float q0{std::numeric_limits<float>::quiet_NaN()};
     float q1{std::numeric_limits<float>::quiet_NaN()};
-    bool operator<(const AuxLookupRow& o) const { return key < o.key; }
-};
+    uint16_t bcid{0xFFFFu};
+    uint32_t flags0{0u};
+    uint32_t flags1{0u};
+    bool hasMetaFlags{false};
+    bool duplicateConflict{false};
 
-inline uint64_t makeAuxLookupKey(int32_t runNum, int32_t eventID) {
-    return (static_cast<uint64_t>(static_cast<uint32_t>(runNum)) << 32) |
-           static_cast<uint64_t>(static_cast<uint32_t>(eventID));
-}
+    bool operator<(const AuxLookupRow& o) const {
+        return (run != o.run) ? (run < o.run) : (eventID < o.eventID);
+    }
+};
 
 std::vector<AuxLookupRow> loadAuxRows(const std::vector<std::string>& auxFiles, int requestedThreads) {
     std::vector<AuxLookupRow> allRows;
@@ -286,20 +759,80 @@ std::vector<AuxLookupRow> loadAuxRows(const std::vector<std::string>& auxFiles, 
                     }
                     tree->SetBranchStatus(b, 1);
                 }
-                Int_t rVal = 0;
-                Int_t evVal = 0;
+                auto leafType = [&](const char* bname) -> std::string {
+                    auto* br = tree->GetBranch(bname);
+                    if (!br) return "";
+                    if (auto* lf = br->GetLeaf(bname)) return lf->GetTypeName();
+                    if (auto* list = br->GetListOfLeaves(); list && list->GetEntries() > 0) {
+                        return static_cast<TLeaf*>(list->At(0))->GetTypeName();
+                    }
+                    return "";
+                };
+                const std::string runType = leafType("run");
+                const std::string evtType = leafType("event");
+                const bool runIsU32 = (runType == "UInt_t" || runType == "unsigned int");
+                enum class EvtKind { I32, U32, I64, U64 } evtKind = EvtKind::I32;
+                if (evtType == "ULong64_t" || evtType == "unsigned long long" || evtType == "ULong_t") evtKind = EvtKind::U64;
+                else if (evtType == "Long64_t" || evtType == "long long" || evtType == "Long_t") evtKind = EvtKind::I64;
+                else if (evtType == "UInt_t" || evtType == "unsigned int") evtKind = EvtKind::U32;
+                else if (evtType == "Int_t" || evtType == "int") evtKind = EvtKind::I32;
+                else throw std::runtime_error("Unsupported aux 'event' branch type '" + evtType + "' in: " + path);
+
+                Int_t rI32 = 0;
+                UInt_t rU32 = 0;
+                Int_t eI32 = 0;
+                UInt_t eU32 = 0;
+                Long64_t eI64 = 0;
+                ULong64_t eU64 = 0;
                 Float_t q0 = 0.0f;
                 Float_t q1 = 0.0f;
-                tree->SetBranchAddress("run", &rVal);
-                tree->SetBranchAddress("event", &evVal);
+                UShort_t auxBcid = 0xFFFFu;
+                UInt_t auxFlags0 = 0u;
+                UInt_t auxFlags1 = 0u;
+                const bool hasAuxBcid = (tree->GetBranch("rc_bcid") != nullptr);
+                const bool hasAuxFlags = (tree->GetBranch("rc_flags_vn0") != nullptr &&
+                                          tree->GetBranch("rc_flags_vn1") != nullptr);
+
+                if (runIsU32) tree->SetBranchAddress("run", &rU32);
+                else tree->SetBranchAddress("run", &rI32);
+                switch (evtKind) {
+                    case EvtKind::U64: tree->SetBranchAddress("event", &eU64); break;
+                    case EvtKind::I64: tree->SetBranchAddress("event", &eI64); break;
+                    case EvtKind::U32: tree->SetBranchAddress("event", &eU32); break;
+                    case EvtKind::I32: tree->SetBranchAddress("event", &eI32); break;
+                }
                 tree->SetBranchAddress("myVetoNu0_rawCharge35", &q0);
                 tree->SetBranchAddress("myVetoNu1_rawCharge35", &q1);
+                if (hasAuxBcid) {
+                    tree->SetBranchStatus("rc_bcid", 1);
+                    tree->SetBranchAddress("rc_bcid", &auxBcid);
+                }
+                if (hasAuxFlags) {
+                    tree->SetBranchStatus("rc_flags_vn0", 1);
+                    tree->SetBranchStatus("rc_flags_vn1", 1);
+                    tree->SetBranchAddress("rc_flags_vn0", &auxFlags0);
+                    tree->SetBranchAddress("rc_flags_vn1", &auxFlags1);
+                }
                 const Long64_t nEnt = tree->GetEntries();
                 if (nEnt > 0) {
                     local.reserve(local.size() + static_cast<size_t>(nEnt));
                     for (Long64_t e = 0; e < nEnt; ++e) {
                         if (tree->GetEntry(e) > 0) {
-                            local.push_back(AuxLookupRow{makeAuxLookupKey(rVal, evVal), q0, q1});
+                            const uint32_t rk = runIsU32 ? static_cast<uint32_t>(rU32) : static_cast<uint32_t>(rI32);
+                            uint64_t ek = 0ull;
+                            switch (evtKind) {
+                                case EvtKind::U64: ek = static_cast<uint64_t>(eU64); break;
+                                case EvtKind::I64: ek = static_cast<uint64_t>(eI64); break;
+                                case EvtKind::U32: ek = static_cast<uint64_t>(eU32); break;
+                                case EvtKind::I32: ek = static_cast<uint64_t>(static_cast<uint32_t>(eI32)); break;
+                            }
+                            local.push_back(AuxLookupRow{
+                                rk, ek, q0, q1,
+                                hasAuxBcid ? static_cast<uint16_t>(auxBcid) : static_cast<uint16_t>(0xFFFFu),
+                                hasAuxFlags ? static_cast<uint32_t>(auxFlags0) : 0u,
+                                hasAuxFlags ? static_cast<uint32_t>(auxFlags1) : 0u,
+                                hasAuxFlags,
+                                false});
                         }
                     }
                 }
@@ -324,6 +857,22 @@ std::vector<AuxLookupRow> loadAuxRows(const std::vector<std::string>& auxFiles, 
         std::vector<AuxLookupRow>().swap(v);
     }
     std::sort(allRows.begin(), allRows.end());
+    if (!allRows.empty()) {
+        size_t outIdx = 0;
+        for (size_t i = 1; i < allRows.size(); ++i) {
+            if (allRows[i].run == allRows[outIdx].run && allRows[i].eventID == allRows[outIdx].eventID) {
+                allRows[outIdx].duplicateConflict = true;
+                allRows[outIdx].q0 = kNaNF;
+                allRows[outIdx].q1 = kNaNF;
+                allRows[outIdx].flags0 |= 128u;
+                allRows[outIdx].flags1 |= 128u;
+            } else {
+                ++outIdx;
+                if (outIdx != i) allRows[outIdx] = allRows[i];
+            }
+        }
+        allRows.resize(outIdx + 1);
+    }
     return allRows;
 }
 
@@ -343,6 +892,8 @@ struct SchemaSignature {
     bool hasCrossingAngle{false};
     bool hasMlFull{false};
     double calo01LgScale{1.0};
+    std::string eventIDType{"Int_t"};
+    std::string bcidType{""};
     std::string eventTimeType{"UInt_t"};
     std::string nLayersType{"ROOT::VecOps::RVec<unsigned int>"};
 
@@ -361,7 +912,7 @@ struct SchemaSignature {
                (hasTruth ? "1" : "0") +
                (hasCrossingAngle ? "1" : "0") +
                (hasMlFull ? "1" : "0") + "|" +
-               eventTimeType + "|" + nLayersType + "|" +
+               eventIDType + "|" + bcidType + "|" + eventTimeType + "|" + nLayersType + "|" +
                (calo01LgScale > 1.01 ? "C03" : "C01");
     }
 };
@@ -406,6 +957,8 @@ bool probeFileSchema(const std::string& fpath, bool isGenie, SchemaSignature& si
         (br.count("Calo0_E_EM") > 0);
 
     ROOT::RDataFrame probeDf(*tree);
+    sig.eventIDType = br.count("eventID") ? probeDf.GetColumnType("eventID") : "Int_t";
+    sig.bcidType = br.count("BCID") ? probeDf.GetColumnType("BCID") : "";
     sig.eventTimeType = br.count("eventTime") ? probeDf.GetColumnType("eventTime") : "UInt_t";
     sig.nLayersType = probeDf.GetColumnType("Track_nLayers");
     if (firstRunOut && br.count("run")) {
@@ -461,13 +1014,19 @@ constexpr std::array<double, kNRvnFine + 1> kRvnFineEdges = {{0.0, 60.0, 90.0, 1
 constexpr int kNQFine = 5;
 constexpr std::array<double, kNQFine + 1> kQFineEdges = {{0.0, 55.0, 130.0, 150.0, 180.0, 1e9}};
 
-// 32 differential time edges [1.0 .. 22.0] ns
-constexpr int kNTEdges = 33;
+// 66 differential time bins (67 exact edges) covering [0.0, 25.0] ns:
+//   0.25 ns steps on [0.0, 8.0] (33 edges) + 0.50 ns steps on (8.0, 25.0] (34 edges)
+constexpr int kNTEdges = 67;
 constexpr std::array<double, kNTEdges> kTEdges = {{
-    1.00, 1.25, 1.50, 1.75, 2.00, 2.25, 2.50, 2.75,
-    3.00, 3.25, 3.50, 3.75, 4.00, 4.25, 4.50, 4.75,
-    5.00, 5.25, 5.50, 5.75, 6.00, 6.25, 6.50, 6.75,
-    7.00, 7.25, 7.50, 7.75, 8.00, 10.00, 12.00, 16.00, 22.00
+    0.00, 0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75,
+    2.00, 2.25, 2.50, 2.75, 3.00, 3.25, 3.50, 3.75,
+    4.00, 4.25, 4.50, 4.75, 5.00, 5.25, 5.50, 5.75,
+    6.00, 6.25, 6.50, 6.75, 7.00, 7.25, 7.50, 7.75,
+    8.00, 8.50, 9.00, 9.50, 10.00, 10.50, 11.00, 11.50,
+    12.00, 12.50, 13.00, 13.50, 14.00, 14.50, 15.00, 15.50,
+    16.00, 16.50, 17.00, 17.50, 18.00, 18.50, 19.00, 19.50,
+    20.00, 20.50, 21.00, 21.50, 22.00, 22.50, 23.00, 23.50,
+    24.00, 24.50, 25.00
 }};
 
 // 29 differential pull edges [2.0 .. 12.0]
@@ -479,9 +1038,9 @@ constexpr std::array<double, kNZEdges> kZEdges = {{
     8.00, 8.50, 9.00, 10.00, 12.00
 }};
 
-constexpr int kNWCap = 3; // 0: <19.5 ns, 1: <16.0 ns, 2: <12.0 ns
-constexpr std::array<double, kNWCap> kWCaps = {{19.5, 16.0, 12.0}};
-constexpr std::array<const char*, kNWCap> kWCapNames = {{"w19p5", "w16p0", "w12p0"}};
+constexpr int kNWCap = 4; // 0: <19.5 ns, 1: <16.0 ns, 2: <12.0 ns, 3: <10.0 ns
+constexpr std::array<double, kNWCap> kWCaps = {{19.5, 16.0, 12.0, 10.0}};
+constexpr std::array<const char*, kNWCap> kWCapNames = {{"w19p5", "w16p0", "w12p0", "w10p0"}};
 
 struct FastGrid3D {
     int nx{0}, ny{0}, nz{0};
@@ -804,6 +1363,23 @@ struct T5BkgRecord {
     float zu1{0.0f};
     float dchi2_back{0.0f};
     float z_comb{0.0f};
+    int32_t n_down_used{0};
+    int32_t n_down_stations{0};
+    float t0_down_untrimmed{kNaNF};
+    float chi2_down_untrimmed{kNaNF};
+    int32_t n_down_trimmed{0};
+    float trim_shift_ns{kNaNF};
+    float max_station_spread{kNaNF};
+    uint8_t split_valid{0};
+    float split_station_dt{kNaNF};
+    float split_station_pull{kNaNF};
+    uint8_t passes_station_guard{0};
+    int32_t vn0_status{-1};
+    int32_t vn1_status{-1};
+    uint8_t vn0_sat{0};
+    uint8_t vn1_sat{0};
+    uint8_t v2_sat_flag{0};
+    uint8_t unwrap_anomaly{0};
 };
 
 struct T5McRecord {
@@ -874,6 +1450,23 @@ struct T5McRecord {
     float dchi2_back{0.0f};
     float z_comb{0.0f};
     float z_misalign{0.0f};
+    int32_t n_down_used{0};
+    int32_t n_down_stations{0};
+    float t0_down_untrimmed{kNaNF};
+    float chi2_down_untrimmed{kNaNF};
+    int32_t n_down_trimmed{0};
+    float trim_shift_ns{kNaNF};
+    float max_station_spread{kNaNF};
+    uint8_t split_valid{0};
+    float split_station_dt{kNaNF};
+    float split_station_pull{kNaNF};
+    uint8_t passes_station_guard{0};
+    int32_t vn0_status{-1};
+    int32_t vn1_status{-1};
+    uint8_t vn0_sat{0};
+    uint8_t vn1_sat{0};
+    uint8_t v2_sat_flag{0};
+    uint8_t unwrap_anomaly{0};
     std::array<float, 62> x_ml{};
 };
 
@@ -951,6 +1544,24 @@ constexpr std::array<int, kNumChannels> kChannelPlaneIdx = {{
 double sanitizeSentinel(double v, double sent = 999999.0) {
     if (!std::isfinite(v) || v == sent) return kNaN;
     return v;
+}
+
+template <typename TEventID>
+ROOT::RDF::RNode attachEventIDColumn(ROOT::RDF::RNode node) {
+    return node.Define("_eventID_u64",
+        [](TEventID id) -> uint64_t {
+            if constexpr (std::is_same_v<TEventID, Int_t> || std::is_same_v<TEventID, int>) {
+                return static_cast<uint64_t>(static_cast<uint32_t>(id));
+            } else {
+                return static_cast<uint64_t>(id);
+            }
+        },
+        {"eventID"});
+}
+
+template <typename TBcid>
+ROOT::RDF::RNode attachBcidColumn(ROOT::RDF::RNode node) {
+    return node.Define("_bcid_i32", [](TBcid b) -> Int_t { return static_cast<Int_t>(b); }, {"BCID"});
 }
 
 template <typename TTime>
@@ -1187,21 +1798,9 @@ ROOT::RDF::RNode prepareNode(
             colSet.insert(name);
         }
     };
-    auto ensureDouble = [&](const std::string& name, Double_t val) {
-        if (!hasCol(name)) {
-            df = df.Define(name, [val]() -> Double_t { return val; }, {});
-            colSet.insert(name);
-        }
-    };
     auto ensureRVecD = [&](const std::string& name) {
         if (!hasCol(name)) {
             df = df.Define(name, []() { return ROOT::VecOps::RVec<double>{}; }, {});
-            colSet.insert(name);
-        }
-    };
-    auto ensureRVecI = [&](const std::string& name) {
-        if (!hasCol(name)) {
-            df = df.Define(name, []() { return ROOT::VecOps::RVec<int>{}; }, {});
             colSet.insert(name);
         }
     };
@@ -1229,6 +1828,28 @@ ROOT::RDF::RNode prepareNode(
     ensureRVecD("Track_X_atMuon1"); ensureRVecD("Track_Y_atMuon1");
     ensureRVecD("Track_X_atMuon2"); ensureRVecD("Track_Y_atMuon2");
 
+    if (sig.eventIDType == "ULong64_t" || sig.eventIDType == "unsigned long long" || sig.eventIDType == "ULong_t") {
+        df = attachEventIDColumn<ULong64_t>(df);
+    } else if (sig.eventIDType == "Long64_t" || sig.eventIDType == "long long" || sig.eventIDType == "Long_t") {
+        df = attachEventIDColumn<Long64_t>(df);
+    } else if (sig.eventIDType == "UInt_t" || sig.eventIDType == "unsigned int") {
+        df = attachEventIDColumn<UInt_t>(df);
+    } else {
+        df = attachEventIDColumn<Int_t>(df);
+    }
+
+    if (sig.bcidType.empty()) {
+        df = df.Define("_bcid_i32", []() -> Int_t { return -1; }, {});
+    } else if (sig.bcidType == "UInt_t" || sig.bcidType == "unsigned int") {
+        df = attachBcidColumn<UInt_t>(df);
+    } else if (sig.bcidType == "UShort_t" || sig.bcidType == "unsigned short") {
+        df = attachBcidColumn<UShort_t>(df);
+    } else if (sig.bcidType == "Long64_t" || sig.bcidType == "long long") {
+        df = attachBcidColumn<Long64_t>(df);
+    } else {
+        df = attachBcidColumn<Int_t>(df);
+    }
+
     if (sig.eventTimeType == "Int_t" || sig.eventTimeType == "int") {
         df = attachGrlGoodColumn<Int_t>(df, grl, bypassGrl);
     } else if (sig.eventTimeType == "UInt_t" || sig.eventTimeType == "unsigned int") {
@@ -1247,9 +1868,10 @@ ROOT::RDF::RNode prepareNode(
 
     auto fillSlot = [](TimingCalib::RawChannelInput& slot,
                        bool present, int planeIdx, const ScannerTrackData& tk,
-                       Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w) {
+                       Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w,
+                       bool isPs23 = false) {
         slot.present = present;
-        slot.goodStatus = present && TimingCalibrator::isGoodWaveformStatus(st);
+        slot.goodStatus = present && isGoodTimingStatusUnified(st);
         slot.bcidTime = bcid;
         slot.triggerTime = trig;
         slot.localTime = loc;
@@ -1258,6 +1880,7 @@ ROOT::RDF::RNode prepareNode(
         slot.xMm = tk.x[planeIdx];
         slot.yMm = tk.y[planeIdx];
         slot.validPos = tk.validPos[planeIdx];
+        setOptionalRawStatus(slot, st, isPs23);
     };
 
     df = df.Define("_raw_a",
@@ -1305,8 +1928,8 @@ ROOT::RDF::RNode prepareNode(
                         Int_t m0_st, Float_t m0_b, Float_t m0_t, Float_t m0_l, Float_t m0_q, Float_t m0_w,
                         Int_t m1_st, Float_t m1_b, Float_t m1_t, Float_t m1_l, Float_t m1_q, Float_t m1_w) -> RawInputArray {
             RawInputArray arr = prev;
-            fillSlot(arr[10], sig.hasPreshower23, 4, tk, p2_st, p2_b, p2_t, p2_l, p2_q, p2_w);
-            fillSlot(arr[11], sig.hasPreshower23, 5, tk, p3_st, p3_b, p3_t, p3_l, p3_q, p3_w);
+            fillSlot(arr[10], sig.hasPreshower23, 4, tk, p2_st, p2_b, p2_t, p2_l, p2_q, p2_w, true);
+            fillSlot(arr[11], sig.hasPreshower23, 5, tk, p3_st, p3_b, p3_t, p3_l, p3_q, p3_w, true);
             fillSlot(arr[12], sig.hasMuon,        6, tk, m0_st, m0_b, m0_t, m0_l, m0_q, m0_w);
             fillSlot(arr[13], sig.hasMuon,        7, tk, m1_st, m1_b, m1_t, m1_l, m1_q, m1_w);
             return arr;
@@ -1324,25 +1947,33 @@ ROOT::RDF::RNode prepareNode(
                Int_t t2_st, Float_t t2_b, Float_t t2_t, Float_t t2_l, Float_t t2_q, Float_t t2_w,
                Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
             RawInputArray arr = prev;
+            const bool g0 = isGoodTimingStatusUnified(t0_st);
+            const bool g1 = isGoodTimingStatusUnified(t1_st);
+            const bool g2 = isGoodTimingStatusUnified(t2_st);
+            const bool g3 = isGoodTimingStatusUnified(t3_st);
             if (!isMC) {
                 arr[6] = TimingCalibrator::combineTimingPair(
-                    TimingCalibrator::isGoodWaveformStatus(t0_st), t0_b, t0_t, t0_l, t0_q, t0_w,
-                    TimingCalibrator::isGoodWaveformStatus(t1_st), t1_b, t1_t, t1_l, t1_q, t1_w,
+                    g0, t0_b, t0_t, t0_l, t0_q, t0_w,
+                    g1, t1_b, t1_t, t1_l, t1_q, t1_w,
                     tk.x[3], tk.y[3], tk.validPos[3]);
                 arr[7] = TimingCalibrator::combineTimingPair(
-                    TimingCalibrator::isGoodWaveformStatus(t2_st), t2_b, t2_t, t2_l, t2_q, t2_w,
-                    TimingCalibrator::isGoodWaveformStatus(t3_st), t3_b, t3_t, t3_l, t3_q, t3_w,
+                    g2, t2_b, t2_t, t2_l, t2_q, t2_w,
+                    g3, t3_b, t3_t, t3_l, t3_q, t3_w,
                     tk.x[3], tk.y[3], tk.validPos[3]);
             } else {
                 arr[6] = TimingCalibrator::combineTimingPairMC(
-                    TimingCalibrator::isGoodWaveformStatus(t0_st), t0_l, t0_q, t0_w,
-                    TimingCalibrator::isGoodWaveformStatus(t1_st), t1_l, t1_q, t1_w,
+                    g0, t0_l, t0_q, t0_w,
+                    g1, t1_l, t1_q, t1_w,
                     tk.x[3], tk.y[3], tk.validPos[3]);
                 arr[7] = TimingCalibrator::combineTimingPairMC(
-                    TimingCalibrator::isGoodWaveformStatus(t2_st), t2_l, t2_q, t2_w,
-                    TimingCalibrator::isGoodWaveformStatus(t3_st), t3_l, t3_q, t3_w,
+                    g2, t2_l, t2_q, t2_w,
+                    g3, t3_l, t3_q, t3_w,
                     tk.x[3], tk.y[3], tk.validPos[3]);
             }
+            const int st01 = !g0 ? t0_st : (!g1 ? t1_st : (((t0_st >= 0 && (t0_st & 512) != 0) || (t1_st >= 0 && (t1_st & 512) != 0)) ? 512 : 0));
+            const int st23 = !g2 ? t2_st : (!g3 ? t3_st : (((t2_st >= 0 && (t2_st & 512) != 0) || (t3_st >= 0 && (t3_st & 512) != 0)) ? 512 : 0));
+            setOptionalRawStatus(arr[6], st01, false);
+            setOptionalRawStatus(arr[7], st23, false);
             return arr;
         },
         {"_raw_c", "_tk",
@@ -1693,7 +2324,13 @@ TimingBlinding::EventKinematicsAndVeto buildBlindStruct(
     int longTracks,
     const ScannerTrackData& tk,
     const RawInputArray& raw,
-    const ScannerEventAux& aux) {
+    const ScannerEventAux& aux,
+    float ps0Eff,
+    float ps1Eff,
+    float vn0RedEff,
+    float vn1RedEff,
+    bool vn0ZoneA,
+    bool vn1ZoneA) {
     TimingBlinding::EventKinematicsAndVeto ev;
     ev.isMC = isMC;
     ev.distanceToCollidingBCID = distBCID;
@@ -1702,8 +2339,6 @@ TimingBlinding::EventKinematicsAndVeto buildBlindStruct(
     ev.veto21Charge = aux.veto21Charge;
     ev.timingChargeTop = aux.timingTopCharge;
     ev.timingChargeBottom = aux.timingBottomCharge;
-    ev.preshower0Charge = aux.preshower0Charge;
-    ev.preshower1Charge = aux.preshower1Charge;
     ev.leadYatTrig = tk.validPos[3] ? tk.y[3] : kNaN;
     ev.leadPz0GeV = tk.leadPz0GeV;
     ev.leadNLayers = tk.leadNLayers;
@@ -1713,10 +2348,11 @@ TimingBlinding::EventKinematicsAndVeto buildBlindStruct(
     ev.leadRIFT = tk.validPos[2] ? std::hypot(tk.x[2], tk.y[2]) : kNaN;
     ev.leadRVetoNu = tk.validPos[0] ? std::hypot(tk.x[0], tk.y[0]) : kNaN;
     ev.leadThetaMrad = tk.leadThetaMrad;
-    ev.vetoNu0RawCharge = static_cast<float>(raw[0].rawCharge);
-    ev.vetoNu1RawCharge = static_cast<float>(raw[1].rawCharge);
-    ev.vetoNu0ReducedCharge = aux.vetoNu0ReducedCharge;
-    ev.vetoNu1ReducedCharge = aux.vetoNu1ReducedCharge;
+    setBlindChargesFailClosed(
+        ev,
+        aux.preshower0Charge, aux.preshower1Charge, ps0Eff, ps1Eff,
+        static_cast<float>(raw[0].rawCharge), static_cast<float>(raw[1].rawCharge),
+        vn0RedEff, vn1RedEff, vn0ZoneA, vn1ZoneA);
     return ev;
 }
 
@@ -1770,7 +2406,7 @@ void writeOutput(
     st->Branch("n_fid_lead", &row.nFidLead);
     for (const auto& [r, s] : runStats) {
         row = s;
-        period = s.isMC ? TimingCalibrator::mcFamilyForRun(r) : TimingCalibrator::periodForDataRun(r);
+        period = s.isMC ? TimingCalibrator::mcFamilyForRun(r) : canonicalPeriodForDataRun(r);
         st->Fill();
     }
     st->Write();
@@ -1813,6 +2449,23 @@ void writeOutput(
         bt->Branch("zu1", &rec.zu1);
         bt->Branch("dchi2_back", &rec.dchi2_back);
         bt->Branch("z_comb", &rec.z_comb);
+        bt->Branch("n_down_used", &rec.n_down_used);
+        bt->Branch("n_down_stations", &rec.n_down_stations);
+        bt->Branch("t0_down_untrimmed", &rec.t0_down_untrimmed);
+        bt->Branch("chi2_down_untrimmed", &rec.chi2_down_untrimmed);
+        bt->Branch("n_down_trimmed", &rec.n_down_trimmed);
+        bt->Branch("trim_shift_ns", &rec.trim_shift_ns);
+        bt->Branch("max_station_spread", &rec.max_station_spread);
+        bt->Branch("split_valid", &rec.split_valid);
+        bt->Branch("split_station_dt", &rec.split_station_dt);
+        bt->Branch("split_station_pull", &rec.split_station_pull);
+        bt->Branch("passes_station_guard", &rec.passes_station_guard);
+        bt->Branch("vn0_status", &rec.vn0_status);
+        bt->Branch("vn1_status", &rec.vn1_status);
+        bt->Branch("vn0_sat", &rec.vn0_sat);
+        bt->Branch("vn1_sat", &rec.vn1_sat);
+        bt->Branch("v2_sat_flag", &rec.v2_sat_flag);
+        bt->Branch("unwrap_anomaly", &rec.unwrap_anomaly);
         for (const auto& item : bkgRecs) {
             rec = item;
             bt->Fill();
@@ -1921,6 +2574,23 @@ void writeOutput(
         mt->Branch("dchi2_back", &rec.dchi2_back);
         mt->Branch("z_comb", &rec.z_comb);
         mt->Branch("z_misalign", &rec.z_misalign);
+        mt->Branch("n_down_used", &rec.n_down_used);
+        mt->Branch("n_down_stations", &rec.n_down_stations);
+        mt->Branch("t0_down_untrimmed", &rec.t0_down_untrimmed);
+        mt->Branch("chi2_down_untrimmed", &rec.chi2_down_untrimmed);
+        mt->Branch("n_down_trimmed", &rec.n_down_trimmed);
+        mt->Branch("trim_shift_ns", &rec.trim_shift_ns);
+        mt->Branch("max_station_spread", &rec.max_station_spread);
+        mt->Branch("split_valid", &rec.split_valid);
+        mt->Branch("split_station_dt", &rec.split_station_dt);
+        mt->Branch("split_station_pull", &rec.split_station_pull);
+        mt->Branch("passes_station_guard", &rec.passes_station_guard);
+        mt->Branch("vn0_status", &rec.vn0_status);
+        mt->Branch("vn1_status", &rec.vn1_status);
+        mt->Branch("vn0_sat", &rec.vn0_sat);
+        mt->Branch("vn1_sat", &rec.vn1_sat);
+        mt->Branch("v2_sat_flag", &rec.v2_sat_flag);
+        mt->Branch("unwrap_anomaly", &rec.unwrap_anomaly);
         mt->Branch("x_ml", rec.x_ml.data(), "x_ml[62]/F");
         for (const auto& item : mcRecs) {
             rec = item;
@@ -1971,7 +2641,7 @@ void printUsage(const char* argv0) {
               << " --mode data|fluka|genie --output <out.root> --timing-calib <dir>"
               << " [(--task-ids <id1,id2,...> --manifest <json>) | --input-list <list.txt> | --input-files <f1,f2,...>]"
               << " [--aux-list <list.txt> | --aux-files <f1,f2,...>]"
-              << " [--grl-config <yaml>] [--threads <n>] [--max-events <n>] [--summary-json <path>]\n";
+              << " [--grl-config <yaml>] [--threads <n>] [--max-events <n>] [--summary-json <path>] [--strict-aux]\n";
 }
 
 } // namespace
@@ -1993,6 +2663,7 @@ int main(int argc, char* argv[]) {
     std::string auxListArg;
     int threads = 1;
     Long64_t maxEvents = -1;
+    bool strictAux = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -2013,6 +2684,7 @@ int main(int argc, char* argv[]) {
         else if (arg == "--aux-list") auxListArg = needVal(arg);
         else if (arg == "--threads" || arg == "-j") threads = std::stoi(needVal(arg));
         else if (arg == "--max-events") maxEvents = std::stoll(needVal(arg));
+        else if (arg == "--strict-aux") strictAux = true;
         else { printUsage(argv[0]); return 1; }
     }
 
@@ -2149,9 +2821,14 @@ int main(int argc, char* argv[]) {
             if (seenAux.insert(af).second) auxFiles.push_back(af);
         }
     }
-    if (!isMC && !groups.empty() && auxFiles.empty()) {
+    bool anyMissingNativeRedQ = false;
+    for (const auto& [sk, grp] : groups) {
+        (void)sk;
+        if (!grp.sig.hasReducedCharge) { anyMissingNativeRedQ = true; break; }
+    }
+    if (!isMC && anyMissingNativeRedQ && auxFiles.empty()) {
         throw std::runtime_error(
-            "Data mode requires aux reduced-charge files (--aux-files, --aux-list, or waveform_glob in manifest).");
+            "Data mode without native reduced charge requires aux reduced-charge files (--aux-files, --aux-list, or waveform_glob in manifest).");
     }
 
     const auto auxLoadStart = std::chrono::steady_clock::now();
@@ -2181,6 +2858,8 @@ int main(int argc, char* argv[]) {
 
     const int iVN0 = static_cast<int>(TimingChannel::VetoNu0);
     const int iVN1 = static_cast<int>(TimingChannel::VetoNu1);
+    const int iPS0 = static_cast<int>(TimingChannel::Preshower0);
+    const int iPS1 = static_cast<int>(TimingChannel::Preshower1);
 
     const std::array<double, 25> eEdges = {{
         100, 150, 200, 250, 300, 400, 500, 650, 800, 1000, 1250, 1500,
@@ -2209,7 +2888,8 @@ int main(int argc, char* argv[]) {
         df.ForeachSlot(
             [&](unsigned int slot,
                 Int_t run,
-                Int_t eventID,
+                uint64_t eventID_u64,
+                Int_t physBcid,
                 Int_t distColl,
                 Int_t distInB1,
                 Int_t distUnpB1,
@@ -2221,6 +2901,7 @@ int main(int argc, char* argv[]) {
                 const RawInputArray& raw,
                 const ScannerEventAux& aux) {
 
+                const int64_t eventID = static_cast<int64_t>(eventID_u64);
                 auto& rs = slotRuns[slot][run];
                 if (!rs.initialized) {
                     rs.init(run, isMC, effectiveHasRedQ);
@@ -2295,8 +2976,8 @@ int main(int argc, char* argv[]) {
                 else if (isEmpty) ++rs.nEmpty;
 
                 const std::string per = isMC
-                    ? TimingCalibrator::targetDataPeriodForMC(run, static_cast<int64_t>(eventID))
-                    : TimingCalibrator::periodForDataRun(run);
+                    ? TimingCalibrator::targetDataPeriodForMC(run, eventID)
+                    : canonicalPeriodForDataRun(run);
 
                 // Quick non-colliding accidental rate book before track cut
                 TimingCalib::EventTimingOutput evt;
@@ -2305,7 +2986,7 @@ int main(int argc, char* argv[]) {
                     if (evtCalibrated) return;
                     evtCalibrated = true;
                     evt = isMC
-                        ? calib->calibrateMCEvent(run, static_cast<int64_t>(eventID), raw, true, true)
+                        ? calib->calibrateMCEvent(run, eventID, raw, true, true)
                         : (hasRunOffsets
                             ? calib->calibrateDataEvent(run, raw, calib->hasTofMaps(), true)
                             : TimingCalib::EventTimingOutput{});
@@ -2324,11 +3005,15 @@ int main(int argc, char* argv[]) {
                         if (!pg.initialized) pg.init(per);
                         for (int wi = 0; wi < kNWCap; ++wi) {
                             const double wm = kWCaps[wi];
-                            if (q0_ge30 && evt.channels[iVN0].valid && raw[iVN0].width > 1.5 && raw[iVN0].width < wm) {
+                            if (q0_ge30 && evt.channels[iVN0].valid && std::isfinite(raw[iVN0].width) &&
+                                raw[iVN0].width > 1.5 && raw[iVN0].width < wm &&
+                                std::isfinite(evt.channels[iVN0].tCalNs)) {
                                 if (isBeam1) pg.accBeam1Vn0[wi].fill(evt.channels[iVN0].tCalNs, raw[iVN0].rawCharge);
                                 else pg.accEmpUnpVn0[wi].fill(evt.channels[iVN0].tCalNs, raw[iVN0].rawCharge);
                             }
-                            if (q1_ge30 && evt.channels[iVN1].valid && raw[iVN1].width > 1.5 && raw[iVN1].width < wm) {
+                            if (q1_ge30 && evt.channels[iVN1].valid && std::isfinite(raw[iVN1].width) &&
+                                raw[iVN1].width > 1.5 && raw[iVN1].width < wm &&
+                                std::isfinite(evt.channels[iVN1].tCalNs)) {
                                 if (isBeam1) pg.accBeam1Vn1[wi].fill(evt.channels[iVN1].tCalNs, raw[iVN1].rawCharge);
                                 else pg.accEmpUnpVn1[wi].fill(evt.channels[iVN1].tCalNs, raw[iVN1].rawCharge);
                             }
@@ -2358,19 +3043,26 @@ int main(int argc, char* argv[]) {
                      std::isfinite(aux.timingTopCharge) && std::isfinite(aux.timingBottomCharge) &&
                      (aux.timingTopCharge + aux.timingBottomCharge) > 15.0f));
 
+                const bool isBrokenPsP0013Run = !isMC && !grp.sig.hasReducedCharge &&
+                    ((run >= 19413 && run <= 20142) || (brokenPsP0013Runs.count(run) > 0));
+                const float ps0Eff = computeEffectivePreshowerChargeUnified(
+                    isBrokenPsP0013Run, aux.preshower0Charge, static_cast<float>(raw[iPS0].rawCharge));
+                const float ps1Eff = computeEffectivePreshowerChargeUnified(
+                    isBrokenPsP0013Run, aux.preshower1Charge, static_cast<float>(raw[iPS1].rawCharge));
+
                 const bool passDownScintNom =
                     std::isfinite(aux.veto20Charge) && aux.veto20Charge > 40.0f &&
                     std::isfinite(aux.veto21Charge) && aux.veto21Charge > 40.0f &&
                     hitsTimingNom &&
-                    std::isfinite(aux.preshower0Charge) && aux.preshower0Charge > 2.5f &&
-                    std::isfinite(aux.preshower1Charge) && aux.preshower1Charge > 2.5f;
+                    std::isfinite(ps0Eff) && ps0Eff > 2.5f &&
+                    std::isfinite(ps1Eff) && ps1Eff > 2.5f;
 
                 const bool passDownScintRelax =
                     std::isfinite(aux.veto20Charge) && aux.veto20Charge > 30.0f &&
                     std::isfinite(aux.veto21Charge) && aux.veto21Charge > 30.0f &&
                     hitsTimingRelax &&
-                    std::isfinite(aux.preshower0Charge) && aux.preshower0Charge > 1.8f &&
-                    std::isfinite(aux.preshower1Charge) && aux.preshower1Charge > 1.8f;
+                    std::isfinite(ps0Eff) && ps0Eff > 1.8f &&
+                    std::isfinite(ps1Eff) && ps1Eff > 1.8f;
 
                 const bool passLeadTrkNom =
                     longTracks > 0 &&
@@ -2442,51 +3134,75 @@ int main(int argc, char* argv[]) {
                 const double u0 = (downA.valid && evt.channels[iVN0].valid) ? (evt.channels[iVN0].tCalNs - downA.t0Ns) : kNaN;
                 const double u1 = (downB.valid && evt.channels[iVN1].valid) ? (evt.channels[iVN1].tCalNs - downB.t0Ns) : kNaN;
 
-                // Resolve calibrated aux reduced charge before blinding & Zone-A/B checks
-                float vn0RedVal = aux.vetoNu0ReducedCharge;
-                float vn1RedVal = aux.vetoNu1ReducedCharge;
-                if (hasAux) {
-                    const uint64_t aKey = makeAuxLookupKey(run, eventID);
-                    auto itAux = std::lower_bound(auxRows.begin(), auxRows.end(), AuxLookupRow{aKey, 0.0f, 0.0f});
-                    if (itAux == auxRows.end() || itAux->key != aKey) {
-                        if (longTracks <= 0) {
-                            vn0RedVal = -1.0f;
-                            vn1RedVal = -1.0f;
-                        } else {
-                            const uint64_t prevMiss = nMissingAux.fetch_add(1, std::memory_order_relaxed);
-                            if (prevMiss == 0) {
-                                std::lock_guard<std::mutex> lk(missingAuxMtx);
-                                firstMissingAuxMsg = "run=" + std::to_string(run) + ", eventID=" + std::to_string(eventID);
-                            }
-                            vn0RedVal = -99999.0f;
-                            vn1RedVal = -99999.0f;
-                        }
+                // Resolve unified #12 reduced-charge state machine (ALL eras 2022-2026, Aux & Native) BEFORE blinding
+                const bool useAuxForGroup = !isMC && !grp.sig.hasReducedCharge && hasAux;
+                UnifiedRcInput rcIn0;
+                rcIn0.useReducedCharge = effectiveHasRedQ;
+                rcIn0.isAuxSource = useAuxForGroup;
+                rcIn0.isMC = isMC;
+                rcIn0.longTracks = longTracks;
+                rcIn0.vnStatus = aux.vn0Status;
+                rcIn0.qRedIn = aux.vetoNu0ReducedCharge;
+                rcIn0.qRaw = static_cast<float>(raw[iVN0].rawCharge);
+
+                UnifiedRcInput rcIn1 = rcIn0;
+                rcIn1.vnStatus = aux.vn1Status;
+                rcIn1.qRedIn = aux.vetoNu1ReducedCharge;
+                rcIn1.qRaw = static_cast<float>(raw[iVN1].rawCharge);
+
+                bool missingAuxThisEvent = false;
+                if (useAuxForGroup) {
+                    AuxLookupRow keyRow;
+                    keyRow.run = static_cast<uint32_t>(run);
+                    keyRow.eventID = eventID_u64;
+                    auto itAux = std::lower_bound(auxRows.begin(), auxRows.end(), keyRow);
+                    if (itAux == auxRows.end() || itAux->run != keyRow.run || itAux->eventID != keyRow.eventID) {
+                        rcIn0.auxFound = false;
+                        rcIn1.auxFound = false;
+                        missingAuxThisEvent = true;
                     } else {
-                        const bool v20Good = TimingCalibrator::isGoodWaveformStatus(aux.v20Status);
-                        const bool v21Good = TimingCalibrator::isGoodWaveformStatus(aux.v21Status);
-                        const bool psGood = TimingCalibrator::isGoodWaveformStatus(aux.ps0Status) ||
-                                            TimingCalibrator::isGoodWaveformStatus(aux.ps1Status);
-                        const bool trigGood = TimingCalibrator::isGoodWaveformStatus(aux.t0Status) ||
-                                              TimingCalibrator::isGoodWaveformStatus(aux.t1Status) ||
-                                              TimingCalibrator::isGoodWaveformStatus(aux.t2Status) ||
-                                              TimingCalibrator::isGoodWaveformStatus(aux.t3Status);
-                        const bool brokenPs = (brokenPsP0013Runs.count(run) > 0);
+                        const bool v20Good = isGoodTimingStatusUnified(aux.v20Status);
+                        const bool v21Good = isGoodTimingStatusUnified(aux.v21Status);
+                        const bool psGood = isGoodTimingStatusUnified(aux.ps0Status) ||
+                                            isGoodTimingStatusUnified(aux.ps1Status);
+                        const bool trigGood = isGoodTimingStatusUnified(aux.t0Status) ||
+                                              isGoodTimingStatusUnified(aux.t1Status) ||
+                                              isGoodTimingStatusUnified(aux.t2Status) ||
+                                              isGoodTimingStatusUnified(aux.t3Status);
                         const bool timingOK = (run < 18500)
                             ? (v20Good || v21Good || psGood)
-                            : (v20Good || v21Good || trigGood || (!brokenPs && psGood));
-                        const bool is2024Period = (run >= 14000 && run <= 18499);
-                        const bool isZeroBug0 = is2024Period && (itAux->q0 == 0.0f) && (raw[iVN0].rawCharge > 30.0);
-                        const bool isZeroBug1 = is2024Period && (itAux->q1 == 0.0f) && (raw[iVN1].rawCharge > 30.0);
-                        vn0RedVal = (!timingOK || std::isnan(itAux->q0) || isZeroBug0) ? -1.0f : std::max(itAux->q0, 0.0f);
-                        vn1RedVal = (!timingOK || std::isnan(itAux->q1) || isZeroBug1) ? -1.0f : std::max(itAux->q1, 0.0f);
+                            : (v20Good || v21Good || trigGood || (!isBrokenPsP0013Run && psGood));
+                        const bool bcidMis = (physBcid >= 0 && physBcid < 3564 && itAux->bcid != 0xFFFFu &&
+                                              static_cast<uint16_t>(physBcid) != itAux->bcid);
+
+                        rcIn0.auxFound = true;
+                        rcIn0.auxDuplicateConflict = itAux->duplicateConflict;
+                        rcIn0.auxBcidMismatch = bcidMis;
+                        rcIn0.hasAuxMetaFlags = itAux->hasMetaFlags;
+                        rcIn0.auxMetaFlags = itAux->flags0;
+                        rcIn0.timingOK = timingOK;
+                        rcIn0.qRedIn = itAux->q0;
+
+                        rcIn1.auxFound = true;
+                        rcIn1.auxDuplicateConflict = itAux->duplicateConflict;
+                        rcIn1.auxBcidMismatch = bcidMis;
+                        rcIn1.hasAuxMetaFlags = itAux->hasMetaFlags;
+                        rcIn1.auxMetaFlags = itAux->flags1;
+                        rcIn1.timingOK = timingOK;
+                        rcIn1.qRedIn = itAux->q1;
                     }
                 }
+
+                const UnifiedRcEval eval0 = evaluateReducedChargeLayer(rcIn0);
+                const UnifiedRcEval eval1 = evaluateReducedChargeLayer(rcIn1);
                 ScannerEventAux auxCal = aux;
-                auxCal.vetoNu0ReducedCharge = vn0RedVal;
-                auxCal.vetoNu1ReducedCharge = vn1RedVal;
+                auxCal.vetoNu0ReducedCharge = eval0.effectiveRedQ;
+                auxCal.vetoNu1ReducedCharge = eval1.effectiveRedQ;
 
                 // MANDATORY COLLISION DATA BLINDING CHECK
-                const auto blindEv = buildBlindStruct(isMC, distColl, longTracks, tk, raw, auxCal);
+                const auto blindEv = buildBlindStruct(
+                    isMC, distColl, longTracks, tk, raw, auxCal,
+                    ps0Eff, ps1Eff, eval0.effectiveRedQ, eval1.effectiveRedQ, eval0.zoneA, eval1.zoneA);
                 if (TimingBlinding::isBlindedSRZoneB(
                         blindEv, true, down.valid,
                         evt.channels[iVN0].valid, dt0,
@@ -2496,55 +3212,62 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Guard era-consistent Zone-B in DATA REG_KIN_SR
-                const bool za0Red = effectiveHasRedQ
-                    ? ((auxCal.vetoNu0ReducedCharge >= 0.0f) ? (auxCal.vetoNu0ReducedCharge < 30.0f) : (raw[iVN0].rawCharge < 40.0))
-                    : (raw[iVN0].rawCharge < 40.0);
-                const bool za1Red = effectiveHasRedQ
-                    ? ((auxCal.vetoNu1ReducedCharge >= 0.0f) ? (auxCal.vetoNu1ReducedCharge < 30.0f) : (raw[iVN1].rawCharge < 40.0))
-                    : (raw[iVN1].rawCharge < 40.0);
-                const bool za0Raw = (raw[iVN0].rawCharge < 40.0);
-                const bool za1Raw = (raw[iVN1].rawCharge < 40.0);
+                const bool za0Red = eval0.zoneA;
+                const bool za1Red = eval1.zoneA;
+                const bool za0Raw = std::isfinite(raw[iVN0].rawCharge) && (raw[iVN0].rawCharge < 40.0);
+                const bool za1Raw = std::isfinite(raw[iVN1].rawCharge) && (raw[iVN1].rawCharge < 40.0);
                 const bool zoneARed = za0Red && za1Red;
                 const bool zoneARaw = za0Raw && za1Raw;
-                const bool useRaw40Era = !effectiveHasRedQ;
-                const bool za0Era = useRaw40Era ? za0Raw : za0Red;
-                const bool za1Era = useRaw40Era ? za1Raw : za1Red;
+                const bool za0Era = eval0.zoneA;
+                const bool za1Era = eval1.zoneA;
                 const bool zoneAEra = za0Era && za1Era;
 
                 if (region == REG_KIN_SR && !isMC) {
-                    const bool bAct0 = TimingBlinding::isVetoNuZoneBActive(static_cast<float>(raw[iVN0].rawCharge), auxCal.vetoNu0ReducedCharge);
-                    const bool bAct1 = TimingBlinding::isVetoNuZoneBActive(static_cast<float>(raw[iVN1].rawCharge), auxCal.vetoNu1ReducedCharge);
+                    const bool bAct0 = !std::isfinite(raw[iVN0].rawCharge) || !std::isfinite(eval0.effectiveRedQ) || !za0Era ||
+                        TimingBlinding::isVetoNuZoneBActive(static_cast<float>(raw[iVN0].rawCharge), auxCal.vetoNu0ReducedCharge);
+                    const bool bAct1 = !std::isfinite(raw[iVN1].rawCharge) || !std::isfinite(eval1.effectiveRedQ) || !za1Era ||
+                        TimingBlinding::isVetoNuZoneBActive(static_cast<float>(raw[iVN1].rawCharge), auxCal.vetoNu1ReducedCharge);
                     if ((bAct0 && (!evt.channels[iVN0].valid || !down.valid || !std::isfinite(dt0) || dt0 > 1.5)) ||
                         (bAct1 && (!evt.channels[iVN1].valid || !down.valid || !std::isfinite(dt1) || dt1 > 1.5))) {
                         throw std::logic_error("TimingBlinding violation in T5 REG_KIN_SR!");
                     }
-                    if (!zoneAEra && ((!down.valid) || !evt.channels[iVN0].valid || !evt.channels[iVN1].valid || dt0 > 1.5 || dt1 > 1.5)) {
+                    if (!zoneAEra && ((!down.valid) || !evt.channels[iVN0].valid || !evt.channels[iVN1].valid ||
+                                      !std::isfinite(dt0) || !std::isfinite(dt1) || dt0 > 1.5 || dt1 > 1.5)) {
                         ++rs.nBlinded;
                         return;
                     }
                 }
 
+                // Only track missing-aux telemetry AFTER mandatory blinding exits cleanly
+                if (missingAuxThisEvent && longTracks > 0) {
+                    const uint64_t prevMiss = nMissingAux.fetch_add(1, std::memory_order_relaxed);
+                    if (prevMiss == 0) {
+                        std::lock_guard<std::mutex> lk(missingAuxMtx);
+                        firstMissingAuxMsg = "run=" + std::to_string(run) + ", eventID=" + std::to_string(eventID_u64);
+                    }
+                }
+
+                const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
+                const bool downGuardOk = (diag.passes_station_guard != 0) && (diag.unwrap_anomaly == 0) &&
+                    std::isfinite(down.t0Ns) && (std::abs(down.t0Ns) < 2.5);
                 const double c2nd = down.valid ? (down.chi2 / static_cast<double>(std::max(1, down.ndof))) : kNaN;
-                const bool downOk = down.valid && down.nUsed >= 2 && (down.ndof <= 0 || c2nd < 10.0);
-                const bool downOk5 = down.valid && down.nUsed >= 2 && (down.ndof <= 0 || c2nd < 5.0);
+                const bool downOk = down.valid && down.nUsed >= 2 && downGuardOk && (down.ndof <= 0 || c2nd < 10.0);
+                const bool downOk5 = down.valid && down.nUsed >= 2 && downGuardOk && (down.ndof <= 0 || c2nd < 5.0);
                 const double c2ndA = downA.valid ? (downA.chi2 / static_cast<double>(std::max(1, downA.ndof))) : kNaN;
                 const double c2ndB = downB.valid ? (downB.chi2 / static_cast<double>(std::max(1, downB.ndof))) : kNaN;
                 const bool downAOk = downA.valid && downA.nUsed >= 1 && (downA.ndof <= 0 || c2ndA < 5.0);
                 const bool downBOk = downB.valid && downB.nUsed >= 1 && (downB.ndof <= 0 || c2ndB < 5.0);
 
-                const double sig0 = (down.valid && evt.channels[iVN0].valid)
-                    ? std::hypot(evt.channels[iVN0].sigmaCalNs, down.sigmaT0Ns) : kNaN;
-                const double sig1 = (down.valid && evt.channels[iVN1].valid)
-                    ? std::hypot(evt.channels[iVN1].sigmaCalNs, down.sigmaT0Ns) : kNaN;
-                const double sigA0 = (downA.valid && evt.channels[iVN0].valid)
-                    ? std::hypot(evt.channels[iVN0].sigmaCalNs, downA.sigmaT0Ns) : kNaN;
-                const double sigB1 = (downB.valid && evt.channels[iVN1].valid)
-                    ? std::hypot(evt.channels[iVN1].sigmaCalNs, downB.sigmaT0Ns) : kNaN;
+                const double sig0 = computeDeltaTSigmaUnified(evt, down, iVN0);
+                const double sig1 = computeDeltaTSigmaUnified(evt, down, iVN1);
+                const double sigA0 = computeDeltaTSigmaUnified(evt, downA, iVN0);
+                const double sigB1 = computeDeltaTSigmaUnified(evt, downB, iVN1);
                 const double pull0Val = (std::isfinite(sig0) && sig0 > 0.0) ? (dt0 / sig0) : kNaN;
                 const double pull1Val = (std::isfinite(sig1) && sig1 > 0.0) ? (dt1 / sig1) : kNaN;
                 const double zu0Val = (std::isfinite(sigA0) && sigA0 > 0.0) ? (u0 / sigA0) : kNaN;
                 const double zu1Val = (std::isfinite(sigB1) && sigB1 > 0.0) ? (u1 / sigB1) : kNaN;
-                const double qMax = std::max(raw[iVN0].rawCharge, raw[iVN1].rawCharge);
+                const double qMax = (std::isfinite(raw[iVN0].rawCharge) && std::isfinite(raw[iVN1].rawCharge))
+                    ? std::max(raw[iVN0].rawCharge, raw[iVN1].rawCharge) : kNaN;
 
                 const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0Era, !za1Era);
 
@@ -2553,10 +3276,10 @@ int main(int argc, char* argv[]) {
                     if (zoneARaw) ++rs.nSrZoneARaw40;
                     if (zoneAEra) ++rs.nSrZoneAEra;
 
-                    const bool q0Mip = raw[iVN0].present && raw[iVN0].rawCharge >= 30.0;
-                    const bool q1Mip = raw[iVN1].present && raw[iVN1].rawCharge >= 30.0;
-                    const bool v0Ok = evt.channels[iVN0].valid && raw[iVN0].width > 1.5 && q0Mip;
-                    const bool v1Ok = evt.channels[iVN1].valid && raw[iVN1].width > 1.5 && q1Mip;
+                    const bool q0Mip = raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 30.0;
+                    const bool q1Mip = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
+                    const bool v0Ok = evt.channels[iVN0].valid && std::isfinite(raw[iVN0].width) && raw[iVN0].width > 1.5 && q0Mip;
+                    const bool v1Ok = evt.channels[iVN1].valid && std::isfinite(raw[iVN1].width) && raw[iVN1].width > 1.5 && q1Mip;
 
                     if (downOk5 && v0Ok && v1Ok && raw[iVN0].width < 19.5 && raw[iVN1].width < 19.5 &&
                         std::abs(dt0) < 1.0 && std::abs(dt1) < 1.0) {
@@ -2566,10 +3289,10 @@ int main(int argc, char* argv[]) {
                         std::abs(u0) < 1.0 && std::abs(u1) < 1.0) {
                         ++rs.nSrPrompt2HitU1p0;
                     }
-                    if (!za0Era && za1Era && downOk && evt.channels[iVN0].valid && std::abs(dt0) <= 1.0) {
+                    if (!za0Era && za1Era && downOk && evt.channels[iVN0].valid && std::isfinite(dt0) && std::abs(dt0) <= 1.0) {
                         ++rs.nSr1Hit0Era;
                     }
-                    if (za0Era && !za1Era && downOk && evt.channels[iVN1].valid && std::abs(dt1) <= 1.0) {
+                    if (za0Era && !za1Era && downOk && evt.channels[iVN1].valid && std::isfinite(dt1) && std::abs(dt1) <= 1.0) {
                         ++rs.nSr1Hit1Era;
                     }
 
@@ -2601,10 +3324,10 @@ int main(int argc, char* argv[]) {
                     ++rs.nGeomAll;
                     if (zoneAEra) ++rs.nGeomZoneAEra;
 
-                    const bool q0Mip = raw[iVN0].present && raw[iVN0].rawCharge >= 30.0;
-                    const bool q1Mip = raw[iVN1].present && raw[iVN1].rawCharge >= 30.0;
-                    const bool v0Ok = evt.channels[iVN0].valid && raw[iVN0].width > 1.5 && q0Mip;
-                    const bool v1Ok = evt.channels[iVN1].valid && raw[iVN1].width > 1.5 && q1Mip;
+                    const bool q0Mip = raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 30.0;
+                    const bool q1Mip = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
+                    const bool v0Ok = evt.channels[iVN0].valid && std::isfinite(raw[iVN0].width) && raw[iVN0].width > 1.5 && q0Mip;
+                    const bool v1Ok = evt.channels[iVN1].valid && std::isfinite(raw[iVN1].width) && raw[iVN1].width > 1.5 && q1Mip;
 
                     if (downOk5 && v0Ok && v1Ok && raw[iVN0].width < 19.5 && raw[iVN1].width < 19.5 &&
                         std::abs(dt0) < 1.0 && std::abs(dt1) < 1.0) {
@@ -2663,6 +3386,9 @@ int main(int argc, char* argv[]) {
                 if (passLeadTrkNom) fl |= kFlagPassLeadTrk;
                 if (passNomGeom) fl |= kFlagPassNominalSR;
 
+                const bool v2SatFlag = ((aux.v20Status >= 0) && ((static_cast<uint32_t>(aux.v20Status) & 4u) != 0u)) ||
+                                       ((aux.v21Status >= 0) && ((static_cast<uint32_t>(aux.v21Status) & 4u) != 0u));
+
                 if (!isGenie) {
                     // Save ONLY Zone-B positive 2-hit tails (>=1.6 ns or >=2.5 pull both or dchi2>16), 1-hit events, tiny CR-EdgeVN, extreme neg-SR, & lean prompt subsample
                     const bool oneHitAny = (za0Era != za1Era) || (za0Red != za1Red);
@@ -2690,7 +3416,7 @@ int main(int argc, char* argv[]) {
                     if (keepBkg) {
                         T5BkgRecord rec;
                         rec.run = run;
-                        rec.eventID = static_cast<int64_t>(eventID);
+                        rec.eventID = eventID;
                         rec.region = region;
                         rec.is_prompt_sub = isPromptSub ? 1 : 0;
                         rec.flags = fl;
@@ -2720,13 +3446,30 @@ int main(int argc, char* argv[]) {
                         rec.zu1 = static_cast<float>(zu1Val);
                         rec.dchi2_back = back.valid ? static_cast<float>(back.deltaChi2Back) : kNaNF;
                         rec.z_comb = back.valid ? static_cast<float>(back.zComb) : kNaNF;
+                        rec.n_down_used = diag.n_down_used;
+                        rec.n_down_stations = diag.n_down_stations;
+                        rec.t0_down_untrimmed = diag.t0_down_untrimmed;
+                        rec.chi2_down_untrimmed = diag.chi2_down_untrimmed;
+                        rec.n_down_trimmed = diag.n_down_trimmed;
+                        rec.trim_shift_ns = diag.trim_shift_ns;
+                        rec.max_station_spread = diag.max_station_spread;
+                        rec.split_valid = diag.split_valid;
+                        rec.split_station_dt = diag.split_station_dt;
+                        rec.split_station_pull = diag.split_station_pull;
+                        rec.passes_station_guard = diag.passes_station_guard;
+                        rec.vn0_status = aux.vn0Status;
+                        rec.vn1_status = aux.vn1Status;
+                        rec.vn0_sat = eval0.saturated ? 1 : 0;
+                        rec.vn1_sat = eval1.saturated ? 1 : 0;
+                        rec.v2_sat_flag = v2SatFlag ? 1 : 0;
+                        rec.unwrap_anomaly = diag.unwrap_anomaly;
                         slotBkg[slot].push_back(rec);
                     }
                     return;
                 }
 
                 // GENIE MC event: compute unsmeared + circular-cone timing lookup
-                const auto evtUnsm = calib->calibrateMCEvent(run, static_cast<int64_t>(eventID), raw, false, true);
+                const auto evtUnsm = calib->calibrateMCEvent(run, eventID, raw, false, true);
                 const auto downUnsm = TimingCalibrator::fitDownstreamReferenceMode(
                     evtUnsm, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw);
                 const double dt0Unsm = (downUnsm.valid && evtUnsm.channels[iVN0].valid)
@@ -2759,7 +3502,7 @@ int main(int argc, char* argv[]) {
 
                 T5McRecord rec;
                 rec.run = run;
-                rec.eventID = static_cast<int64_t>(eventID);
+                rec.eventID = eventID;
                 rec.region = region;
                 rec.genie_class = aux.genie.genieClass;
                 rec.in_lead_block = aux.genie.inLeadBlock ? 1 : 0;
@@ -2797,8 +3540,8 @@ int main(int argc, char* argv[]) {
                 rec.tim_q_match = (tk.y[3] > 20.0) ? aux.timingTopCharge
                     : ((tk.y[3] < -20.0) ? aux.timingBottomCharge
                                            : (aux.timingTopCharge + aux.timingBottomCharge));
-                rec.ps0_q = aux.preshower0Charge;
-                rec.ps1_q = aux.preshower1Charge;
+                rec.ps0_q = ps0Eff;
+                rec.ps1_q = ps1Eff;
                 rec.q0_raw = static_cast<float>(raw[iVN0].rawCharge);
                 rec.q1_raw = static_cast<float>(raw[iVN1].rawCharge);
                 rec.q0_red = auxCal.vetoNu0ReducedCharge;
@@ -2827,10 +3570,27 @@ int main(int argc, char* argv[]) {
                 rec.dchi2_back = back.valid ? static_cast<float>(back.deltaChi2Back) : kNaNF;
                 rec.z_comb = back.valid ? static_cast<float>(back.zComb) : kNaNF;
                 rec.z_misalign = static_cast<float>(deterministicStdNormal(run, eventID, 0xd1cefa3411223344ULL));
+                rec.n_down_used = diag.n_down_used;
+                rec.n_down_stations = diag.n_down_stations;
+                rec.t0_down_untrimmed = diag.t0_down_untrimmed;
+                rec.chi2_down_untrimmed = diag.chi2_down_untrimmed;
+                rec.n_down_trimmed = diag.n_down_trimmed;
+                rec.trim_shift_ns = diag.trim_shift_ns;
+                rec.max_station_spread = diag.max_station_spread;
+                rec.split_valid = diag.split_valid;
+                rec.split_station_dt = diag.split_station_dt;
+                rec.split_station_pull = diag.split_station_pull;
+                rec.passes_station_guard = diag.passes_station_guard;
+                rec.vn0_status = aux.vn0Status;
+                rec.vn1_status = aux.vn1Status;
+                rec.vn0_sat = eval0.saturated ? 1 : 0;
+                rec.vn1_sat = eval1.saturated ? 1 : 0;
+                rec.v2_sat_flag = v2SatFlag ? 1 : 0;
+                rec.unwrap_anomaly = diag.unwrap_anomaly;
                 rec.x_ml = aux.xMl;
                 slotMc[slot].push_back(rec);
             },
-            {"run", "eventID", "distanceToCollidingBCID", "distanceToInboundB1",
+            {"run", "_eventID_u64", "_bcid_i32", "distanceToCollidingBCID", "distanceToInboundB1",
              "distanceToUnpairedB1", "distanceToUnpairedB2", "inputBits",
              "longTracks", "_grl_good", "_tk", "_raw", "_aux"});
 
@@ -2845,9 +3605,11 @@ int main(int argc, char* argv[]) {
 
     const uint64_t missingAuxCount = nMissingAux.load();
     if (missingAuxCount > 0) {
-        ERROR("Missing aux reduced charge for ", missingAuxCount,
-              " longTracks>0 events (first: ", firstMissingAuxMsg, ")");
-        throw std::runtime_error("Missing aux reduced-charge rows for longTracks>0 events.");
+        WARNING("Unblinded missing aux reduced charge for ", missingAuxCount,
+                " longTracks>0 events (fail-closed zoneA=false, qRed=-99999; first: ", firstMissingAuxMsg, ")");
+        if (strictAux) {
+            throw std::runtime_error("Missing aux reduced-charge rows for unblinded longTracks>0 events (--strict-aux).");
+        }
     }
 
     uint64_t totEvents = 0, totBlinded = 0, totSrZaRed = 0, totSrZaEra = 0;
