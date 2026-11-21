@@ -1,7 +1,10 @@
+#include "TimingBlindingGuard.h"
+
 #include <ROOT/TProcessExecutor.hxx>
 #include <Compression.h>
 #include <TError.h>
 #include <TFile.h>
+#include <TLeaf.h>
 #include <TROOT.h>
 #include <TTree.h>
 
@@ -11,6 +14,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -44,7 +48,8 @@ constexpr uint8_t kEventMarker = 0xBB;
 constexpr uint8_t kFragmentMarker = 0xAA;
 constexpr uint32_t kPMTSourceMask = 0xFFFF0000u;
 constexpr uint32_t kPMTSourceId = 0x00040000u;
-constexpr uint32_t kWaveInvalidMask = (64u | 128u | 256u);
+constexpr double kMaxValidLocalTimeNs = 10000.0;
+constexpr size_t kTargetLockStripes = 256;
 
 #pragma pack(push, 1)
 struct RawEventHeader {
@@ -82,6 +87,12 @@ struct RawFragmentHeader {
 static_assert(sizeof(RawEventHeader) == 44, "RawEventHeader must be 44 bytes");
 static_assert(sizeof(RawFragmentHeader) == 36, "RawFragmentHeader must be 36 bytes");
 
+inline uint32_t decodeRunNumber24(const uint8_t bytes[3]) noexcept {
+    return static_cast<uint32_t>(bytes[0]) |
+           (static_cast<uint32_t>(bytes[1]) << 8) |
+           (static_cast<uint32_t>(bytes[2]) << 16);
+}
+
 struct CondParams {
     double nomTrigNs{200.0};
     double trigOffNs{-35.0};
@@ -91,15 +102,27 @@ struct CondParams {
 };
 
 struct TargetEvent {
-    int64_t eventId{0};
+    uint64_t eventId{0ull};
+    int32_t physBcid{-1};
+    uint16_t rawBcid{0xFFFFu};
     float baseline[2]{0.0f, 0.0f};
     float ntRawCharge[2]{0.0f, 0.0f};
     int32_t vnStatus[2]{0, 0};
     float expectedTime{kNaNF};
     float q35[2]{kNaNF, kNaNF};
     float rawCalc[2]{kNaNF, kNaNF};
+    uint32_t layerFlags[2]{0u, 0u};
     uint8_t fallbackMode{0};
+    uint8_t headerFound{0};
+    uint8_t payloadValid{0};
+    uint8_t expectedTimeValid{0};
+    uint8_t layerChargeValid[2]{0, 0};
     uint8_t found{0};
+    uint8_t duplicateRawHit{0};
+    uint8_t physDupConflict{0};
+    uint8_t bcidMismatch{0};
+    uint8_t runMismatch{0};
+    uint8_t payloadCorrupt{0};
 };
 
 struct BufferedStream {
@@ -314,15 +337,23 @@ CondParams queryConditions(const std::string& dbPath, int run) {
     return cp;
 }
 
+/**
+ * Mean localtime across channels with strict timing waveform status (0 or 512 only)
+ * and physically valid positive localtime (excludes negative/zero/sentinel offsets
+ * BEFORE applying the +16 ns digitizer-2 shift; AUDIT-003).
+ */
 template <size_t N>
 float meanGoodTime(const int32_t (&st)[N], const float (&lt)[N]) {
     size_t n = 0;
     double sum = 0.0;
     for (size_t i = 0; i < N; ++i) {
-        if ((st[i] & ~512) != 0) continue;
-        double t = static_cast<double>(lt[i]);
-        if (!std::isfinite(t)) continue;
-        if (st[i] & 512) t += 16.0;
+        if (!ReducedChargePolicy::isStrictGoodTimingStatus(st[i])) continue;
+        const double tRaw = static_cast<double>(lt[i]);
+        if (!std::isfinite(tRaw) || tRaw <= 0.0 || tRaw >= kMaxValidLocalTimeNs) continue;
+        double t = tRaw;
+        if ((static_cast<uint32_t>(st[i]) & ReducedChargePolicy::kWaveBitTimingShifted) != 0u) {
+            t += 16.0;
+        }
         sum += t;
         ++n;
     }
@@ -392,11 +423,21 @@ bool decompressEvent(ZSTD_DCtx* dctx,
     return false;
 }
 
+struct ParsedDigitizerResult {
+    bool payloadValid{false};
+    float q35[2]{kNaNF, kNaNF};
+    float rawCalc[2]{kNaNF, kNaNF};
+    uint32_t layerFlags[2]{0u, 0u};
+    uint8_t layerChargeValid[2]{0, 0};
+};
+
 bool processDigitizerPayload(const uint8_t* fragPayload,
                              size_t fragSize,
                              const CondParams& cp,
-                             TargetEvent& ev,
+                             const TargetEvent& evMeta,
+                             ParsedDigitizerResult& out,
                              double& localMaxRawDiff) {
+    out = ParsedDigitizerResult{};
     if (fragSize < 16) return false;
     const uint32_t* words = reinterpret_cast<const uint32_t*>(fragPayload);
     const uint32_t eventSize = words[0] & 0x0FFFFFFFu;
@@ -417,14 +458,41 @@ bool processDigitizerPayload(const uint8_t* fragPayload,
     const int hi = std::min(nSamples - 1, cp.baseLo + 100);
     if (hi <= lo) return false;
 
+    out.payloadValid = true;
+    const bool hasExp = (evMeta.expectedTimeValid != 0) &&
+                        std::isfinite(evMeta.expectedTime) && (evMeta.expectedTime > 0.0f);
+    const float expLim = hasExp ? (evMeta.expectedTime + 35.0f) : -1e9f;
+
     for (int idx = 0; idx < 2; ++idx) {
+        uint32_t flags = ReducedChargePolicy::kPayloadValid;
+        if (hasExp) flags |= ReducedChargePolicy::kExpectedTimeValid;
+        if (ReducedChargePolicy::isWaveOverflowStatus(evMeta.vnStatus[idx])) {
+            flags |= ReducedChargePolicy::kSaturated;
+        }
+
         const int ch = (idx == 0) ? 4 : 5;
         if (((channelMask >> ch) & 1u) == 0u) {
-            ev.q35[idx] = kNaNF;
+            out.q35[idx] = kNaNF;
+            out.layerFlags[idx] = flags;
+            out.layerChargeValid[idx] = 0;
             continue;
         }
-        if ((static_cast<uint32_t>(ev.vnStatus[idx]) & kWaveInvalidMask) != 0u) {
-            ev.q35[idx] = kNaNF;
+        flags |= ReducedChargePolicy::kChannelPresent;
+
+        const bool waveStatusOk = ReducedChargePolicy::isGoodChargeWaveformStatus(
+            evMeta.vnStatus[idx], /*allowOverflow=*/true);
+        if (!waveStatusOk) {
+            out.q35[idx] = kNaNF;
+            out.layerFlags[idx] = flags;
+            out.layerChargeValid[idx] = 0;
+            continue;
+        }
+        flags |= ReducedChargePolicy::kWaveStatusValid;
+
+        if (!std::isfinite(evMeta.baseline[idx])) {
+            out.q35[idx] = kNaNF;
+            out.layerFlags[idx] = flags;
+            out.layerChargeValid[idx] = 0;
             continue;
         }
 
@@ -434,9 +502,8 @@ bool processDigitizerPayload(const uint8_t* fragPayload,
 
         float sumRawMv = 0.0f;
         float sumRedMv = 0.0f;
-        const bool hasExp = std::isfinite(ev.expectedTime);
-        const float expLim = hasExp ? (ev.expectedTime + 35.0f) : -1e9f;
-        const float bl = ev.baseline[idx];
+        int nRedSamples = 0;
+        const float bl = evMeta.baseline[idx];
         const float scale = cp.mvPerBit;
 
         for (int s = lo; s <= hi; ++s) {
@@ -446,24 +513,55 @@ bool processDigitizerPayload(const uint8_t* fragPayload,
             sumRawMv += waveMv;
             if (hasExp && (2.0f * static_cast<float>(s) < expLim)) {
                 sumRedMv += waveMv;
+                ++nRedSamples;
             }
         }
+
         const float qRaw = sumRawMv * 0.04f;
-        ev.rawCalc[idx] = qRaw;
-        if (std::isfinite(ev.ntRawCharge[idx])) {
-            const double d = std::abs(static_cast<double>(qRaw) - static_cast<double>(ev.ntRawCharge[idx]));
+        out.rawCalc[idx] = qRaw;
+        if (std::isfinite(evMeta.ntRawCharge[idx])) {
+            const double d = std::abs(static_cast<double>(qRaw) - static_cast<double>(evMeta.ntRawCharge[idx]));
             if (d > localMaxRawDiff) localMaxRawDiff = d;
         }
-        ev.q35[idx] = hasExp ? (sumRedMv * 0.04f) : kNaNF;
+
+        if (!hasExp) {
+            out.q35[idx] = kNaNF;
+            out.layerFlags[idx] = flags;
+            out.layerChargeValid[idx] = 0;
+            continue;
+        }
+
+        const float qRed = sumRedMv * 0.04f;
+        const float refRaw = std::isfinite(evMeta.ntRawCharge[idx]) ? evMeta.ntRawCharge[idx] : qRaw;
+        const bool isZeroBug = ((nRedSamples == 0) || (qRed == 0.0f)) &&
+                               std::isfinite(refRaw) && (refRaw > ReducedChargePolicy::kZeroBugRawThresholdPC);
+        const bool isUnphysNeg = std::isfinite(qRed) && (qRed < ReducedChargePolicy::kMinPhysicalNegativeNoisePC);
+
+        if (!std::isfinite(qRed) || isZeroBug || isUnphysNeg) {
+            if (isZeroBug) flags |= ReducedChargePolicy::kExactZeroBug;
+            if (isUnphysNeg) flags |= ReducedChargePolicy::kNegativeUnphys;
+            out.q35[idx] = kNaNF;
+            out.layerFlags[idx] = flags;
+            out.layerChargeValid[idx] = 0;
+            continue;
+        }
+
+        flags |= ReducedChargePolicy::kChargeValid;
+        out.q35[idx] = qRed;
+        out.layerFlags[idx] = flags;
+        out.layerChargeValid[idx] = 1;
     }
     return true;
 }
 
 bool scanRawFile(const std::string& rawPath,
+                 int expectedRun,
                  std::vector<TargetEvent>& targets,
+                 std::array<std::mutex, kTargetLockStripes>& targetLocks,
                  const CondParams& cp,
                  double& localMaxRawDiff,
-                 size_t& matchedInFile,
+                 size_t& matchedValidInFile,
+                 bool& counterDecreaseDetected,
                  ZSTD_DCtx* dctx,
                  std::vector<uint8_t>& compBuf,
                  std::vector<uint8_t>& decompBuf,
@@ -472,6 +570,9 @@ bool scanRawFile(const std::string& rawPath,
         return false;
     }
     RawEventHeader hdr{};
+    bool hasPrevEid = false;
+    uint64_t prevEid = 0ull;
+
     while (stream.readExact(reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr))) {
         if (hdr.marker != kEventMarker) {
             throw std::runtime_error("Corrupt EventHeader marker in " + rawPath);
@@ -480,62 +581,164 @@ bool scanRawFile(const std::string& rawPath,
             if (!stream.skipExact(hdr.header_size - sizeof(hdr))) break;
         }
         const size_t paySize = static_cast<size_t>(hdr.payload_size);
-        const int64_t eid = static_cast<int64_t>(hdr.event_counter);
+        const uint64_t eid = hdr.event_counter;
+        if (hasPrevEid && eid <= prevEid) {
+            counterDecreaseDetected = true;
+        }
+        hasPrevEid = true;
+        prevEid = eid;
 
         auto it = std::lower_bound(
             targets.begin(), targets.end(), eid,
-            [](const TargetEvent& a, int64_t b) { return a.eventId < b; });
+            [](const TargetEvent& a, uint64_t b) { return a.eventId < b; });
         if (it == targets.end() || it->eventId != eid) {
             if (!stream.skipExact(paySize)) break;
             continue;
         }
-        if (!std::isfinite(it->expectedTime)) {
-            it->q35[0] = kNaNF;
-            it->q35[1] = kNaNF;
-            it->found = 1;
-            ++matchedInFile;
-            if (!stream.skipExact(paySize)) break;
-            continue;
+
+        const size_t targetIdx = static_cast<size_t>(std::distance(targets.begin(), it));
+        // Snapshot immutable PHYS metadata before heavy payload read/decompression
+        TargetEvent metaCopy;
+        {
+            std::lock_guard<std::mutex> lk(targetLocks[targetIdx % kTargetLockStripes]);
+            metaCopy = *it;
         }
 
         if (compBuf.size() < paySize) compBuf.resize(paySize);
         if (!stream.readExact(compBuf.data(), paySize)) break;
 
+        const uint32_t rawRun = decodeRunNumber24(hdr.run_number);
+        const bool runBad = (rawRun != 0u && rawRun != static_cast<uint32_t>(expectedRun));
+        const bool bcidBad = (metaCopy.physBcid >= 0 && metaCopy.physBcid < 3564 &&
+                              hdr.bc_id != 0xFFFFu &&
+                              hdr.bc_id != static_cast<uint16_t>(metaCopy.physBcid));
+
         const uint8_t* payloadPtr = compBuf.data();
         size_t payloadLen = paySize;
+        bool decompOk = true;
         if ((hdr.status & kStatusCompressed) != 0 && hdr.compression_code != 0) {
             size_t decompLen = 0;
             if (!decompressEvent(dctx, hdr.compression_code, compBuf.data(), paySize, decompBuf, decompLen)) {
-                throw std::runtime_error("Decompression failed in " + rawPath + " eventID=" + std::to_string(eid));
+                decompOk = false;
+            } else {
+                payloadPtr = decompBuf.data();
+                payloadLen = decompLen;
             }
-            payloadPtr = decompBuf.data();
-            payloadLen = decompLen;
         }
 
-        size_t offset = 0;
-        for (uint8_t f = 0; f < hdr.fragment_count && offset + sizeof(RawFragmentHeader) <= payloadLen; ++f) {
-            RawFragmentHeader fhdr{};
-            std::memcpy(&fhdr, payloadPtr + offset, sizeof(fhdr));
-            if (fhdr.marker != kFragmentMarker) {
-                throw std::runtime_error("Bad EventFragment marker in " + rawPath + " eventID=" + std::to_string(eid));
-            }
-            const size_t fHdrSize = fhdr.header_size;
-            const size_t fPaySize = fhdr.payload_size;
-            if (offset + fHdrSize + fPaySize > payloadLen) break;
+        bool pmtFragFound = false;
+        ParsedDigitizerResult parsed;
+        if (decompOk && !runBad && !bcidBad) {
+            size_t offset = 0;
+            for (uint8_t f = 0; f < hdr.fragment_count && offset + sizeof(RawFragmentHeader) <= payloadLen; ++f) {
+                RawFragmentHeader fhdr{};
+                std::memcpy(&fhdr, payloadPtr + offset, sizeof(fhdr));
+                if (fhdr.marker != kFragmentMarker) {
+                    parsed.payloadValid = false;
+                    break;
+                }
+                const size_t fHdrSize = fhdr.header_size;
+                const size_t fPaySize = fhdr.payload_size;
+                if (fHdrSize < sizeof(RawFragmentHeader) || offset + fHdrSize + fPaySize > payloadLen) {
+                    parsed.payloadValid = false;
+                    break;
+                }
 
-            if ((fhdr.source_id & kPMTSourceMask) == kPMTSourceId && (fhdr.source_id & 0x03u) == 0u) {
-                processDigitizerPayload(payloadPtr + offset + fHdrSize, fPaySize, cp, *it, localMaxRawDiff);
-                it->found = 1;
-                ++matchedInFile;
-                break;
+                if ((fhdr.source_id & kPMTSourceMask) == kPMTSourceId && (fhdr.source_id & 0x03u) == 0u) {
+                    pmtFragFound = true;
+                    processDigitizerPayload(payloadPtr + offset + fHdrSize, fPaySize, cp, metaCopy, parsed, localMaxRawDiff);
+                    break;
+                }
+                offset += fHdrSize + fPaySize;
             }
-            offset += fHdrSize + fPaySize;
+        }
+
+        std::lock_guard<std::mutex> lk(targetLocks[targetIdx % kTargetLockStripes]);
+        TargetEvent& ev = targets[targetIdx];
+
+        if (ev.headerFound != 0) {
+            // Duplicate RAW hit across overlapping or counter-reset RAW files -> FAIL-CLOSED!
+            ev.duplicateRawHit = 1;
+            ev.found = 0;
+            ev.q35[0] = kNaNF;
+            ev.q35[1] = kNaNF;
+            ev.layerChargeValid[0] = 0;
+            ev.layerChargeValid[1] = 0;
+            ev.layerFlags[0] = (ev.layerFlags[0] & ~ReducedChargePolicy::kChargeValid) | ReducedChargePolicy::kDuplicateKey;
+            ev.layerFlags[1] = (ev.layerFlags[1] & ~ReducedChargePolicy::kChargeValid) | ReducedChargePolicy::kDuplicateKey;
+            continue;
+        }
+
+        ev.headerFound = 1;
+        ev.rawBcid = hdr.bc_id;
+
+        if (ev.physDupConflict != 0) {
+            ev.found = 0;
+            ev.q35[0] = kNaNF;
+            ev.q35[1] = kNaNF;
+            ev.layerFlags[0] = ReducedChargePolicy::kHeaderFound | ReducedChargePolicy::kDuplicateKey;
+            ev.layerFlags[1] = ReducedChargePolicy::kHeaderFound | ReducedChargePolicy::kDuplicateKey;
+            continue;
+        }
+
+        if (runBad) {
+            ev.runMismatch = 1;
+            ev.found = 0;
+            ev.q35[0] = kNaNF;
+            ev.q35[1] = kNaNF;
+            ev.layerFlags[0] = ReducedChargePolicy::kHeaderFound | ReducedChargePolicy::kRunMismatch;
+            ev.layerFlags[1] = ReducedChargePolicy::kHeaderFound | ReducedChargePolicy::kRunMismatch;
+            continue;
+        }
+
+        if (bcidBad) {
+            ev.bcidMismatch = 1;
+            ev.found = 0;
+            ev.q35[0] = kNaNF;
+            ev.q35[1] = kNaNF;
+            ev.layerFlags[0] = ReducedChargePolicy::kHeaderFound | ReducedChargePolicy::kBcidMismatch;
+            ev.layerFlags[1] = ReducedChargePolicy::kHeaderFound | ReducedChargePolicy::kBcidMismatch;
+            continue;
+        }
+
+        if (!decompOk || !pmtFragFound || !parsed.payloadValid) {
+            // NEVER set found=1 when decompression/fragment/payload parsing fails (AUDIT-004)!
+            ev.payloadValid = 0;
+            ev.payloadCorrupt = 1;
+            ev.found = 0;
+            ev.q35[0] = kNaNF;
+            ev.q35[1] = kNaNF;
+            ev.layerChargeValid[0] = 0;
+            ev.layerChargeValid[1] = 0;
+            for (int idx = 0; idx < 2; ++idx) {
+                uint32_t fl = ReducedChargePolicy::kHeaderFound;
+                if (ev.expectedTimeValid != 0) fl |= ReducedChargePolicy::kExpectedTimeValid;
+                if (ReducedChargePolicy::isWaveOverflowStatus(ev.vnStatus[idx])) fl |= ReducedChargePolicy::kSaturated;
+                ev.layerFlags[idx] = fl;
+            }
+            continue;
+        }
+
+        ev.payloadValid = 1;
+        for (int idx = 0; idx < 2; ++idx) {
+            ev.q35[idx] = parsed.q35[idx];
+            ev.rawCalc[idx] = parsed.rawCalc[idx];
+            ev.layerChargeValid[idx] = parsed.layerChargeValid[idx];
+            ev.layerFlags[idx] = ReducedChargePolicy::kHeaderFound | parsed.layerFlags[idx];
+        }
+
+        // Strict found definition: header found AND payload valid AND expected time valid (AUDIT-004)
+        if (ev.expectedTimeValid != 0) {
+            ev.found = 1;
+            ++matchedValidInFile;
+        } else {
+            ev.found = 0;
         }
     }
     return true;
 }
 
-bool peekFirstEventId(const std::string& rawPath, int64_t& firstEventIdOut) {
+bool peekFirstEventId(const std::string& rawPath, uint64_t& firstEventIdOut) {
     int fd = ::open(rawPath.c_str(), O_RDONLY);
     RawEventHeader hdr{};
     bool ok = false;
@@ -545,7 +748,7 @@ bool peekFirstEventId(const std::string& rawPath, int64_t& firstEventIdOut) {
         ok = (n == static_cast<ssize_t>(sizeof(hdr)) && hdr.marker == kEventMarker);
     }
     if (ok) {
-        firstEventIdOut = static_cast<int64_t>(hdr.event_counter);
+        firstEventIdOut = hdr.event_counter;
         return true;
     }
     return false;
@@ -743,7 +946,52 @@ int main(int argc, char* argv[]) {
                     return false;
                 };
 
-                Int_t rVal = 0, evtId = 0, longTracks = 0;
+                Int_t rVal = 0, longTracks = 0;
+                // Dynamic 64-bit / 32-bit eventID leaf handling (AUDIT-004)
+                TLeaf* evtLeaf = t->GetLeaf("eventID");
+                if (!evtLeaf) {
+                    throw std::runtime_error("Missing eventID branch in " + path);
+                }
+                const std::string evtType = evtLeaf->GetTypeName();
+                enum class EvtKind { I32, U32, I64, U64 } evtKind = EvtKind::I32;
+                if      (evtType == "ULong64_t" || evtType == "unsigned long long" || evtType == "ULong_t") evtKind = EvtKind::U64;
+                else if (evtType == "Long64_t"  || evtType == "long long"          || evtType == "Long_t")  evtKind = EvtKind::I64;
+                else if (evtType == "UInt_t"    || evtType == "unsigned int")                               evtKind = EvtKind::U32;
+                else if (evtType == "Int_t"     || evtType == "int")                                        evtKind = EvtKind::I32;
+                else throw std::runtime_error("Unsupported eventID type '" + evtType + "' in " + path);
+
+                Int_t evtI32 = 0;
+                UInt_t evtU32 = 0;
+                Long64_t evtI64 = 0;
+                ULong64_t evtU64 = 0;
+                t->SetBranchStatus("eventID", true);
+                switch (evtKind) {
+                    case EvtKind::U64: t->SetBranchAddress("eventID", &evtU64); break;
+                    case EvtKind::I64: t->SetBranchAddress("eventID", &evtI64); break;
+                    case EvtKind::U32: t->SetBranchAddress("eventID", &evtU32); break;
+                    case EvtKind::I32: t->SetBranchAddress("eventID", &evtI32); break;
+                }
+
+                // Optional BCID branch for RAW/PHYS cross-check
+                Int_t bcidI32 = -1;
+                UInt_t bcidU32 = 0u;
+                UShort_t bcidU16 = 0xFFFFu;
+                enum class BcidKind { None, I32, U32, U16 } bcidKind = BcidKind::None;
+                if (TLeaf* bcidLeaf = t->GetLeaf("BCID")) {
+                    const std::string bt = bcidLeaf->GetTypeName();
+                    t->SetBranchStatus("BCID", true);
+                    if (bt == "UShort_t" || bt == "unsigned short") {
+                        bcidKind = BcidKind::U16;
+                        t->SetBranchAddress("BCID", &bcidU16);
+                    } else if (bt == "UInt_t" || bt == "unsigned int") {
+                        bcidKind = BcidKind::U32;
+                        t->SetBranchAddress("BCID", &bcidU32);
+                    } else {
+                        bcidKind = BcidKind::I32;
+                        t->SetBranchAddress("BCID", &bcidI32);
+                    }
+                }
+
                 Float_t vnBl[2]{0.0f, 0.0f}, vnRaw[2]{0.0f, 0.0f};
                 Int_t vnSt[2]{0, 0};
                 Float_t v2Lt[2]{kNaNF, kNaNF};
@@ -755,9 +1003,6 @@ int main(int argc, char* argv[]) {
 
                 const bool hasLongTracks = enableIfExists("longTracks", &longTracks);
                 const bool hasRunBr = enableIfExists("run", &rVal);
-                if (!enableIfExists("eventID", &evtId)) {
-                    throw std::runtime_error("Missing eventID branch in " + path);
-                }
                 enableIfExists("VetoNu0_baseline", &vnBl[0]);
                 enableIfExists("VetoNu1_baseline", &vnBl[1]);
                 enableIfExists("VetoNu0_raw_charge", &vnRaw[0]);
@@ -793,7 +1038,19 @@ int main(int argc, char* argv[]) {
                     if (filterMode == "long_tracks" && hasLongTracks && longTracks <= 0) continue;
 
                     TargetEvent ev;
-                    ev.eventId = static_cast<int64_t>(evtId);
+                    switch (evtKind) {
+                        case EvtKind::U64: ev.eventId = static_cast<uint64_t>(evtU64); break;
+                        case EvtKind::I64: ev.eventId = static_cast<uint64_t>(evtI64); break;
+                        case EvtKind::U32: ev.eventId = static_cast<uint64_t>(evtU32); break;
+                        case EvtKind::I32: ev.eventId = static_cast<uint64_t>(static_cast<uint32_t>(evtI32)); break;
+                    }
+                    switch (bcidKind) {
+                        case BcidKind::U16: ev.physBcid = (bcidU16 != 0xFFFFu) ? static_cast<int32_t>(bcidU16) : -1; break;
+                        case BcidKind::U32: ev.physBcid = static_cast<int32_t>(bcidU32); break;
+                        case BcidKind::I32: ev.physBcid = bcidI32; break;
+                        case BcidKind::None: ev.physBcid = -1; break;
+                    }
+
                     ev.baseline[0] = vnBl[0];
                     ev.baseline[1] = vnBl[1];
                     ev.ntRawCharge[0] = vnRaw[0];
@@ -801,29 +1058,35 @@ int main(int argc, char* argv[]) {
                     ev.vnStatus[0] = vnSt[0];
                     ev.vnStatus[1] = vnSt[1];
 
-                    const float v2 = meanGoodTime(v2St, v2Lt);
-                    if (std::isfinite(v2)) {
-                        ev.expectedTime = v2 - static_cast<float>(vvDiff);
+                    auto tryStation = [](float stationTime, double diffNs, float& expOut) -> bool {
+                        if (!std::isfinite(stationTime)) return false;
+                        const float cand = stationTime - static_cast<float>(diffNs);
+                        if (!std::isfinite(cand) || cand <= 0.0f) return false;
+                        expOut = cand;
+                        return true;
+                    };
+
+                    float expCand = kNaNF;
+                    if (tryStation(meanGoodTime(v2St, v2Lt), vvDiff, expCand)) {
+                        ev.expectedTime = expCand;
+                        ev.expectedTimeValid = 1;
                         ev.fallbackMode = 1;
                         ++lfb1;
+                    } else if (!disablePs && tryStation(meanGoodTime(psSt, psLt), vpDiff, expCand)) {
+                        ev.expectedTime = expCand;
+                        ev.expectedTimeValid = 1;
+                        ev.fallbackMode = 2;
+                        ++lfb2;
+                    } else if (!disableTrig && tryStation(meanGoodTime(trSt, trLt), vtDiff, expCand)) {
+                        ev.expectedTime = expCand;
+                        ev.expectedTimeValid = 1;
+                        ev.fallbackMode = 3;
+                        ++lfb3;
                     } else {
-                        const float ps = disablePs ? kNaNF : meanGoodTime(psSt, psLt);
-                        if (std::isfinite(ps)) {
-                            ev.expectedTime = ps - static_cast<float>(vpDiff);
-                            ev.fallbackMode = 2;
-                            ++lfb2;
-                        } else {
-                            const float tr = disableTrig ? kNaNF : meanGoodTime(trSt, trLt);
-                            if (std::isfinite(tr)) {
-                                ev.expectedTime = tr - static_cast<float>(vtDiff);
-                                ev.fallbackMode = 3;
-                                ++lfb3;
-                            } else {
-                                ev.expectedTime = kNaNF;
-                                ev.fallbackMode = 0;
-                                ++lfb0;
-                            }
-                        }
+                        ev.expectedTime = kNaNF;
+                        ev.expectedTimeValid = 0;
+                        ev.fallbackMode = 0;
+                        ++lfb0;
                     }
                     local.push_back(ev);
                 }
@@ -851,26 +1114,58 @@ int main(int argc, char* argv[]) {
 
     size_t totalTargets = 0;
     for (const auto& v : perPhysTargets) totalTargets += v.size();
-    std::vector<TargetEvent> targets;
-    targets.reserve(totalTargets);
+    std::vector<TargetEvent> rawTargets;
+    rawTargets.reserve(totalTargets);
     for (auto& v : perPhysTargets) {
-        targets.insert(targets.end(), v.begin(), v.end());
+        rawTargets.insert(rawTargets.end(), v.begin(), v.end());
         std::vector<TargetEvent>().swap(v);
     }
-    std::sort(targets.begin(), targets.end(),
+    std::sort(rawTargets.begin(), rawTargets.end(),
               [](const TargetEvent& a, const TargetEvent& b) { return a.eventId < b.eventId; });
-    targets.erase(
-        std::unique(targets.begin(), targets.end(),
-                    [](const TargetEvent& a, const TargetEvent& b) { return a.eventId == b.eventId; }),
-        targets.end());
+
+    // Deduplicate PHYS targets while detecting and flagging conflicting duplicates fail-closed
+    std::vector<TargetEvent> targets;
+    targets.reserve(rawTargets.size());
+    int64_t nPhysDupDropped = 0;
+    int64_t nPhysDupConflict = 0;
+    for (const auto& ev : rawTargets) {
+        if (!targets.empty() && targets.back().eventId == ev.eventId) {
+            ++nPhysDupDropped;
+            auto& prev = targets.back();
+            const bool conflict =
+                (prev.physBcid != ev.physBcid) ||
+                (prev.vnStatus[0] != ev.vnStatus[0]) ||
+                (prev.vnStatus[1] != ev.vnStatus[1]) ||
+                (std::isfinite(prev.expectedTime) != std::isfinite(ev.expectedTime)) ||
+                (std::isfinite(prev.expectedTime) && std::abs(prev.expectedTime - ev.expectedTime) > 1e-3f);
+            if (conflict && prev.physDupConflict == 0) {
+                prev.physDupConflict = 1;
+                prev.expectedTime = kNaNF;
+                prev.expectedTimeValid = 0;
+                prev.layerFlags[0] |= ReducedChargePolicy::kDuplicateKey;
+                prev.layerFlags[1] |= ReducedChargePolicy::kDuplicateKey;
+                ++nPhysDupConflict;
+            }
+        } else {
+            targets.push_back(ev);
+        }
+    }
+    std::vector<TargetEvent>().swap(rawTargets);
 
     const auto physDone = std::chrono::steady_clock::now();
     std::cout << "[RC] PHYS loaded: n_nt=" << nNtTotal.load()
               << " n_target=" << targets.size()
+              << " phys_dup_dropped=" << nPhysDupDropped
+              << " phys_dup_conflict=" << nPhysDupConflict
               << " fb=(V2:" << nFb1.load() << ", PS:" << nFb2.load()
               << ", Trig:" << nFb3.load() << ", None:" << nFb0.load() << ")"
               << " dt=" << std::chrono::duration<double>(physDone - wallStart).count() << "s"
               << std::endl;
+
+    int64_t nHeaderFound = 0, nPayloadValid = 0, nExpValid = 0, nFound = 0;
+    int64_t nVn0Valid = 0, nVn1Valid = 0, nVn0Sat = 0, nVn1Sat = 0;
+    int64_t nDupRawConflict = 0, nBcidMismatch = 0, nRunMismatch = 0, nPayloadCorrupt = 0;
+    double maxRawDiff = 0.0;
 
     if (!targets.empty()) {
         // Step 2: Resolve initial .raw files and stream in parallel
@@ -891,15 +1186,15 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        double maxRawDiff = 0.0;
+        std::array<std::mutex, kTargetLockStripes> targetLocks;
         std::unordered_set<std::string> scannedRaw;
+        std::atomic<bool> anyCounterReset{false};
 
         auto runRawBatch = [&](const std::vector<std::string>& batch) {
             if (batch.empty()) return;
             for (const auto& p : batch) scannedRaw.insert(fs::path(p).filename().string());
             const int nWorkers = std::min<int>(threads, static_cast<int>(batch.size()));
             std::atomic<size_t> nextRawIdx{0};
-            std::atomic<size_t> totalMatched{0};
             std::mutex resMtx;
             std::string rawErr;
 
@@ -909,26 +1204,26 @@ int main(int argc, char* argv[]) {
                 std::vector<uint8_t> decompBuf(8 * 1024 * 1024);
                 BufferedStream stream(4 * 1024 * 1024);
                 double localMaxDiff = 0.0;
-                size_t localMatched = 0;
+                bool localDecrease = false;
 
                 while (true) {
                     const size_t i = nextRawIdx.fetch_add(1);
                     if (i >= batch.size()) break;
                     try {
-                        size_t matchedInFile = 0;
-                        if (!scanRawFile(batch[i], targets, cp, localMaxDiff, matchedInFile, dctx, compBuf, decompBuf, stream)) {
+                        size_t matchedValidInFile = 0;
+                        if (!scanRawFile(batch[i], run, targets, targetLocks, cp, localMaxDiff,
+                                         matchedValidInFile, localDecrease, dctx, compBuf, decompBuf, stream)) {
                             throw std::runtime_error("Cannot open raw file: " + batch[i]);
                         }
-                        localMatched += matchedInFile;
                     } catch (const std::exception& e) {
                         std::lock_guard<std::mutex> lk(resMtx);
                         if (rawErr.empty()) rawErr = e.what();
                     }
                 }
                 if (dctx) ZSTD_freeDCtx(dctx);
+                if (localDecrease) anyCounterReset.store(true, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lk(resMtx);
                 if (localMaxDiff > maxRawDiff) maxRawDiff = localMaxDiff;
-                totalMatched.fetch_add(localMatched);
             };
 
             std::vector<std::thread> pool;
@@ -944,140 +1239,245 @@ int main(int argc, char* argv[]) {
             return 4;
         }
 
-        // Recovery pass if any target events fell into neighboring/unlisted .raw files
-        std::vector<int64_t> missingIds;
-        for (const auto& ev : targets) {
-            if (!ev.found) missingIds.push_back(ev.eventId);
-        }
-        if (!missingIds.empty() && !rawDirArg.empty() && fs::exists(rawDirArg) && fs::is_directory(rawDirArg)) {
+        // Hardened Pass-2 recovery against out-of-order, overlapping, or counter-reset RAW files (AUDIT-004)
+        auto collectMissingHeaderIds = [&]() {
+            std::vector<uint64_t> missing;
+            for (const auto& ev : targets) {
+                if (ev.headerFound == 0) missing.push_back(ev.eventId);
+            }
+            return missing;
+        };
+
+        std::vector<uint64_t> missingIds = collectMissingHeaderIds();
+        if ((!missingIds.empty() || anyCounterReset.load()) &&
+            !rawDirArg.empty() && fs::exists(rawDirArg) && fs::is_directory(rawDirArg)) {
             char runBuf[16];
             std::snprintf(runBuf, sizeof(runBuf), "%06d", run);
             const std::string prefix = "Faser-Physics-" + std::string(runBuf) + "-";
-            std::vector<std::pair<int64_t, std::string>> allDirFiles;
+
+            std::vector<std::string> dirPaths;
             for (const auto& ent : fs::directory_iterator(rawDirArg)) {
                 const std::string fn = ent.path().filename().string();
                 if (fn.rfind(prefix, 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".raw") {
-                    int64_t fid = -1;
-                    if (peekFirstEventId(ent.path().string(), fid)) {
-                        allDirFiles.emplace_back(fid, ent.path().string());
+                    dirPaths.push_back(ent.path().string());
+                }
+            }
+            std::sort(dirPaths.begin(), dirPaths.end());
+
+            std::vector<std::pair<uint64_t, std::string>> allDirFiles;
+            allDirFiles.reserve(dirPaths.size());
+            bool dirNonMonotonic = false;
+            bool hasPrevStart = false;
+            uint64_t prevStart = 0ull;
+            for (const auto& p : dirPaths) {
+                uint64_t fid = 0ull;
+                if (peekFirstEventId(p, fid)) {
+                    if (hasPrevStart && fid <= prevStart) {
+                        dirNonMonotonic = true;
+                    }
+                    hasPrevStart = true;
+                    prevStart = fid;
+                    allDirFiles.emplace_back(fid, p);
+                } else {
+                    dirNonMonotonic = true;
+                }
+            }
+
+            if (dirNonMonotonic || anyCounterReset.load()) {
+                // Out-of-order or counter-reset RAW directory: scan all unscanned files so
+                // neither missing targets nor cross-file duplicate counters can slip through.
+                std::vector<std::string> fullExtra;
+                for (const auto& p : dirPaths) {
+                    const std::string fn = fs::path(p).filename().string();
+                    if (scannedRaw.count(fn) == 0) fullExtra.push_back(p);
+                }
+                if (!fullExtra.empty()) {
+                    std::cout << "[RC] Non-monotonic/reset RAW counters detected (dirNonMonotonic="
+                              << (dirNonMonotonic ? 1 : 0) << ", intraFileDecrease="
+                              << (anyCounterReset.load() ? 1 : 0)
+                              << "): scanning all " << fullExtra.size() << " remaining .raw files." << std::endl;
+                    try {
+                        runRawBatch(fullExtra);
+                    } catch (const std::exception& e) {
+                        std::cerr << "[ERROR] " << e.what() << std::endl;
+                        return 4;
+                    }
+                }
+            } else if (!missingIds.empty()) {
+                std::sort(allDirFiles.begin(), allDirFiles.end());
+                std::set<std::string> extraSet;
+                for (uint64_t mid : missingIds) {
+                    auto it = std::upper_bound(
+                        allDirFiles.begin(), allDirFiles.end(), mid,
+                        [](uint64_t v, const std::pair<uint64_t, std::string>& p) { return v < p.first; });
+                    // Check BOTH bounding files (it-1 and it) in case of boundary overlap
+                    if (it != allDirFiles.begin()) {
+                        auto prevIt = std::prev(it);
+                        const std::string fn = fs::path(prevIt->second).filename().string();
+                        if (scannedRaw.count(fn) == 0) extraSet.insert(prevIt->second);
+                    }
+                    if (it != allDirFiles.end()) {
+                        const std::string fn = fs::path(it->second).filename().string();
+                        if (scannedRaw.count(fn) == 0) extraSet.insert(it->second);
+                    }
+                }
+                if (!extraSet.empty()) {
+                    std::cout << "[RC] Recovery pass 2a for " << missingIds.size()
+                              << " missing events across " << extraSet.size() << " candidate .raw files." << std::endl;
+                    std::vector<std::string> extraBatch(extraSet.begin(), extraSet.end());
+                    try {
+                        runRawBatch(extraBatch);
+                    } catch (const std::exception& e) {
+                        std::cerr << "[ERROR] " << e.what() << std::endl;
+                        return 4;
+                    }
+                }
+                // Fallback pass 2b: if overlapping ranges left any target unmatched, scan remaining files
+                missingIds = collectMissingHeaderIds();
+                if (!missingIds.empty()) {
+                    std::vector<std::string> remFiles;
+                    for (const auto& p : dirPaths) {
+                        const std::string fn = fs::path(p).filename().string();
+                        if (scannedRaw.count(fn) == 0) remFiles.push_back(p);
+                    }
+                    if (!remFiles.empty()) {
+                        std::cout << "[RC] Recovery pass 2b fallback for " << missingIds.size()
+                                  << " still-missing events across " << remFiles.size()
+                                  << " remaining .raw files." << std::endl;
+                        try {
+                            runRawBatch(remFiles);
+                        } catch (const std::exception& e) {
+                            std::cerr << "[ERROR] " << e.what() << std::endl;
+                            return 4;
+                        }
                     }
                 }
             }
-            std::sort(allDirFiles.begin(), allDirFiles.end());
-            std::set<std::string> extraSet;
-            for (int64_t mid : missingIds) {
-                auto it = std::upper_bound(
-                    allDirFiles.begin(), allDirFiles.end(), mid,
-                    [](int64_t v, const std::pair<int64_t, std::string>& p) { return v < p.first; });
-                if (it != allDirFiles.begin()) {
-                    --it;
-                    const std::string fn = fs::path(it->second).filename().string();
-                    if (scannedRaw.count(fn) == 0) extraSet.insert(it->second);
-                }
-            }
-            if (!extraSet.empty()) {
-                std::cout << "[RC] Recovery pass for " << missingIds.size()
-                          << " missing events across " << extraSet.size() << " additional .raw files." << std::endl;
-                std::vector<std::string> extraBatch(extraSet.begin(), extraSet.end());
-                runRawBatch(extraBatch);
-            }
         }
 
-        int64_t nFound = 0;
+        // Summarize orthogonal validity & error counters (AUDIT-003 / AUDIT-004)
         for (const auto& ev : targets) {
+            if (ev.headerFound) ++nHeaderFound;
+            if (ev.payloadValid) ++nPayloadValid;
+            if (ev.expectedTimeValid) ++nExpValid;
             if (ev.found) ++nFound;
+            if (ev.layerChargeValid[0]) ++nVn0Valid;
+            if (ev.layerChargeValid[1]) ++nVn1Valid;
+            if (ReducedChargePolicy::isWaveOverflowStatus(ev.vnStatus[0])) ++nVn0Sat;
+            if (ReducedChargePolicy::isWaveOverflowStatus(ev.vnStatus[1])) ++nVn1Sat;
+            if (ev.duplicateRawHit) ++nDupRawConflict;
+            if (ev.bcidMismatch) ++nBcidMismatch;
+            if (ev.runMismatch) ++nRunMismatch;
+            if (ev.payloadCorrupt) ++nPayloadCorrupt;
         }
-        const int64_t nMissing = static_cast<int64_t>(targets.size()) - nFound;
-        const double missFrac = targets.empty() ? 0.0 : (static_cast<double>(nMissing) / static_cast<double>(targets.size()));
+
+        const int64_t nHeaderMissing = static_cast<int64_t>(targets.size()) - nHeaderFound;
+        const double missFrac = targets.empty() ? 0.0 : (static_cast<double>(nHeaderMissing) / static_cast<double>(targets.size()));
         const auto rawDone = std::chrono::steady_clock::now();
-        std::cout << "[RC] RAW done: n_found=" << nFound << "/" << targets.size()
-                  << " missing=" << nMissing
+        std::cout << "[RC] RAW done: n_target=" << targets.size()
+                  << " header_found=" << nHeaderFound
+                  << " payload_valid=" << nPayloadValid
+                  << " expected_time_valid=" << nExpValid
+                  << " found_valid=" << nFound
+                  << " charge_valid=(VN0:" << nVn0Valid << ", VN1:" << nVn1Valid << ")"
+                  << " saturated=(VN0:" << nVn0Sat << ", VN1:" << nVn1Sat << ")"
+                  << " errors=(dupRaw:" << nDupRawConflict
+                  << ", bcidMis:" << nBcidMismatch
+                  << ", runMis:" << nRunMismatch
+                  << ", payloadCorrupt:" << nPayloadCorrupt << ")"
+                  << " header_missing=" << nHeaderMissing
                   << " max_abs_raw_diff=" << maxRawDiff << " pC"
                   << " dt=" << std::chrono::duration<double>(rawDone - physDone).count() << "s"
                   << std::endl;
 
-        if (missFrac > maxMissingFrac && nMissing > 5) {
-            std::cerr << "[ERROR] Too many missing raw events: " << nMissing
+        if (missFrac > maxMissingFrac && nHeaderMissing > 5) {
+            std::cerr << "[ERROR] Too many missing raw event headers: " << nHeaderMissing
                       << " / " << targets.size() << " (" << (missFrac * 100.0) << "%)" << std::endl;
             return 5;
         }
-
-        // Step 3: Write ZSTD-5 compressed ROOT output with exact 4 branches + rc_summary
-        fs::path outP(outputPath);
-        if (outP.has_parent_path()) fs::create_directories(outP.parent_path());
-        std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE", "", 505));
-        if (!outFile || outFile->IsZombie()) {
-            std::cerr << "[ERROR] Cannot create output ROOT file: " << outputPath << std::endl;
-            return 6;
-        }
-        TTree* tree = new TTree("tree", "tree");
-        Int_t outRun = run;
-        Int_t outEvt = 0;
-        Float_t outQ0 = kNaNF, outQ1 = kNaNF;
-        tree->Branch("run", &outRun, "run/I");
-        tree->Branch("event", &outEvt, "event/I");
-        tree->Branch("myVetoNu0_rawCharge35", &outQ0, "myVetoNu0_rawCharge35/F");
-        tree->Branch("myVetoNu1_rawCharge35", &outQ1, "myVetoNu1_rawCharge35/F");
-
-        for (const auto& ev : targets) {
-            outEvt = static_cast<Int_t>(ev.eventId);
-            outQ0 = ev.q35[0];
-            outQ1 = ev.q35[1];
-            tree->Fill();
-        }
-        tree->Write();
-
-        TTree* sumTree = new TTree("rc_summary", "rc_summary");
-        Long64_t sNt = nNtTotal.load();
-        Long64_t sTgt = static_cast<Long64_t>(targets.size());
-        Long64_t sFnd = nFound;
-        Long64_t sFb1 = nFb1.load(), sFb2 = nFb2.load(), sFb3 = nFb3.load(), sFb0 = nFb0.load();
-        Double_t sMaxRawDiff = maxRawDiff;
-        sumTree->Branch("run", &outRun, "run/I");
-        sumTree->Branch("n_nt_total", &sNt, "n_nt_total/L");
-        sumTree->Branch("n_target", &sTgt, "n_target/L");
-        sumTree->Branch("n_found", &sFnd, "n_found/L");
-        sumTree->Branch("n_fb1_veto2", &sFb1, "n_fb1_veto2/L");
-        sumTree->Branch("n_fb2_ps", &sFb2, "n_fb2_ps/L");
-        sumTree->Branch("n_fb3_trig", &sFb3, "n_fb3_trig/L");
-        sumTree->Branch("n_fb0_none", &sFb0, "n_fb0_none/L");
-        sumTree->Branch("max_abs_raw_diff", &sMaxRawDiff, "max_abs_raw_diff/D");
-        sumTree->Fill();
-        sumTree->Write();
-        outFile->Close();
-    } else {
-        fs::path outP(outputPath);
-        if (outP.has_parent_path()) fs::create_directories(outP.parent_path());
-        std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE", "", 505));
-        if (!outFile || outFile->IsZombie()) {
-            std::cerr << "[ERROR] Cannot create output ROOT file: " << outputPath << std::endl;
-            return 6;
-        }
-        TTree* tree = new TTree("tree", "tree");
-        Int_t outRun = run, outEvt = 0;
-        Float_t outQ0 = kNaNF, outQ1 = kNaNF;
-        tree->Branch("run", &outRun, "run/I");
-        tree->Branch("event", &outEvt, "event/I");
-        tree->Branch("myVetoNu0_rawCharge35", &outQ0, "myVetoNu0_rawCharge35/F");
-        tree->Branch("myVetoNu1_rawCharge35", &outQ1, "myVetoNu1_rawCharge35/F");
-        tree->Write();
-
-        TTree* sumTree = new TTree("rc_summary", "rc_summary");
-        Long64_t sNt = nNtTotal.load(), sTgt = 0, sFnd = 0, sFb1 = 0, sFb2 = 0, sFb3 = 0, sFb0 = 0;
-        Double_t sMaxRawDiff = 0.0;
-        sumTree->Branch("run", &outRun, "run/I");
-        sumTree->Branch("n_nt_total", &sNt, "n_nt_total/L");
-        sumTree->Branch("n_target", &sTgt, "n_target/L");
-        sumTree->Branch("n_found", &sFnd, "n_found/L");
-        sumTree->Branch("n_fb1_veto2", &sFb1, "n_fb1_veto2/L");
-        sumTree->Branch("n_fb2_ps", &sFb2, "n_fb2_ps/L");
-        sumTree->Branch("n_fb3_trig", &sFb3, "n_fb3_trig/L");
-        sumTree->Branch("n_fb0_none", &sFb0, "n_fb0_none/L");
-        sumTree->Branch("max_abs_raw_diff", &sMaxRawDiff, "max_abs_raw_diff/D");
-        sumTree->Fill();
-        sumTree->Write();
-        outFile->Close();
     }
+
+    // Step 3: Write ZSTD-5 compressed ROOT output with 64-bit event/l, flags, BCID, and full rc_summary
+    fs::path outP(outputPath);
+    if (outP.has_parent_path()) fs::create_directories(outP.parent_path());
+    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE", "", 505));
+    if (!outFile || outFile->IsZombie()) {
+        std::cerr << "[ERROR] Cannot create output ROOT file: " << outputPath << std::endl;
+        return 6;
+    }
+
+    TTree* tree = new TTree("tree", "tree");
+    Int_t outRun = run;
+    ULong64_t outEvt64 = 0ull;
+    Float_t outQ0 = kNaNF, outQ1 = kNaNF;
+    UShort_t outBcid = 0xFFFFu;
+    UInt_t outFlags0 = 0u, outFlags1 = 0u;
+    UChar_t outFbMode = 0u;
+
+    tree->Branch("run", &outRun, "run/I");
+    tree->Branch("event", &outEvt64, "event/l");
+    tree->Branch("myVetoNu0_rawCharge35", &outQ0, "myVetoNu0_rawCharge35/F");
+    tree->Branch("myVetoNu1_rawCharge35", &outQ1, "myVetoNu1_rawCharge35/F");
+    tree->Branch("rc_bcid", &outBcid, "rc_bcid/s");
+    tree->Branch("rc_flags_vn0", &outFlags0, "rc_flags_vn0/i");
+    tree->Branch("rc_flags_vn1", &outFlags1, "rc_flags_vn1/i");
+    tree->Branch("rc_fallback_mode", &outFbMode, "rc_fallback_mode/b");
+
+    for (const auto& ev : targets) {
+        outEvt64 = static_cast<ULong64_t>(ev.eventId);
+        outQ0 = ev.q35[0];
+        outQ1 = ev.q35[1];
+        outBcid = ev.rawBcid;
+        outFlags0 = ev.layerFlags[0];
+        outFlags1 = ev.layerFlags[1];
+        outFbMode = ev.fallbackMode;
+        tree->Fill();
+    }
+    tree->Write();
+
+    TTree* sumTree = new TTree("rc_summary", "rc_summary");
+    Long64_t sNt = nNtTotal.load();
+    Long64_t sTgt = static_cast<Long64_t>(targets.size());
+    Long64_t sPhysDup = nPhysDupDropped;
+    Long64_t sPhysDupConf = nPhysDupConflict;
+    Long64_t sHdrFnd = nHeaderFound;
+    Long64_t sPayVal = nPayloadValid;
+    Long64_t sExpVal = nExpValid;
+    Long64_t sFnd = nFound;
+    Long64_t sVn0Val = nVn0Valid, sVn1Val = nVn1Valid;
+    Long64_t sVn0Sat = nVn0Sat, sVn1Sat = nVn1Sat;
+    Long64_t sDupRaw = nDupRawConflict;
+    Long64_t sBcidMis = nBcidMismatch;
+    Long64_t sRunMis = nRunMismatch;
+    Long64_t sPayCorrupt = nPayloadCorrupt;
+    Long64_t sFb1 = nFb1.load(), sFb2 = nFb2.load(), sFb3 = nFb3.load(), sFb0 = nFb0.load();
+    Double_t sMaxRawDiff = maxRawDiff;
+
+    sumTree->Branch("run", &outRun, "run/I");
+    sumTree->Branch("n_nt_total", &sNt, "n_nt_total/L");
+    sumTree->Branch("n_target", &sTgt, "n_target/L");
+    sumTree->Branch("n_phys_dup_dropped", &sPhysDup, "n_phys_dup_dropped/L");
+    sumTree->Branch("n_phys_dup_conflict", &sPhysDupConf, "n_phys_dup_conflict/L");
+    sumTree->Branch("n_header_found", &sHdrFnd, "n_header_found/L");
+    sumTree->Branch("n_payload_valid", &sPayVal, "n_payload_valid/L");
+    sumTree->Branch("n_expected_time_valid", &sExpVal, "n_expected_time_valid/L");
+    sumTree->Branch("n_found", &sFnd, "n_found/L");
+    sumTree->Branch("n_vn0_charge_valid", &sVn0Val, "n_vn0_charge_valid/L");
+    sumTree->Branch("n_vn1_charge_valid", &sVn1Val, "n_vn1_charge_valid/L");
+    sumTree->Branch("n_vn0_saturated", &sVn0Sat, "n_vn0_saturated/L");
+    sumTree->Branch("n_vn1_saturated", &sVn1Sat, "n_vn1_saturated/L");
+    sumTree->Branch("n_dup_raw_conflict", &sDupRaw, "n_dup_raw_conflict/L");
+    sumTree->Branch("n_bcid_mismatch", &sBcidMis, "n_bcid_mismatch/L");
+    sumTree->Branch("n_run_mismatch", &sRunMis, "n_run_mismatch/L");
+    sumTree->Branch("n_payload_corrupt", &sPayCorrupt, "n_payload_corrupt/L");
+    sumTree->Branch("n_fb1_veto2", &sFb1, "n_fb1_veto2/L");
+    sumTree->Branch("n_fb2_ps", &sFb2, "n_fb2_ps/L");
+    sumTree->Branch("n_fb3_trig", &sFb3, "n_fb3_trig/L");
+    sumTree->Branch("n_fb0_none", &sFb0, "n_fb0_none/L");
+    sumTree->Branch("max_abs_raw_diff", &sMaxRawDiff, "max_abs_raw_diff/D");
+    sumTree->Fill();
+    sumTree->Write();
+    outFile->Close();
 
     const auto wallEnd = std::chrono::steady_clock::now();
     std::cout << "[RC] Total wall time: "
