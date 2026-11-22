@@ -1,0 +1,154 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# nuAnalysis minimum-B_tot_UL90 zero-added-muon timing rescue config (Stage 219 Audit Remediation):
+#   S1_2hitOnly_t2_4.0_Q150_w10_tm18
+#     - 2-hit delayed Zone-B rescue only (1-hit disabled -> B2 = 0, B3_1hit = 0)
+#     - dt0, dt1 in (4.0, 18.0) ns, width in (1.5, 10.0) ns, VetoNu_qraw_max < 150 pC
+#     - Post-fix T5 scan minimum-UL90 rescue point: B_tot_central = 0.004, B_tot_UL90 = 3.075
+#     - Real collision DATA SR-ZoneB remains strictly locked (Timing_Allow_SR_ZoneB = false)
+# Use with:
+#   ./analysis --timing-calib <dir> --definitions-config config/definitions_timing.yaml --cuts-config config/cuts_timing_zero_muon.yaml
+# ─────────────────────────────────────────────────────────────────────────────
+
+Histograms: []
+
+Cuts:
+
+  # ── Data quality (data only) ──────────────────────────────────────────────
+  Colliding:
+    expression: "distanceToCollidingBCID == 0"
+    data_type: DATA
+
+  Trigger:
+    expression: "(inputBits & 0x8) == 0x8 || (inputBits & 0x10) == 0x10 || (inputBits & 0x20) == 0x20 || (inputBits & 0x40) == 0x40"
+    data_type: DATA
+
+  Good times:
+    expression: "GoodTimes"
+    data_type: DATA
+
+  Excluded times:
+    expression: "!ExcludedTimes"
+    data_type: DATA
+    histograms:
+      - name: crossingAngle
+        title: Crossing angle
+        x: {variable: crossingAngle, bins: 400, min: -200, max: 200}
+
+  Not dead VetoNu HV run:
+    expression: "!isDeadVetoNuRun"
+    data_type: DATA
+
+  # ── MC truth selection ────────────────────────────────────────────────────
+  Remove CaloNu PMT region (truth):
+    expression: "(!isCaloNuPeriod) || (isCaloNuPeriod && !inCaloNuPMT)"
+    data_type: ASIMOV
+
+  CC events only:
+    expression: "is_cc"
+    data_type: MC
+
+  nu_mu only:
+    expression: "abs(SafeAt(truth_pdg, 0)) == 14"
+    data_type: MC
+    histograms:
+      - name: truth_pz_nu_preFiducialCuts
+        title: Truth pz (pre-fiducial)
+        data_type: ASIMOV
+        x: {variable: truth_pz_nu, bins: 200, min: 0, max: 10000}
+
+  In Faser Nu Box or Lead Block:
+    expression: "decay_box || decay_lead"
+    data_type: MC
+
+  Truth dec r < 100 mm:
+    expression: "std::isfinite(truth_dec_r) && truth_dec_r < 100"
+    data_type: MC
+    histograms:
+      - name: truth_pz_nu
+        title: Truth pz
+        data_type: ASIMOV
+        x: {variable: truth_pz_nu, bins: 200, min: 0, max: 10000}
+
+  Truth pz > 100 GeV:
+    expression: "std::isfinite(truth_pz_nu) && truth_pz_nu > 100"
+    data_type: MC
+
+  # ── Reconstruction selection (fail-closed on NaN/Inf; unified p0013 PS eff) ──
+  At least one long track:
+    expression: "longTracks > 0"
+
+  CaloNu status cleaning:
+    expression: "caloNuStatusCleaning"
+    data_type: DATA
+
+  Veto20 and Veto21 charge > 40 pC:
+    expression: "std::isfinite(Veto20_charge) && Veto20_charge > 40 && std::isfinite(Veto21_charge) && Veto21_charge > 40"
+
+  Timing Station Charge > 20 pC:
+    expression: "hitsTiming"
+
+  Preshower Charge > 2.5 pC:
+    expression: "std::isfinite(Preshower0_charge_eff) && Preshower0_charge_eff > 2.5 && std::isfinite(Preshower1_charge_eff) && Preshower1_charge_eff > 2.5"
+
+  Track pz > 100 GeV:
+    expression: "std::isfinite(LeadTrack_pz0) && LeadTrack_pz0 > 100"
+
+  Leading track has at >= 7 layers:
+    expression: "std::isfinite(LeadTrack_nLayers) && LeadTrack_nLayers >= 7"
+
+  Track nDoF >= 9:
+    expression: "std::isfinite(LeadTrack_nDoF) && LeadTrack_nDoF >= 9"
+
+  Leading track has chi2/ndof < 15:
+    expression: "std::isfinite(LeadTrack_Chi2_NDF) && LeadTrack_Chi2_NDF < 15"
+
+  Track R at max radius < 95 mm:
+    expression: "std::isfinite(LeadTrack_r_atMaxRadius) && LeadTrack_r_atMaxRadius < 95"
+
+  Track R at IFT < 95 mm:
+    expression: "std::isfinite(LeadTrack_rIFT) && LeadTrack_rIFT < 95"
+
+  Track rVetoNu < 120 mm:
+    expression: "std::isfinite(LeadTrack_rVetoNu) && LeadTrack_rVetoNu < 120"
+
+  Leading track theta < 25 mrad:
+    expression: "std::isfinite(LeadTrack_Theta) && LeadTrack_Theta < 25"
+
+  # ── Aux lookup & pre-VetoNu histograms (STRICTLY ASIMOV-only; AUDIT-001) ──
+  Sanity cut to remove events with missing aux data:
+    expression: "AuxLookupSuccess"
+    requires: [aux_reduced_charge]
+    histograms:
+      - name: VetoNu0_dt_preVetoNu
+        title: VetoNu0 dt (pre-VetoNu, MC/Asimov)
+        data_type: ASIMOV
+        x: {variable: VetoNu0_dt, bins: 160, min: -10, max: 30}
+      - name: VetoNu1_dt_preVetoNu
+        title: VetoNu1 dt (pre-VetoNu, MC/Asimov)
+        data_type: ASIMOV
+        x: {variable: VetoNu1_dt, bins: 160, min: -10, max: 30}
+      - name: t0_down_preVetoNu
+        title: Trimmed downstream t0 (pre-VetoNu, MC/Asimov)
+        data_type: ASIMOV
+        x: {variable: t0_down, bins: 160, min: -4, max: 4}
+
+  # ── Minimum-UL90 Zero-Added-Muon Timing Rescue (Data SR-ZoneB locked by guard & Timing_Allow_SR_ZoneB) ─
+  VetoNu S1 Zero-Muon ZoneA or 2-Hit Timing Rescue:
+    expression: "passed_S1_zero_muon"
+    histograms:
+      - name: VetoNu0_reduced_charge_postS1_zero_muon
+        title: VetoNu0 reduced charge (post-S1 zero-muon)
+        requires: [reduced_charge]
+        x: {variable: VetoNu0_reduced_charge, bins: 501, min: -1, max: 500}
+      - name: VetoNu1_reduced_charge_postS1_zero_muon
+        title: VetoNu1 reduced charge (post-S1 zero-muon)
+        requires: [reduced_charge]
+        x: {variable: VetoNu1_reduced_charge, bins: 501, min: -1, max: 500}
+      - name: truth_dec_z_nu_postS1_zero_muon
+        title: Truth decay z (post-S1 zero-muon)
+        data_type: ASIMOV
+        x: {variable: truth_dec_z_nu, bins: 200, min: -3050, max: -1550}
+      - name: truth_pz_nu_postS1_zero_muon
+        title: Truth pz (post-S1 zero-muon)
+        data_type: ASIMOV
+        x: {variable: truth_pz_nu, bins: 200, min: 0, max: 4000}

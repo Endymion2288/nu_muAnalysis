@@ -179,9 +179,9 @@ def write_worker_bundle(stage_dir: Path, mode: str, jobs: list[dict[str, Any]]) 
     return bundle_path
 
 
-def write_runner_script(stage_dir: Path, mode: str) -> Path:
+def write_runner_script(stage_dir: Path, mode: str, eos_subdir: str) -> Path:
     scanner_mode = "mc-scan" if mode == "mc-scan" else "closure-eval"
-    out_url_dir = f"{EOS_HOME_XRD_PREFIX}/ntuples/timing_stage213/{mode}"
+    out_url_dir = f"{EOS_HOME_XRD_PREFIX}/{eos_subdir}/{mode}"
     extra_flags = ""
     if mode == "mc-scan":
         extra_flags = "--is-mc --record-prob \"$rec_prob\""
@@ -236,12 +236,16 @@ def main() -> None:
     parser.add_argument("--memory-mb", type=int, default=4500)
     parser.add_argument("--flavour", default="microcentury")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--condor-base", default=str(AFS_CONDOR_BASE))
+    parser.add_argument("--eos-subdir", default="ntuples/timing_stage213")
+    parser.add_argument("--run-local", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    stage_dir = AFS_CONDOR_BASE / args.mode
+    eos_subdir = args.eos_subdir.strip("/")
+    stage_dir = Path(args.condor_base) / args.mode
     logs_dir = stage_dir / "logs"
-    eos_out_dir = REPO_DIR / "ntuples/timing_stage213" / args.mode
+    eos_out_dir = REPO_DIR / eos_subdir / args.mode
     logs_dir.mkdir(parents=True, exist_ok=True)
     eos_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -279,7 +283,13 @@ def main() -> None:
         return
 
     bundle_path = write_worker_bundle(stage_dir, args.mode, remaining)
-    runner_path = write_runner_script(stage_dir, args.mode)
+    runner_path = write_runner_script(stage_dir, args.mode, eos_subdir)
+
+    if args.run_local:
+        for j in remaining:
+            cmd = ["bash", str(runner_path), j["job_id"], str(j.get("record_prob", 1.0)), str(args.cpus)]
+            subprocess.run(cmd, cwd=str(stage_dir), check=True)
+        return
 
     arg_lines = [
         f"{j['job_id']} {j.get('record_prob', 1.0)} {args.cpus}"

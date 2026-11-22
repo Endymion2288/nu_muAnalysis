@@ -275,13 +275,13 @@ class TestT5SystMlT3(unittest.TestCase):
         s3_out = t5.run_s3_nested_cv_evaluation(
             mc=mc_comb, w_nom=w_comb, m_fid_sr=m_fid_comb, dev=dev_comb,
             t_sr_cr_tot=0.015, t_sr_cr_rel_err=0.10, ul90_budget=0.50, b1_b5_base_kwargs=b_kw,
-            n_outer=5, n_inner=4, n_threads=2, num_boost_round=30,
+            n_outer=5, n_inner=4, n_threads=1, num_boost_round=30,
         )
         mc_no_gcr = {k: np.concatenate([sig2[k], sig2_alt[k]]) for k in sig2}
         s3_no_gcr = t5.run_s3_nested_cv_evaluation(
             mc=mc_no_gcr, w_nom=np.ones(500), m_fid_sr=np.ones(500, dtype=bool), dev=dev_comb,
             t_sr_cr_tot=0.015, t_sr_cr_rel_err=0.10, ul90_budget=0.50, b1_b5_base_kwargs=b_kw,
-            n_outer=5, n_inner=4, n_threads=2, num_boost_round=30,
+            n_outer=5, n_inner=4, n_threads=1, num_boost_round=30,
         )
         # Verify shared MC parent (200094 eid k and 200164 eid k) landed in the EXACT same outer fold
         for eid in range(250):

@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # nuAnalysis ultra-pure strict backup timing config (Stage 219 Audit Remediation):
-#   WP_Strict: S1_t2_4.5_t1_3.5_Q150_w12_tm16 (t2 > 4.5 ns, t1 > 3.5 ns, Q2hit < 150 pC, w < 12 ns, dt < 16 ns)
+#   WP_Strict: S1_t2_3.5_t1_4.0_Q150_w10_tm16 (t2 > 3.5 ns, t1 > 4.0 ns, Q2hit < 150 pC, w < 10 ns, dt < 16 ns)
 # Zone A (pure-charge veto) OR blinded-safe strict Zone B backward-hadron timing window.
 # Use with:
 #   ./analysis --timing-calib <dir> --definitions-config config/definitions_timing.yaml --cuts-config config/cuts_timing_strict.yaml

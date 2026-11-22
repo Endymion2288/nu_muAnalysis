@@ -2169,7 +2169,21 @@ def main() -> int:
         "task34_timing_syst_prelim": task34_res["timing_syst_prelim"],
         "figures": figs,
     }
-    (args.out_dir / "t3_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    def _json_sanitize(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: _json_sanitize(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_json_sanitize(v) for v in obj]
+        if isinstance(obj, (np.floating, float)):
+            fv = float(obj)
+            return fv if math.isfinite(fv) else None
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.bool_):
+            return bool(obj)
+        return obj
+
+    (args.out_dir / "t3_summary.json").write_text(json.dumps(_json_sanitize(summary), indent=2, allow_nan=False) + "\n")
     print(f"[T3] Completed in {summary['total_wall_s']:.2f} s. Summary written to {args.out_dir / 't3_summary.json'}", flush=True)
     return 0
 

@@ -43,6 +43,32 @@ import timing_bkg_likelihood as tbl
 REPO_DIR = Path("/eos/home-x/xcheng/FASER/nu_muAnalysis")
 MANIFEST_PATH = REPO_DIR / "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json"
 EOS_BASE = "/eos/user/x/xcheng/FASER/nu_muAnalysis/ntuples/timing_stage215"
+
+_T4_FORK_CTX: dict[str, Any] = {}
+
+
+def _t4_eval_s1_task(task: tuple[Any, ...]) -> dict[str, Any]:
+    kind, payload = task
+    eval_s1 = _T4_FORK_CTX["eval_s1"]
+    pack_row = _T4_FORK_CTX["pack_row"]
+    if kind == "grid":
+        qval, qlabel, wmax, t2, t1 = payload
+        r = eval_s1(f"red30_{qlabel}", 0, wmax, t2, t1, 120.0, qval, None, True, t_max=18.0)
+        return pack_row("S1", f"red30_{qlabel}", wmax, qval, 120.0, t2, t1, 18.0, r)
+    if kind == "bench":
+        cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0, tm_v, a2h, a1h = payload
+        r = eval_s1(cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0, t_max=tm_v, allow_2hit=a2h, allow_1hit=a1h)
+        return pack_row("S1", cname, wmax, qv, rvn, t2 if a2h else tm_v, t1, tm_v, r)
+    if kind == "s2_pre":
+        q_lab_s2, t2_eff, t1_eff, q_s2 = payload
+        return {
+            "key": payload,
+            "res": eval_s1(f"s2_{q_lab_s2}", 0, 19.5, t2_eff, t1_eff, 120.0, q_s2, None, True, t_max=18.0),
+        }
+    if kind == "s2":
+        q_idx_s2, q_s2, q_lab_s2, dchi2_c, z2_c, z1_c, t2_eff, t1_eff = payload
+        return _T4_FORK_CTX["eval_s2"](q_idx_s2, q_s2, q_lab_s2, dchi2_c, z2_c, z1_c, t2_eff, t1_eff)
+    raise ValueError(f"Unknown T4 task kind: {kind}")
 OUT_DIR = REPO_DIR / "workbook/stage215_timing_t4"
 
 PERIODS = ["2022", "2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025", "2026"]
@@ -129,7 +155,12 @@ FLUKA_ERA_MC24 = set(range(210010, 210030))
 
 def write_tsv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str] | None = None) -> None:
     if not rows:
-        path.write_text("")
+        if fieldnames:
+            with path.open("w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
+                w.writeheader()
+        else:
+            path.write_text("")
         return
     if fieldnames is None:
         fieldnames = list(rows[0].keys())
@@ -903,6 +934,17 @@ def main() -> None:
     manifest = json.loads(manifest_path.read_text())
     lumi_by_period = {p["period"]: float(p["lumi_fb_inverse"]) for p in manifest["periods"]}
     lumi_total = sum(lumi_by_period.values())
+    lumi_active_by_period = {p["period"]: 0.0 for p in manifest["periods"]}
+    for rstr, rinfo in manifest.get("runs", {}).items():
+        if int(rstr) in DEAD_VETONU_RUNS or rinfo.get("dead_vetonu_hv", False) or not rinfo.get("timing_valid", True):
+            continue
+        p_name = str(rinfo.get("period", ""))
+        if p_name in lumi_active_by_period:
+            lumi_active_by_period[p_name] += float(rinfo["lumi_pb_inverse"]) * 1e-3
+    for p_name, p_val in lumi_by_period.items():
+        if lumi_active_by_period[p_name] <= 0.0:
+            lumi_active_by_period[p_name] = p_val
+    lumi_active_tot = sum(lumi_active_by_period.values())
     lumi_mc_geom = {
         "2022_2023": lumi_by_period["2022"] + lumi_by_period["2023"],
         "2024_noCaloNu": lumi_by_period["2024_preCaloNu"] + lumi_by_period["2024_postCaloNu"] + lumi_by_period["2025"] + lumi_by_period["2026"],
@@ -1506,7 +1548,7 @@ def main() -> None:
             n_acc_hits_beam1=float(n_acc_del0 + n_acc_del1),
             n_acc_denom_beam1=max(float(n_acc_den), 1.0),
             n_nc_direct_sr_zb=float(n_b1_zb),
-            nc_direct_transfer=noncoll_b1_scale,
+            nc_direct_transfer=0.0,
             kappa_acc=t_win_scale,
             sigma_ln_kappa_acc=0.30,
             rate_mode="beam1_conservative",
@@ -1714,7 +1756,7 @@ def main() -> None:
                 b4=b4_in,
                 b5=b5_in,
             ),
-            include_zero_genie=False,
+            run_zero_genie=False,
         )
 
         # FLUKA MC comparison yield
@@ -1763,9 +1805,10 @@ def main() -> None:
             "b_tot": jres["B_tot_central"], "b_err": jres["B_tot_err_sym"],
             "b_tot_ul90": jres["B_tot_UL90"], "b_tot_ul95": jres["B_tot_UL95"],
             "b_tot_cls90": jres["B_tot_CLs_UL90"],
-            "b_tot_zero_genie_ul90": jres["zero_genie"]["B_tot_UL90"],
+            "b_tot_zero_genie_ul90": jres["B_tot_zero_genie_UL90"],
             "b_tot_hith_ul90": jres_ht["B_tot_UL90"],
             "s0_sig": s0_base, "s_rec": s_rec,
+            "b1_in": b1_in,
         }
 
     # Build t4_b3_b4_fluka_and_edge.tsv comparing allQ unfiltered vs |t0_down|<2.5 Q<200 & Q<180
@@ -1854,7 +1897,7 @@ def main() -> None:
         }
 
     # Full S1 & S2 background budget scan (exact t_max = 18.0 ns, zero bin-slicing leakage!)
-    budget_rows: list[dict[str, Any]] = []
+    s1_tasks: list[tuple[Any, ...]] = []
     for qval, qlabel in [(1e9, "allQ"), (200.0, "Qlt200"), (180.0, "Qlt180"), (150.0, "Qlt150")]:
         for wmax in (10.0, 12.0, 19.5) if qval < 1e8 else S1_WMAX_GRID:
             for t2 in S1_T2_GRID:
@@ -1863,27 +1906,24 @@ def main() -> None:
                         continue
                     if wmax not in (12.0, 19.5) and not (t2 in (2.5, 3.0, 4.0) and t1 in (3.0, 3.5, 4.0)):
                         continue
-                    r = _eval_s1(f"red30_{qlabel}", 0, wmax, t2, t1, 120.0, qval, None, True, t_max=18.0)
-                    budget_rows.append(
-                        _pack_budget_row("S1", f"red30_{qlabel}", wmax, qval, 120.0, t2, t1, 18.0, r)
-                    )
+                    s1_tasks.append(("grid", (qval, qlabel, wmax, t2, t1)))
 
     # Add unfiltered no-t0 baseline & rvn115 / raw40_ext / 1-hit-only benchmarks
-    for cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0, tm_v, a2h, a1h in [
+    for bench_tup in [
         ("red30_unfiltered_not0", 0, 19.5, 2.2, 3.0, 120.0, 1e9, None, False, 22.0, True, True),
         ("raw40_ext_Qlt200", 2, 12.0, 2.5, 3.0, 120.0, 200.0, 32.0, True, 18.0, True, True),
         ("raw40_ext_Qlt180", 2, 12.0, 3.0, 3.0, 120.0, 180.0, 32.0, True, 18.0, True, True),
         ("red30_Qlt200_rvn115", 0, 12.0, 2.5, 3.0, 115.0, 200.0, None, True, 18.0, True, True),
         ("red30_1hit_only", 0, 12.0, 4.0, 3.0, 120.0, 0.0, None, True, 18.0, False, True),
         ("red30_1hit_only_t4_w10", 0, 10.0, 4.0, 4.0, 120.0, 0.0, None, True, 18.0, False, True),
+        ("red30_2hit_only_t4_Q150_w10", 0, 10.0, 4.0, 4.0, 120.0, 150.0, None, True, 18.0, True, False),
     ]:
-        r = _eval_s1(cname, cmv, wmax, t2, t1, rvn, qv, extm, rt0, t_max=tm_v, allow_2hit=a2h, allow_1hit=a1h)
-        budget_rows.append(
-            _pack_budget_row("S1", cname, wmax, qv, rvn, t2 if a2h else tm_v, t1, tm_v, r)
-        )
+        s1_tasks.append(("bench", bench_tup))
 
-    # S2 threshold scan rows (exact unclipped joint likelihood, both allQ and Q<200)
     m_g_sr = (genie_ev["region"] == REG_KIN_SR) & g_nom_mask
+    s2_pre_keys: list[tuple[str, float, float, float]] = []
+    s2_pre_seen: set[tuple[str, float, float, float]] = set()
+    s2_specs: list[tuple[int, float, str, float, float, float, float, float]] = []
     for q_idx_s2, q_s2, q_lab_s2 in [(0, 1e9, "allQ"), (1, 200.0, "Qlt200")]:
         for dchi2_c in S2_DCHI2_GRID:
             for z2_c in S2_Z2_GRID:
@@ -1892,79 +1932,117 @@ def main() -> None:
                         continue
                     t2_eff = min(S1_T2_GRID, key=lambda t: abs(t - max(1.5, 0.56 * z2_c)))
                     t1_eff = min(S1_T1_GRID, key=lambda t: abs(t - max(2.0, 0.55 * z1_c)))
-                    res_p = _eval_s1(f"s2_{q_lab_s2}", 0, 19.5, t2_eff, t1_eff, 120.0, q_s2, None, True, t_max=18.0)
-                    di, zi2, zi1 = S2_DCHI2_GRID.index(dchi2_c), S2_Z2_GRID.index(z2_c), S2_Z1_GRID.index(z1_c)
-                    obs_g_s2_2h = float(np.sum(cr_geom_s2_2hit[:, 0, di, zi2, q_idx_s2]))
-                    obs_g_s2_1h = float(np.sum(cr_geom_s2_1hit[:, 0, zi1]))
-                    gs_s2 = _s1_s2_masks(
-                        genie_ev, False, dchi2_min=dchi2_c, z2_min=z2_c, z1_mip=z1_c,
-                        z1_nonmip=max(4.0, z1_c - 1.0), q2hit_max=q_s2, t_max=18.0, require_intime_t0=True,
-                    )
-                    m_g_s2_2h = g_nom_mask & gm_all_mask & gs_s2["s2_2"]
-                    m_g_s2_1h = g_nom_mask & gm_all_mask & (gs_s2["s2_10"] | gs_s2["s2_11"])
-                    sr_gm_ratio = n_d_sr_dt / max(n_d_gm_dt, 1.0)
-                    b5_s2_in, _ = _build_b5_input(False, t2_eff, t1_eff, 19.5, q_s2, None, True, t_max=18.0)
-                    j_s2 = tbl.evaluate_joint_background(
-                        tbl.JointBkgInput(
-                            b1=tbl.B1Input(enabled=False),
-                            b2=tbl.B2Input(
-                                n_sr_1hit_prompt_0=float(np.sum(sr_1h0_red)),
-                                n_sr_1hit_prompt_1=float(np.sum(sr_1h1_red)),
-                                n_cr_1hit_prompt_0=float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0])),
-                                n_cr_1hit_prompt_1=float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 0])),
-                                n_tail0_single=float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 1 + zi1])),
-                                n_tail1_single=float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 1 + zi1])),
-                                n_tail_denom=max(float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0])), 1.0),
-                                enabled=True,
-                            ),
-                            b3_2hit=tbl.B3ChannelInput(
-                                n_cr_obs=obs_g_s2_2h, mu_cr_genie=float(np.sum(g_w[m_g_s2_2h])),
-                                mu_cr_genie_sumw2=float(np.sum(g_w[m_g_s2_2h] ** 2)),
-                                genie_rel_syst=0.15, transfer=sr_gm_ratio, sigma_ln_transfer=0.15, enabled=True,
-                            ),
-                            b3_1hit=tbl.B3ChannelInput(
-                                n_cr_obs=obs_g_s2_1h, mu_cr_genie=float(np.sum(g_w[m_g_s2_1h])),
-                                mu_cr_genie_sumw2=float(np.sum(g_w[m_g_s2_1h] ** 2)),
-                                genie_rel_syst=0.15, transfer=sr_gm_ratio, sigma_ln_transfer=0.15, enabled=True,
-                            ),
-                            b4=tbl.B4Input(
-                                n_edge_obs=float(res_p["n_edge_s1_d"]), mu_edge_genie=res_p["n_edge_s1_g"],
-                                grazing_sr_za_bound=b4_grazing_sr_bound, n_edge_denom=max(edge_za_mu, 1.0),
-                                sigma_ln_transfer=0.35, enabled=True,
-                            ),
-                            b5=b5_s2_in,
-                        )
-                    )
-                    s_rec_s2 = float(np.sum(g_w[m_g_sr & (genie_ev["genie_class"] == 1) & gs_s2["s2_zb"]]))
-                    c2 = j_s2["components"]
-                    r_s2 = {
-                        "b1": res_p["b1"], "b1_err": res_p["b1_err"], "b1_ul90": res_p["b1_ul90"],
-                        "b2": c2["B2"]["central_mle"], "b2_err": c2["B2"]["err"], "b2_ul90": c2["B2"]["UL90"],
-                        "b3": c2["B3_2hit"]["central_mle"] + c2["B3_1hit"]["central_mle"],
-                        "b3_err": math.hypot(c2["B3_2hit"]["err"], c2["B3_1hit"]["err"]),
-                        "b3_2h_ul90": c2["B3_2hit"]["UL90"], "b3_1h_ul90": c2["B3_1hit"]["UL90"],
-                        "b3_1h_hith_ul90": res_p["b3_1h_hith_ul90"],
-                        "b4": c2["B4"]["central_mle"], "b4_err": c2["B4"]["err"], "b4_ul90": c2["B4"]["UL90"],
-                        "b5": c2["B5"]["central_mle"], "b5_err": c2["B5"]["err"], "b5_ul90": c2["B5"]["UL90"],
-                        "b_tot": j_s2["B_tot_central"] + res_p["b1"],
-                        "b_err": math.hypot(j_s2["B_tot_err_sym"], res_p["b1_err"]),
-                        "b_tot_ul90": max(j_s2["B_tot_UL90"], res_p["b1_ul90"]),
-                        "b_tot_ul95": j_s2["B_tot_UL95"],
-                        "b_tot_cls90": j_s2["B_tot_CLs_UL90"],
-                        "b_tot_zero_genie_ul90": j_s2["zero_genie"]["B_tot_UL90"],
-                        "b_tot_hith_ul90": res_p["b_tot_hith_ul90"],
-                        "s0_sig": res_p["s0_sig"], "s_rec": s_rec_s2,
-                    }
-                    budget_rows.append(
-                        _pack_budget_row("S2", f"red30_{q_lab_s2}", 19.5, q_s2, 120.0, dchi2_c, z2_c, z1_c, r_s2)
-                    )
+                    pkey = (q_lab_s2, t2_eff, t1_eff, q_s2)
+                    if pkey not in s2_pre_seen:
+                        s2_pre_seen.add(pkey)
+                        s2_pre_keys.append(pkey)
+                    s2_specs.append((q_idx_s2, q_s2, q_lab_s2, dchi2_c, z2_c, z1_c, t2_eff, t1_eff))
+
+    s2_resp_cache: dict[tuple[str, float, float, float], dict[str, Any]] = {}
+
+    def _eval_s2_one(
+        q_idx_s2: int, q_s2: float, q_lab_s2: str,
+        dchi2_c: float, z2_c: float, z1_c: float, t2_eff: float, t1_eff: float,
+    ) -> dict[str, Any]:
+        res_p = s2_resp_cache[(q_lab_s2, t2_eff, t1_eff, q_s2)]
+        di, zi2, zi1 = S2_DCHI2_GRID.index(dchi2_c), S2_Z2_GRID.index(z2_c), S2_Z1_GRID.index(z1_c)
+        obs_g_s2_2h = float(np.sum(cr_geom_s2_2hit[:, 0, di, zi2, q_idx_s2]))
+        obs_g_s2_1h = float(np.sum(cr_geom_s2_1hit[:, 0, zi1]))
+        gs_s2 = _s1_s2_masks(
+            genie_ev, False, dchi2_min=dchi2_c, z2_min=z2_c, z1_mip=z1_c,
+            z1_nonmip=max(4.0, z1_c - 1.0), q2hit_max=q_s2, t_max=18.0, require_intime_t0=True,
+        )
+        m_g_s2_2h = g_nom_mask & gm_all_mask & gs_s2["s2_2"]
+        m_g_s2_1h = g_nom_mask & gm_all_mask & (gs_s2["s2_10"] | gs_s2["s2_11"])
+        sr_gm_ratio = n_d_sr_dt / max(n_d_gm_dt, 1.0)
+        b5_s2_in, _ = _build_b5_input(False, t2_eff, t1_eff, 19.5, q_s2, None, True, t_max=18.0)
+        j_s2 = tbl.evaluate_joint_background(
+            tbl.JointBkgInput(
+                b1=res_p["b1_in"],
+                b2=tbl.B2Input(
+                    n_sr_1hit_prompt_0=float(np.sum(sr_1h0_red)),
+                    n_sr_1hit_prompt_1=float(np.sum(sr_1h1_red)),
+                    n_cr_1hit_prompt_0=float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0])),
+                    n_cr_1hit_prompt_1=float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 0])),
+                    n_tail0_single=float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 1 + zi1])),
+                    n_tail1_single=float(np.sum(onehit_s2_tens[:, 0, 1, 1, :, 1 + zi1])),
+                    n_tail_denom=max(float(np.sum(onehit_s2_tens[:, 0, 1, 0, :, 0])), 1.0),
+                    enabled=True,
+                ),
+                b3_2hit=tbl.B3ChannelInput(
+                    n_cr_obs=obs_g_s2_2h, mu_cr_genie=float(np.sum(g_w[m_g_s2_2h])),
+                    mu_cr_genie_sumw2=float(np.sum(g_w[m_g_s2_2h] ** 2)),
+                    genie_rel_syst=0.15, transfer=sr_gm_ratio, sigma_ln_transfer=0.15, enabled=True,
+                ),
+                b3_1hit=tbl.B3ChannelInput(
+                    n_cr_obs=obs_g_s2_1h, mu_cr_genie=float(np.sum(g_w[m_g_s2_1h])),
+                    mu_cr_genie_sumw2=float(np.sum(g_w[m_g_s2_1h] ** 2)),
+                    genie_rel_syst=0.15, transfer=sr_gm_ratio, sigma_ln_transfer=0.15, enabled=True,
+                ),
+                b4=tbl.B4Input(
+                    n_edge_obs=float(res_p["n_edge_s1_d"]), mu_edge_genie=res_p["n_edge_s1_g"],
+                    grazing_sr_za_bound=b4_grazing_sr_bound, n_edge_denom=max(edge_za_mu, 1.0),
+                    sigma_ln_transfer=0.35, enabled=True,
+                ),
+                b5=b5_s2_in,
+            )
+        )
+        s_rec_s2 = float(np.sum(g_w[m_g_sr & (genie_ev["genie_class"] == 1) & gs_s2["s2_zb"]]))
+        c2 = j_s2["components"]
+        r_s2 = {
+            "b1": c2["B1"]["central_mle"], "b1_err": c2["B1"]["err"], "b1_ul90": c2["B1"]["UL90"],
+            "b2": c2["B2"]["central_mle"], "b2_err": c2["B2"]["err"], "b2_ul90": c2["B2"]["UL90"],
+            "b3": c2["B3_2hit"]["central_mle"] + c2["B3_1hit"]["central_mle"],
+            "b3_err": math.hypot(c2["B3_2hit"]["err"], c2["B3_1hit"]["err"]),
+            "b3_2h_ul90": c2["B3_2hit"]["UL90"], "b3_1h_ul90": c2["B3_1hit"]["UL90"],
+            "b3_1h_hith_ul90": res_p["b3_1h_hith_ul90"],
+            "b4": c2["B4"]["central_mle"], "b4_err": c2["B4"]["err"], "b4_ul90": c2["B4"]["UL90"],
+            "b5": c2["B5"]["central_mle"], "b5_err": c2["B5"]["err"], "b5_ul90": c2["B5"]["UL90"],
+            "b_tot": j_s2["B_tot_central"],
+            "b_err": j_s2["B_tot_err_sym"],
+            "b_tot_ul90": j_s2["B_tot_UL90"],
+            "b_tot_ul95": j_s2["B_tot_UL95"],
+            "b_tot_cls90": j_s2["B_tot_CLs_UL90"],
+            "b_tot_zero_genie_ul90": j_s2["B_tot_zero_genie_UL90"],
+            "b_tot_hith_ul90": res_p["b_tot_hith_ul90"],
+            "s0_sig": res_p["s0_sig"], "s_rec": s_rec_s2,
+        }
+        return _pack_budget_row("S2", f"red30_{q_lab_s2}", 19.5, q_s2, 120.0, dchi2_c, z2_c, z1_c, r_s2)
+
+    t_scan0 = time.perf_counter()
+    _T4_FORK_CTX["eval_s1"] = _eval_s1
+    _T4_FORK_CTX["pack_row"] = _pack_budget_row
+    _T4_FORK_CTX["eval_s2"] = _eval_s2_one
+    try:
+        if args.workers > 1:
+            fork_ctx = multiprocessing.get_context("fork")
+            with fork_ctx.Pool(processes=min(args.workers, max(1, len(s1_tasks) + len(s2_pre_keys)))) as pool:
+                s1_and_pre = pool.map(_t4_eval_s1_task, s1_tasks + [("s2_pre", k) for k in s2_pre_keys], chunksize=4)
+            budget_rows = s1_and_pre[:len(s1_tasks)]
+            for pre_item in s1_and_pre[len(s1_tasks):]:
+                s2_resp_cache[pre_item["key"]] = pre_item["res"]
+            with fork_ctx.Pool(processes=min(args.workers, max(1, len(s2_specs)))) as pool:
+                budget_rows.extend(pool.map(_t4_eval_s1_task, [("s2", sp) for sp in s2_specs], chunksize=4))
+        else:
+            budget_rows = [_t4_eval_s1_task(t) for t in s1_tasks]
+            for pk in s2_pre_keys:
+                pre_res = _t4_eval_s1_task(("s2_pre", pk))
+                s2_resp_cache[pre_res["key"]] = pre_res["res"]
+            budget_rows.extend(_t4_eval_s1_task(("s2", sp)) for sp in s2_specs)
+    finally:
+        _T4_FORK_CTX.clear()
+    print(f"[T4] Parallel S1+S2 budget scan ({len(budget_rows)} points, workers={args.workers}) finished in {time.perf_counter() - t_scan0:.2f}s", flush=True)
     write_tsv(out_dir / "t4_background_budget_scan.tsv", budget_rows)
 
     # Zero-Added-Muon-Background Pareto Frontier (gating strictly on B_tot_UL90, never clipped central!)
-    frontier_0p10 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=0.10)
-    frontier_0p50 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=0.50)
-    frontier_1p00 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=1.00)
-    write_tsv(out_dir / "t4_zero_muon_frontier.tsv", frontier_0p10["pareto_frontier"])
+    frontier_0p10 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=0.10, s_key="S_rec")
+    frontier_0p50 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=0.50, s_key="S_rec")
+    frontier_1p00 = tbl.select_zero_muon_frontier(budget_rows, ul90_budget=1.00, s_key="S_rec")
+    write_tsv(
+        out_dir / "t4_zero_muon_frontier.tsv",
+        frontier_0p10["pareto_frontier"],
+        fieldnames=list(budget_rows[0].keys()) if budget_rows else None,
+    )
 
     # =========================================================================
     # 8. Period-by-Period Background Stability Audit (2022-2026)
@@ -1978,7 +2056,7 @@ def main() -> None:
 
     for pi, p in enumerate(PERIODS):
         pd = data_pers.get(p, {})
-        lumi = lumi_by_period[p]
+        lumi = lumi_active_by_period[p]
         n_sr_p = float(pd.get("n_sr_prompt_2hit_dt1p0", 0))
         n_gm_p = float(pd.get("n_geom_prompt_2hit_dt1p0", 0))
         if p in ("2025", "2026"):
@@ -2031,6 +2109,7 @@ def main() -> None:
         "n_data_blinded_sr_zoneb": int(tot_data_blinded),
         "n_cr_geom_all": int(tot_data_geom),
         "lumi_total_fb": round(lumi_total, 4),
+        "lumi_active_fb": round(lumi_active_tot, 4),
         "load_time_s": round(load_s, 2),
         "total_wall_s": round(time.perf_counter() - t_start, 2),
         "b1_odds_ratio_kappa": {
@@ -2058,7 +2137,21 @@ def main() -> None:
             for (tneg, r0, e0, r1, e1) in r_neg_list
         ],
     }
-    (out_dir / "t4_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    def _json_sanitize(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: _json_sanitize(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_json_sanitize(v) for v in obj]
+        if isinstance(obj, (np.floating, float)):
+            fv = float(obj)
+            return fv if math.isfinite(fv) else None
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.bool_):
+            return bool(obj)
+        return obj
+
+    (out_dir / "t4_summary.json").write_text(json.dumps(_json_sanitize(summary), indent=2, allow_nan=False) + "\n")
 
     # =========================================================================
     # 9. Generate 6 Diagnostic Plots in workbook/stage215_timing_t4/

@@ -59,7 +59,7 @@ from timing_blinding_guard import GUARD_VERSION
 
 def verify_yaml_contracts() -> None:
     """Static verification of AUDIT-001, AUDIT-006, and P2 YAML contracts."""
-    for fname in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml"):
+    for fname in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml", "cuts_timing_zero_muon.yaml"):
         cfg = yaml.safe_load((CONFIG_DIR / fname).read_text())
         hists = cfg["Cuts"]["Sanity cut to remove events with missing aux data"]["histograms"]
         by_name = {h["name"]: h for h in hists}
@@ -70,7 +70,7 @@ def verify_yaml_contracts() -> None:
         for hname in ("VetoNu0_dt_preVetoNu", "VetoNu1_dt_preVetoNu"):
             assert by_name[hname].get("data_type") == "ASIMOV", f"{fname}: {hname} must be ASIMOV"
 
-    for fname in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml", "cuts_timing_s2.yaml"):
+    for fname in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml", "cuts_timing_s2.yaml", "cuts_timing_zero_muon.yaml"):
         cfg = yaml.safe_load((CONFIG_DIR / fname).read_text())
         ps_expr = cfg["Cuts"]["Preshower Charge > 2.5 pC"]["expression"]
         assert "Preshower0_charge_eff" in ps_expr and "Preshower1_charge_eff" in ps_expr, (
@@ -590,7 +590,7 @@ def run_e2e_tests() -> None:
         _write_synthetic_root(aug_in / "data.root", open_16023 + masked_16023)
         _write_synthetic_aux(aug_aux / "aux.root", open_16023 + masked_16023)
 
-        for cuts_name in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml", "cuts_timing_s2.yaml"):
+        for cuts_name in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml", "cuts_timing_s2.yaml", "cuts_timing_zero_muon.yaml"):
             out_base = tmp / f"out_base_{cuts_name}.root"
             out_aug = tmp / f"out_aug_{cuts_name}.root"
             p_base = _run_analysis(
@@ -719,8 +719,8 @@ def run_e2e_tests() -> None:
             _make_event_dict(run=200094, eventID=1, vn0_raw=5.0, vn1_raw=5.0, vn0_red=5.0, vn1_red=5.0, vn0_st=1, vn1_st=1),
             # Delayed 2-hit Zone B MC signal (dt=(5.5, 5.5) -> rescued by S1!)
             _make_event_dict(run=200094, eventID=2, vn0_raw=80.0, vn1_raw=80.0, vn0_red=80.0, vn1_red=80.0, vn0_st=0, vn1_st=0, vn0_dt=5.5, vn1_dt=5.5),
-            # Delayed 1-hit Zone B MC signal (VN1 dt=4.5 -> rescued by S1!)
-            _make_event_dict(run=200094, eventID=3, vn0_raw=5.0, vn1_raw=70.0, vn0_red=5.0, vn1_red=70.0, vn0_st=1, vn1_st=0, vn0_dt=0.0, vn1_dt=4.5),
+            # Delayed 1-hit Zone B MC signal (VN1 dt=5.5 -> safely above t1>4.0 threshold in WP_Primary!)
+            _make_event_dict(run=200094, eventID=3, vn0_raw=5.0, vn1_raw=70.0, vn0_red=5.0, vn1_red=70.0, vn0_st=1, vn1_st=0, vn0_dt=0.0, vn1_dt=5.5),
             # Delayed 2-hit with GFIT_FAILED (status=16) -> MUST NOT be rescued (strict timing status)!
             _make_event_dict(run=200094, eventID=4, vn0_raw=80.0, vn1_raw=80.0, vn0_red=80.0, vn1_red=80.0, vn0_st=16, vn1_st=0, vn0_dt=5.5, vn1_dt=5.5),
             # Delayed 2-hit with nonfinite raw_charge=NaN -> VetoNu_qraw_max=NaN -> MUST FAIL S1!

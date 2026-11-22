@@ -279,8 +279,8 @@ def write_worker_bundle(stage_dir: Path, mode: str, manifest_path: Path, jobs: l
     return bundle_path
 
 
-def write_runner_script(stage_dir: Path, mode: str) -> Path:
-    out_url_dir = f"{EOS_HOME_XRD_PREFIX}/ntuples/timing_stage217/{mode}"
+def write_runner_script(stage_dir: Path, mode: str, eos_subdir: str) -> Path:
+    out_url_dir = f"{EOS_HOME_XRD_PREFIX}/{eos_subdir}/{mode}"
     if mode == "data":
         cmd_block = """task_ids="${arg2//+/,}"
 /usr/bin/time -v ./t6_scanner \\
@@ -333,9 +333,10 @@ echo "[DONE] ${{job_id}} -> ${{dest_url}}"
 
 def run_one_mode(mode: str, args: argparse.Namespace) -> None:
     manifest_path = Path(args.manifest)
-    stage_dir = AFS_CONDOR_BASE / mode
+    eos_subdir = args.eos_subdir.strip("/")
+    stage_dir = Path(args.condor_base) / mode
     logs_dir = stage_dir / "logs"
-    eos_out_dir = REPO_DIR / "ntuples/timing_stage217" / mode
+    eos_out_dir = REPO_DIR / eos_subdir / mode
     logs_dir.mkdir(parents=True, exist_ok=True)
     eos_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -355,7 +356,7 @@ def run_one_mode(mode: str, args: argparse.Namespace) -> None:
 
     xrd_present: set[str] = set()
     res_ls = subprocess.run(
-        ["xrdfs", "eoshome-x.cern.ch", "ls", f"/eos/user/x/xcheng/FASER/nu_muAnalysis/ntuples/timing_stage217/{mode}"],
+        ["xrdfs", "eoshome-x.cern.ch", "ls", f"/eos/user/x/xcheng/FASER/nu_muAnalysis/{eos_subdir}/{mode}"],
         capture_output=True, text=True,
     )
     if res_ls.returncode == 0:
@@ -365,7 +366,7 @@ def run_one_mode(mode: str, args: argparse.Namespace) -> None:
         (
             j["job_id"],
             str(eos_out_dir / f"{j['job_id']}.root"),
-            f"{EOS_HOME_XRD_PREFIX}/ntuples/timing_stage217/{mode}/{j['job_id']}.root",
+            f"{EOS_HOME_XRD_PREFIX}/{eos_subdir}/{mode}/{j['job_id']}.root",
             j["job_id"] in xrd_present,
         )
         for j in jobs
@@ -387,7 +388,7 @@ def run_one_mode(mode: str, args: argparse.Namespace) -> None:
         return
 
     bundle_path = write_worker_bundle(stage_dir, mode, manifest_path, remaining)
-    runner_path = write_runner_script(stage_dir, mode)
+    runner_path = write_runner_script(stage_dir, mode, eos_subdir)
 
     if args.run_local_remaining:
         n_procs = args.local_workers if args.local_workers > 0 else max(1, min(len(remaining), 28 // max(1, args.cpus)))
@@ -468,6 +469,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=28)
     parser.add_argument("--local-workers", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--condor-base", default=str(AFS_CONDOR_BASE))
+    parser.add_argument("--eos-subdir", default="ntuples/timing_stage217")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--status-only", action="store_true")
     parser.add_argument("--run-local-remaining", action="store_true")

@@ -48,14 +48,14 @@ def build_t3_jobs(manifest_path: Path, files_per_job: int = 20) -> list[dict[str
     return jobs
 
 
-def check_valid_root_output(args_tuple: tuple[str, str, bool]) -> tuple[str, bool]:
-    job_id, fpath, use_xrd = args_tuple
+def check_valid_root_output(args_tuple: tuple[str, str, str, bool]) -> tuple[str, bool]:
+    job_id, fpath, xrd_url, use_xrd = args_tuple
     p = Path(fpath)
     target = fpath
     if not (p.exists() and p.stat().st_size >= 2048):
         if not use_xrd:
             return job_id, False
-        target = f"{EOS_HOME_XRD_PREFIX}/ntuples/timing_stage214/runs/{job_id}.root"
+        target = xrd_url
     for attempt in range(3):
         try:
             import uproot
@@ -69,7 +69,7 @@ def check_valid_root_output(args_tuple: tuple[str, str, bool]) -> tuple[str, boo
     return job_id, False
 
 
-def write_worker_bundle(stage_dir: Path, jobs: list[dict[str, Any]], calypso_lib_dir: Path) -> Path:
+def write_worker_bundle(stage_dir: Path, jobs: list[dict[str, Any]], calypso_lib_dir: Path, binary_path: Path) -> Path:
     list_dir = stage_dir / "file_lists"
     list_dir.mkdir(parents=True, exist_ok=True)
     for j in jobs:
@@ -77,7 +77,7 @@ def write_worker_bundle(stage_dir: Path, jobs: list[dict[str, Any]], calypso_lib
 
     bundle_path = stage_dir / "bundle.tar.gz"
     with tarfile.open(bundle_path, "w:gz") as tar:
-        tar.add(REPO_DIR / "build_t3/t3_genie_hits_scanner", arcname="t3_genie_hits_scanner")
+        tar.add(binary_path, arcname="t3_genie_hits_scanner")
         tar.add(REPO_DIR / "setup_env.sh", arcname="setup_env.sh")
         tar.add(list_dir, arcname="file_lists")
 
@@ -105,8 +105,8 @@ def write_worker_bundle(stage_dir: Path, jobs: list[dict[str, Any]], calypso_lib
     return bundle_path
 
 
-def write_runner_script(stage_dir: Path) -> Path:
-    out_url_dir = f"{EOS_HOME_XRD_PREFIX}/ntuples/timing_stage214/runs"
+def write_runner_script(stage_dir: Path, eos_subdir: str) -> Path:
+    out_url_dir = f"{EOS_HOME_XRD_PREFIX}/{eos_subdir}"
     script = f"""#!/usr/bin/env bash
 set -eo pipefail
 job_id="$1"
@@ -146,12 +146,17 @@ def main() -> None:
     parser.add_argument("--memory-mb", type=int, default=2500)
     parser.add_argument("--flavour", default="microcentury")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--condor-base", default=str(AFS_CONDOR_BASE))
+    parser.add_argument("--eos-subdir", default="ntuples/timing_stage214/runs")
+    parser.add_argument("--binary", default="")
+    parser.add_argument("--run-local", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    stage_dir = AFS_CONDOR_BASE
+    eos_subdir = args.eos_subdir.strip("/")
+    stage_dir = Path(args.condor_base)
     logs_dir = stage_dir / "logs"
-    eos_out_dir = REPO_DIR / "ntuples/timing_stage214/runs"
+    eos_out_dir = REPO_DIR / eos_subdir
     logs_dir.mkdir(parents=True, exist_ok=True)
     eos_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -166,13 +171,21 @@ def main() -> None:
 
     xrd_present: set[str] = set()
     res_ls = subprocess.run(
-        ["xrdfs", "eoshome-x.cern.ch", "ls", "/eos/user/x/xcheng/FASER/nu_muAnalysis/ntuples/timing_stage214/runs"],
+        ["xrdfs", "eoshome-x.cern.ch", "ls", f"/eos/user/x/xcheng/FASER/nu_muAnalysis/{eos_subdir}"],
         capture_output=True, text=True,
     )
     if res_ls.returncode == 0:
         xrd_present = {Path(line.strip()).stem for line in res_ls.stdout.splitlines() if line.strip().endswith(".root")}
 
-    check_items = [(j["job_id"], str(eos_out_dir / f"{j['job_id']}.root"), j["job_id"] in xrd_present) for j in jobs]
+    check_items = [
+        (
+            j["job_id"],
+            str(eos_out_dir / f"{j['job_id']}.root"),
+            f"{EOS_HOME_XRD_PREFIX}/{eos_subdir}/{j['job_id']}.root",
+            j["job_id"] in xrd_present,
+        )
+        for j in jobs
+    ]
     valid_map: dict[str, bool] = {}
     with concurrent.futures.ProcessPoolExecutor(max_workers=28) as ex:
         for jid, ok in ex.map(check_valid_root_output, check_items, chunksize=4):
@@ -193,9 +206,21 @@ def main() -> None:
     if not calypso_lib.exists() or not (calypso_lib / "libScintSimEventTPCnv.so").exists():
         raise RuntimeError(f"Invalid --calypso-lib-dir / FASER_CALYPSO_RUN lib dir: {calypso_lib}")
 
-    bundle_path = write_worker_bundle(stage_dir, remaining, calypso_lib)
-    runner_path = write_runner_script(stage_dir)
+    if args.binary:
+        binary_path = Path(args.binary)
+    elif (REPO_DIR / "build/t3_genie_hits_scanner").exists():
+        binary_path = REPO_DIR / "build/t3_genie_hits_scanner"
+    else:
+        binary_path = REPO_DIR / "build_t3/t3_genie_hits_scanner"
+
+    bundle_path = write_worker_bundle(stage_dir, remaining, calypso_lib, binary_path)
+    runner_path = write_runner_script(stage_dir, eos_subdir)
     print(f"[T3 submit] Bundle size: {bundle_path.stat().st_size / (1024.0 * 1024.0):.2f} MB")
+
+    if args.run_local:
+        for j in remaining:
+            subprocess.run(["bash", str(runner_path), j["job_id"]], cwd=str(stage_dir), check=True)
+        return
 
     args_file = stage_dir / "pending_jobs.args"
     args_file.write_text("\n".join(j["job_id"] for j in remaining) + "\n")

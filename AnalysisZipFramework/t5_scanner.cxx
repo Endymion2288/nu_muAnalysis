@@ -2839,6 +2839,9 @@ int main(int argc, char* argv[]) {
              " files in ", auxLoadS, " s");
     }
     const bool hasAux = !auxRows.empty();
+    std::unordered_set<uint32_t> auxRunsPresent;
+    auxRunsPresent.reserve(512);
+    for (const auto& ar : auxRows) auxRunsPresent.insert(ar.run);
     std::atomic<uint64_t> nMissingAux{0};
     std::mutex missingAuxMtx;
     std::string firstMissingAuxMsg;
@@ -3135,9 +3138,13 @@ int main(int argc, char* argv[]) {
                 const double u1 = (downB.valid && evt.channels[iVN1].valid) ? (evt.channels[iVN1].tCalNs - downB.t0Ns) : kNaN;
 
                 // Resolve unified #12 reduced-charge state machine (ALL eras 2022-2026, Aux & Native) BEFORE blinding
-                const bool useAuxForGroup = !isMC && !grp.sig.hasReducedCharge && hasAux;
+                const bool useAuxForGroup = !isMC && hasAux &&
+                    (!grp.sig.hasReducedCharge ||
+                     auxRunsPresent.count(static_cast<uint32_t>(run)) > 0 ||
+                     run >= 18500);
+                const bool evtHasRedQ = grp.sig.hasReducedCharge || useAuxForGroup;
                 UnifiedRcInput rcIn0;
-                rcIn0.useReducedCharge = effectiveHasRedQ;
+                rcIn0.useReducedCharge = evtHasRedQ;
                 rcIn0.isAuxSource = useAuxForGroup;
                 rcIn0.isMC = isMC;
                 rcIn0.longTracks = longTracks;
@@ -3195,6 +3202,12 @@ int main(int argc, char* argv[]) {
 
                 const UnifiedRcEval eval0 = evaluateReducedChargeLayer(rcIn0);
                 const UnifiedRcEval eval1 = evaluateReducedChargeLayer(rcIn1);
+                const float recQ0Red = (eval0.valid && rcIn0.qRedIn < 0.0f)
+                    ? ((std::abs(rcIn0.qRedIn + 1.0f) < 1e-6f) ? -1.0001f : rcIn0.qRedIn)
+                    : eval0.effectiveRedQ;
+                const float recQ1Red = (eval1.valid && rcIn1.qRedIn < 0.0f)
+                    ? ((std::abs(rcIn1.qRedIn + 1.0f) < 1e-6f) ? -1.0001f : rcIn1.qRedIn)
+                    : eval1.effectiveRedQ;
                 ScannerEventAux auxCal = aux;
                 auxCal.vetoNu0ReducedCharge = eval0.effectiveRedQ;
                 auxCal.vetoNu1ReducedCharge = eval1.effectiveRedQ;
@@ -3427,8 +3440,8 @@ int main(int argc, char* argv[]) {
                         rec.theta_mrad = static_cast<float>(theta);
                         rec.q0_raw = static_cast<float>(raw[iVN0].rawCharge);
                         rec.q1_raw = static_cast<float>(raw[iVN1].rawCharge);
-                        rec.q0_red = auxCal.vetoNu0ReducedCharge;
-                        rec.q1_red = auxCal.vetoNu1ReducedCharge;
+                        rec.q0_red = recQ0Red;
+                        rec.q1_red = recQ1Red;
                         rec.dt0 = static_cast<float>(dt0);
                         rec.dt1 = static_cast<float>(dt1);
                         rec.sig_dt0 = static_cast<float>(sig0);
@@ -3544,8 +3557,8 @@ int main(int argc, char* argv[]) {
                 rec.ps1_q = ps1Eff;
                 rec.q0_raw = static_cast<float>(raw[iVN0].rawCharge);
                 rec.q1_raw = static_cast<float>(raw[iVN1].rawCharge);
-                rec.q0_red = auxCal.vetoNu0ReducedCharge;
-                rec.q1_red = auxCal.vetoNu1ReducedCharge;
+                rec.q0_red = recQ0Red;
+                rec.q1_red = recQ1Red;
                 rec.w0 = static_cast<float>(raw[iVN0].width);
                 rec.w1 = static_cast<float>(raw[iVN1].width);
                 rec.dt0 = static_cast<float>(dt0);

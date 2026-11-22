@@ -1865,6 +1865,9 @@ int main(int argc, char* argv[]) {
              " files in ", auxLoadS, " s");
     }
     const bool hasAux = !auxRows.empty();
+    std::unordered_set<uint32_t> auxRunsPresent;
+    auxRunsPresent.reserve(512);
+    for (const auto& ar : auxRows) auxRunsPresent.insert(ar.run);
     std::atomic<uint64_t> nMissingAux{0};
     std::mutex missingAuxMtx;
     std::string firstMissingAuxMsg;
@@ -2308,9 +2311,13 @@ int main(int argc, char* argv[]) {
                 if (region == 0) return;
 
                 // Resolve unified #12 reduced-charge state machine (ALL eras 2022-2026, Aux & Native) BEFORE blinding
-                const bool useAuxForGroup = !isMC && !sig.hasReducedCharge && hasAux;
+                const bool useAuxForGroup = !isMC && hasAux &&
+                    (!sig.hasReducedCharge ||
+                     auxRunsPresent.count(static_cast<uint32_t>(run)) > 0 ||
+                     run >= 18500);
+                const bool evtHasRedQ = sig.hasReducedCharge || useAuxForGroup;
                 UnifiedRcInput rcIn0;
-                rcIn0.useReducedCharge = effectiveHasRedQ;
+                rcIn0.useReducedCharge = evtHasRedQ;
                 rcIn0.isAuxSource = useAuxForGroup;
                 rcIn0.isMC = isMC;
                 rcIn0.longTracks = tk.nTracks;
@@ -2476,24 +2483,24 @@ int main(int argc, char* argv[]) {
 
                 const double qMaxVn = (std::isfinite(raw[iVN0].rawCharge) && std::isfinite(raw[iVN1].rawCharge))
                     ? std::max(raw[iVN0].rawCharge, raw[iVN1].rawCharge) : kNaN;
-                auto waveOk16 = [&](int idx, double dtVal) -> bool {
+                auto waveOk10 = [&](int idx, double dtVal) -> bool {
                     return evt.channels[idx].valid && std::isfinite(dtVal) &&
-                           std::isfinite(raw[idx].width) && raw[idx].width > 1.5 && raw[idx].width < 16.0;
+                           std::isfinite(raw[idx].width) && raw[idx].width > 1.5 && raw[idx].width < 10.0;
                 };
 
                 auto passWpPrimary = [&](bool downOkFlag, double dt0Val, double dt1Val) -> bool {
                     if (zoneAEra) return true;
                     if (!downOkFlag) return false;
-                    const bool actWaveOk = (za0Era || waveOk16(iVN0, dt0Val)) && (za1Era || waveOk16(iVN1, dt1Val));
+                    const bool actWaveOk = (za0Era || waveOk10(iVN0, dt0Val)) && (za1Era || waveOk10(iVN1, dt1Val));
                     if (!actWaveOk) return false;
                     const int nAct = (za0Era ? 0 : 1) + (za1Era ? 0 : 1);
                     if (nAct == 2) {
                         return std::isfinite(qMaxVn) && (qMaxVn < 180.0) &&
-                               (dt0Val > 4.0 && dt0Val < 18.0) && (dt1Val > 4.0 && dt1Val < 18.0);
+                               (dt0Val > 3.5 && dt0Val < 18.0) && (dt1Val > 3.5 && dt1Val < 18.0);
                     }
                     if (nAct == 1) {
                         const double dtAct = (!za0Era) ? dt0Val : dt1Val;
-                        return (dtAct > 3.0 && dtAct < 18.0);
+                        return (dtAct > 4.0 && dtAct < 18.0);
                     }
                     return false;
                 };

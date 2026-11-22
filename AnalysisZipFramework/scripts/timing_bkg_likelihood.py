@@ -661,7 +661,13 @@ def _single_product_stratum_deviance(
     if a_coeff <= 0.0:
         return 0.0 if m_target <= 0.0 else 1e30
     if m_target <= 0.0:
-        return _min_pois_gauss_bg(n0, 0.0, mu0, sig0) + _min_pois_gauss_bg(n1, 0.0, mu1, sig1)
+        d_zero0 = _min_pois_gauss_bg(n0, 0.0, mu0, sig0) + _min_pois_gauss_bg(
+            n1, max(0.0, n1 - mu1), mu1, sig1
+        )
+        d_zero1 = _min_pois_gauss_bg(
+            n0, max(0.0, n0 - mu0), mu0, sig0
+        ) + _min_pois_gauss_bg(n1, 0.0, mu1, sig1)
+        return min(d_zero0, d_zero1)
 
     p_prod = m_target / a_coeff  # required lam0 * lam1
     if mu0 <= 0.0 and mu1 <= 0.0:
@@ -749,33 +755,80 @@ class _ProductChannelModel:
             if self.B_hat > 0.0
             else (self.cr_ratio[self.best_empty_idx] if self.best_empty_idx >= 0 else 0.0)
         )
+        self.f0_tot = sum(self.f0_per_s)
+        if self.active_indices:
+            by_a = sorted(self.active_indices, key=lambda i: self.a[i], reverse=True)
+            by_pop = sorted(
+                self.active_indices,
+                key=lambda i: self.a[i] * (self.n0[i] + self.n1[i] + 1.0),
+                reverse=True,
+            )
+            self.cand_idx = tuple(sorted(set(by_a[:6]) | set(by_pop[:6])))
+        else:
+            self.cand_idx = ()
+        self.pop_idx = [i for i in self.active_indices if self.n0[i] > 0.0 and self.n1[i] > 0.0]
+        self.pop_v_weights = [
+            (self.a[i] ** 2) * (self.n0[i] * self.n1[i] * (self.n0[i] + self.n1[i]))
+            for i in self.pop_idx
+        ]
+        self.pop_v_sum = sum(self.pop_v_weights)
+        if self.pop_idx and self.pop_v_sum > 0.0:
+            self.pop_fracs = [w / self.pop_v_sum for w in self.pop_v_weights]
+            self.pop_neff = sum(
+                self.pop_fracs[j] * min(self.n0[i], self.n1[i]) for j, i in enumerate(self.pop_idx)
+            )
+            self.pop_all_zero_mu = all(
+                self.mu0[i] <= 0.0 and self.mu1[i] <= 0.0 for i in self.pop_idx
+            )
+            if self.pop_all_zero_mu:
+                self._pop_a = np.array([self.a[i] for i in self.pop_idx], dtype=np.float64)
+                self._pop_n0 = np.array([self.n0[i] for i in self.pop_idx], dtype=np.float64)
+                self._pop_n1 = np.array([self.n1[i] for i in self.pop_idx], dtype=np.float64)
+                self._pop_m_hat = np.array([self.m_hat[i] for i in self.pop_idx], dtype=np.float64)
+                self._pop_f0 = np.array([self.f0_per_s[i] for i in self.pop_idx], dtype=np.float64)
+                self._pop_frac = np.array(self.pop_fracs, dtype=np.float64)
+                self._pop_diff = self._pop_n0 - self._pop_n1
+        else:
+            self.pop_fracs = []
+            self.pop_neff = 0.0
+            self.pop_all_zero_mu = False
+
+    def _pop_smooth_total_deviance(self, scale_delta: float) -> float:
+        if self.pop_all_zero_mu:
+            m_vec = self._pop_m_hat + scale_delta * self._pop_frac
+            p_vec = m_vec / self._pop_a
+            rad = np.sqrt(self._pop_diff * self._pop_diff + 4.0 * p_vec)
+            l0 = 0.5 * (self._pop_diff + rad)
+            l1 = 0.5 * (-self._pop_diff + rad)
+            d0 = np.maximum(0.0, 2.0 * (l0 - self._pop_n0 - self._pop_n0 * np.log(np.maximum(l0, 1e-300) / self._pop_n0)))
+            d1 = np.maximum(0.0, 2.0 * (l1 - self._pop_n1 - self._pop_n1 * np.log(np.maximum(l1, 1e-300) / self._pop_n1)))
+            d_vec = np.where(m_vec > 0.0, d0 + d1, self._pop_f0)
+            return self.f0_tot + float(np.sum(d_vec - self._pop_f0))
+        tot_d = self.f0_tot
+        for j, i in enumerate(self.pop_idx):
+            d_i = _single_product_stratum_deviance(
+                self.m_hat[i] + scale_delta * self.pop_fracs[j], self.a[i],
+                self.n0[i], self.n1[i],
+                self.mu0[i], self.sig0[i], self.mu1[i], self.sig1[i],
+            )
+            tot_d += d_i - self.f0_per_s[i]
+        return tot_d
 
     def _sum_deviance_for_M(self, M_target: float) -> tuple[float, float]:
         """Return (total deviance, effective count n_eff) for sum_s m_s = M_target >= 0."""
         if not self.active_indices:
             return (0.0 if M_target <= 0.0 else 1e30), 0.0
         if M_target <= self.M_hat:
-            return sum(self.f0_per_s), self._n_eff_at_mle()
+            return self.f0_tot, self._n_eff_at_mle()
 
         delta = M_target - self.M_hat
-        f0_tot = sum(self.f0_per_s)
+        f0_tot = self.f0_tot
 
         # Candidate 1: Put all excess delta into the single stratum with smallest marginal cost
         # (EXACT for concave empty cells where vertices dominate!).
         best_dev = 1e30
         best_neff = 0.0
-        # Check top-6 strata by a_s and by populated variance to stay O(1) even with 100 strata
-        cand_idx = set()
-        by_a = sorted(self.active_indices, key=lambda i: self.a[i], reverse=True)
-        cand_idx.update(by_a[:6])
-        by_pop = sorted(
-            self.active_indices,
-            key=lambda i: self.a[i] * (self.n0[i] + self.n1[i] + 1.0),
-            reverse=True,
-        )
-        cand_idx.update(by_pop[:6])
-
-        for idx in cand_idx:
+        for idx in self.cand_idx:
             d_i = _single_product_stratum_deviance(
                 self.m_hat[idx] + delta, self.a[idx],
                 self.n0[idx], self.n1[idx],
@@ -787,66 +840,32 @@ class _ProductChannelModel:
                 best_neff = min(self.n0[idx], self.n1[idx])
 
         # Candidate 2: Smooth variance-weighted split across populated strata (optimal when convex!)
-        pop_idx = [i for i in self.active_indices if self.n0[i] > 0.0 and self.n1[i] > 0.0]
-        if len(pop_idx) >= 2:
-            # First-order variance weight of m_s = a_s * l0 * l1 is a_s^2 * (n0^2 * n1 + n1^2 * n0)
-            v_weights = [
-                (self.a[i] ** 2) * (self.n0[i] * self.n1[i] * (self.n0[i] + self.n1[i]))
-                for i in pop_idx
-            ]
-            v_sum = sum(v_weights)
-            if v_sum > 0.0:
-                tot_d = f0_tot
-                neff_num = 0.0
-                for j, i in enumerate(pop_idx):
-                    frac = v_weights[j] / v_sum
-                    d_i = _single_product_stratum_deviance(
-                        self.m_hat[i] + delta * frac, self.a[i],
-                        self.n0[i], self.n1[i],
-                        self.mu0[i], self.sig0[i], self.mu1[i], self.sig1[i],
-                    )
-                    tot_d += d_i - self.f0_per_s[i]
-                    neff_num += frac * min(self.n0[i], self.n1[i])
-                if tot_d < best_dev:
-                    best_dev = tot_d
-                    best_neff = neff_num
+        if len(self.pop_idx) >= 2 and self.pop_v_sum > 0.0:
+            tot_d = self._pop_smooth_total_deviance(delta)
+            if tot_d < best_dev:
+                best_dev = tot_d
+                best_neff = self.pop_neff
 
         # Candidate 3: For 2..8 active strata with mixed populated/empty, test 1D trade-off
         # between populated smooth split and best empty vertex.
-        if pop_idx and self.best_empty_idx >= 0 and self.best_empty_idx not in pop_idx:
-            v_weights = [
-                (self.a[i] ** 2) * (self.n0[i] * self.n1[i] * (self.n0[i] + self.n1[i]))
-                for i in pop_idx
-            ]
-            v_sum = sum(v_weights)
-            if v_sum > 0.0:
-                def mix_obj(rho: float) -> float:
-                    d_emp = _single_product_stratum_deviance(
-                        self.m_hat[self.best_empty_idx] + delta * rho,
-                        self.a[self.best_empty_idx],
-                        self.n0[self.best_empty_idx], self.n1[self.best_empty_idx],
-                        self.mu0[self.best_empty_idx], self.sig0[self.best_empty_idx],
-                        self.mu1[self.best_empty_idx], self.sig1[self.best_empty_idx],
-                    )
-                    tot_m = f0_tot - self.f0_per_s[self.best_empty_idx] + d_emp
-                    for j, i in enumerate(pop_idx):
-                        frac = (1.0 - rho) * v_weights[j] / v_sum
-                        d_i = _single_product_stratum_deviance(
-                            self.m_hat[i] + delta * frac, self.a[i],
-                            self.n0[i], self.n1[i],
-                            self.mu0[i], self.sig0[i], self.mu1[i], self.sig1[i],
-                        )
-                        tot_m += d_i - self.f0_per_s[i]
-                    return tot_m
+        if self.pop_idx and self.best_empty_idx >= 0 and self.best_empty_idx not in self.pop_idx and self.pop_v_sum > 0.0:
+            be = self.best_empty_idx
+            a_be, n0_be, n1_be = self.a[be], self.n0[be], self.n1[be]
+            m_be, mu0_be, s0_be, mu1_be, s1_be, f0_be = (
+                self.m_hat[be], self.mu0[be], self.sig0[be], self.mu1[be], self.sig1[be], self.f0_per_s[be]
+            )
 
-                res_m = optimize.minimize_scalar(mix_obj, bounds=(0.0, 1.0), method="bounded", options={"xatol": 1e-3})
-                if float(res_m.fun) < best_dev:
-                    best_dev = float(res_m.fun)
-                    rho_opt = float(res_m.x)
-                    pop_neff = sum((v_weights[j] / v_sum) * min(self.n0[i], self.n1[i]) for j, i in enumerate(pop_idx))
-                    best_neff = (1.0 - rho_opt) * pop_neff + rho_opt * min(
-                        self.n0[self.best_empty_idx], self.n1[self.best_empty_idx]
-                    )
+            def mix_obj(rho: float) -> float:
+                d_emp = _single_product_stratum_deviance(
+                    m_be + delta * rho, a_be, n0_be, n1_be, mu0_be, s0_be, mu1_be, s1_be
+                )
+                return self._pop_smooth_total_deviance(delta * (1.0 - rho)) - f0_be + d_emp
+
+            res_m = optimize.minimize_scalar(mix_obj, bounds=(0.0, 1.0), method="bounded", options={"xatol": 1e-3})
+            if float(res_m.fun) < best_dev:
+                best_dev = float(res_m.fun)
+                rho_opt = float(res_m.x)
+                best_neff = (1.0 - rho_opt) * self.pop_neff + rho_opt * min(n0_be, n1_be)
 
         return best_dev, best_neff
 
@@ -1024,6 +1043,8 @@ class _B5Model:
         sig_use = self.sig_za if sig_za_override is None else max(0.0, sig_za_override)
         neff = 0.0 if self.n_acc <= 0.0 else min(self.n_za, self.n_acc)
         if B_acc <= 0.0:
+            if self.n_acc <= 0.0:
+                return _min_pois_gauss_bg(self.n_za, max(0.0, self.n_za - mu_use), mu_use, sig_use), neff
             return _min_pois_gauss_bg(self.n_za, 0.0, mu_use, sig_use), neff
 
         kappa0 = max(self.b5.kappa_acc, 1e-12)
@@ -1059,6 +1080,7 @@ class _B5Model:
         unconditional: bool = False,
         mu_za_shift: float = 0.0,
         sig_za_override: float | None = None,
+        cl: float = 0.90,
     ) -> tuple[float, float]:
         if not self.enabled:
             return (0.0 if B <= 0.0 else 1e30), 0.0
@@ -1071,18 +1093,52 @@ class _B5Model:
             dev, neff = self._acc_deviance_unshifted(B_f, mu_za_shift, sig_za_override)
             return max(0.0, dev - f0), neff
 
-        # Combine B_acc + B_dir = B_f via 1D infimal convolution
-        def comb_obj(b_dir: float) -> float:
-            d_acc, _ = self._acc_deviance_unshifted(B_f - b_dir, mu_za_shift, sig_za_override)
-            d_dir = poisson_deviance(self.b5.n_nc_direct_sr_zb, b_dir / self.b5.nc_direct_transfer)
-            return max(0.0, d_acc - f0) + d_dir
-
-        res = optimize.minimize_scalar(comb_obj, bounds=(0.0, B_f), method="bounded", options={"xatol": 1e-5})
-        b_dir_opt = float(res.x)
-        w_dir = b_dir_opt / max(B_f, 1e-12)
+        # Combine excess e = B_f - B_hat into e_acc + e_dir (keeping B_acc >= b5_acc_hat, B_dir >= b5_dir_hat)
+        n_dir = max(0.0, float(self.b5.n_nc_direct_sr_zb))
         neff_acc = 0.0 if self.n_acc <= 0.0 else min(self.n_za, self.n_acc)
-        neff = w_dir * self.b5.n_nc_direct_sr_zb + (1.0 - w_dir) * neff_acc
-        return float(res.fun), neff
+        qc_dir = q_garwood_critical(n_dir, cl)
+        qc_acc = q_garwood_critical(neff_acc, cl)
+
+        e_tot = max(0.0, B_f - self.B_hat)
+        d_dir_0 = poisson_deviance(n_dir, self.b5_dir_hat / self.b5.nc_direct_transfer)
+
+        def comb_obj(e_dir: float) -> float:
+            b_acc = self.b5_acc_hat + (e_tot - e_dir)
+            b_dir = self.b5_dir_hat + e_dir
+            d_acc, _ = self._acc_deviance_unshifted(b_acc, mu_za_shift, sig_za_override)
+            q_acc = max(0.0, d_acc - f0)
+            q_dir = max(0.0, poisson_deviance(n_dir, b_dir / self.b5.nc_direct_transfer) - d_dir_0)
+            return q_acc / qc_acc + q_dir / qc_dir
+
+        if e_tot <= 0.0:
+            e_dir_opt = 0.0
+            r_tot = comb_obj(0.0)
+        else:
+            r_end0 = comb_obj(0.0)
+            r_ende = comb_obj(e_tot)
+            res = optimize.minimize_scalar(comb_obj, bounds=(0.0, e_tot), method="bounded", options={"xatol": 1e-6})
+            cand = [(r_end0, 0.0), (r_ende, e_tot), (float(res.fun), float(res.x))]
+            r_tot, e_dir_opt = min(cand, key=lambda x: x[0])
+
+        if e_tot > 1e-12:
+            w_dir = max(0.0, min(1.0, e_dir_opt / e_tot))
+        else:
+            w_dir = 1.0 if qc_dir >= qc_acc else 0.0
+        qc_eff = w_dir * qc_dir + (1.0 - w_dir) * qc_acc
+        q_eff = r_tot * qc_eff
+
+        lo_n, hi_n = min(n_dir, neff_acc), max(n_dir, neff_acc)
+        if abs(hi_n - lo_n) <= 1e-9 or abs(qc_dir - qc_acc) <= 1e-9:
+            neff = lo_n
+        else:
+            for _ in range(36):
+                mid_n = 0.5 * (lo_n + hi_n)
+                if q_garwood_critical(mid_n, cl) > qc_eff:
+                    lo_n = mid_n
+                else:
+                    hi_n = mid_n
+            neff = 0.5 * (lo_n + hi_n)
+        return q_eff, neff
 
     def evaluate_limits(self) -> dict[str, float]:
         if not self.enabled:
@@ -1100,7 +1156,7 @@ class _B5Model:
 
         def solve(cl: float, uncond: bool) -> float:
             def res_fn(B: float) -> float:
-                q_v, neff = self.profile_deviance(B, unconditional=uncond)
+                q_v, neff = self.profile_deviance(B, unconditional=uncond, cl=cl)
                 return q_v - q_garwood_critical(neff, cl)
             return _solve_monotone_upper(res_fn, self.B_hat, 0.0, step)
 

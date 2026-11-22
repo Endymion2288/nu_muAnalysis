@@ -629,6 +629,35 @@ class TestT6AuditAndPhase1Reconciliation(unittest.TestCase):
         self.assertEqual(gates_bad["manifest_active_run_coverage"]["status"], "FAIL")
         self.assertEqual(gates_bad["sr_zonea_clean6_raw40_closure"]["status"], "FAIL")
 
+    def test_b5_has_direct_zero_genie_monotone_upper(self) -> None:
+        """Verify B5 with nc_direct_transfer > 0 & n_nc_direct_sr_zb == 0 preserves B_tot_zero_genie_UL90 >= B_tot_UL90."""
+        for n_acc in (0.0, 1280.0):
+            inp = tbl.JointBkgInput(
+                b1=tbl.B1Input(enabled=False),
+                b2=tbl.B2Input(enabled=False),
+                b3_2hit=tbl.B3ChannelInput(enabled=False),
+                b3_1hit=tbl.B3ChannelInput(enabled=False),
+                b4=tbl.B4Input(enabled=False),
+                b5=tbl.B5Input(
+                    n_sr_za_obs=1200.0,
+                    mu_sr_za_genie=1280.0,
+                    mu_sr_za_genie_sumw2=400.0,
+                    mu_sr_za_genie_rel_syst=0.06,
+                    n_acc_hits_beam1=n_acc,
+                    n_acc_denom_beam1=5.0e8,
+                    n_nc_direct_sr_zb=0.0,
+                    nc_direct_transfer=42.3793,
+                    kappa_acc=1.0,
+                    sigma_ln_kappa_acc=0.30,
+                    rate_mode="beam1_conservative",
+                    enabled=True,
+                ),
+            )
+            res = tbl.evaluate_joint_background(inp)
+            b5_zg = tbl._B5Model(inp.b5, zero_genie=True).evaluate_limits()
+            self.assertGreaterEqual(res["B_tot_zero_genie_UL90"], res["B_tot_UL90"] - 1e-6, f"n_acc={n_acc}")
+            self.assertGreaterEqual(b5_zg["UL90"], res["components"]["B5"]["UL90"] - 1e-6, f"n_acc={n_acc}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

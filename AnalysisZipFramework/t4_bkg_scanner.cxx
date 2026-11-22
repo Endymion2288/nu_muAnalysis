@@ -2322,8 +2322,12 @@ int main(int argc, char* argv[]) {
                 rec.theta_mrad = static_cast<float>(theta);
                 rec.q0_raw = static_cast<float>(raw[iVN0].rawCharge);
                 rec.q1_raw = static_cast<float>(raw[iVN1].rawCharge);
-                rec.q0_red = eval0.effectiveRedQ;
-                rec.q1_red = eval1.effectiveRedQ;
+                rec.q0_red = (eval0.valid && rcIn0.qRedIn < 0.0f)
+                    ? ((std::abs(rcIn0.qRedIn + 1.0f) < 1e-6f) ? -1.0001f : rcIn0.qRedIn)
+                    : eval0.effectiveRedQ;
+                rec.q1_red = (eval1.valid && rcIn1.qRedIn < 0.0f)
+                    ? ((std::abs(rcIn1.qRedIn + 1.0f) < 1e-6f) ? -1.0001f : rcIn1.qRedIn)
+                    : eval1.effectiveRedQ;
                 rec.w0 = static_cast<float>(raw[iVN0].width);
                 rec.w1 = static_cast<float>(raw[iVN1].width);
                 rec.dt0 = static_cast<float>(dt0);

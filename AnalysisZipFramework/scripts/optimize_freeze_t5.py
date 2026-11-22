@@ -58,6 +58,39 @@ MANIFEST_PATH = REPO_DIR / "AnalysisZipFramework/config/timing_calib/run3_timing
 EOS_BASE = "/eos/user/x/xcheng/FASER/nu_muAnalysis/ntuples/timing_stage216"
 OUT_DIR = REPO_DIR / "workbook/stage216_timing_t5"
 
+_T5_FORK_CTX: dict[str, Any] = {}
+
+
+def _t5_eval_s3_thr_worker(item: dict[str, Any]) -> dict[str, Any]:
+    jb_res = evaluate_wp_from_counts(**item["kw"])
+    s_pass = item["s_pass"]
+    b_over_srec = (jb_res["B_tot_central"] / s_pass * 100.0) if s_pass > 0 else 999.0
+    return {
+        "threshold": round(float(item["thr"]), 6),
+        "S_rec_336fb": round(s_pass, 3),
+        "B_CR_data_weighted": round(item["n_2h"] + item["n_1h"], 3),
+        "B_SR_proj": round(jb_res["B_tot_central"], 4),
+        "B_SR_err": round(jb_res["B_tot_err_sym"], 4),
+        "B_tot_err_sym": round(jb_res["B_tot_err_sym"], 4),
+        "B_tot_central": round(jb_res["B_tot_central"], 4),
+        "B_tot_UL90": round(jb_res["B_tot_UL90"], 4),
+        "B_tot_UL95": round(jb_res["B_tot_UL95"], 4),
+        "B_tot_zero_genie_UL90": round(jb_res["B_tot_zero_genie_UL90"], 4),
+        "dominant_ul90_component": jb_res["dominant_ul90_component"],
+        "n_prompt_leak": item["n_prompt_leak"],
+        "B_over_Srec_pct": round(b_over_srec, 4),
+        "B1_central": float(jb_res.get("B1_central", 0.0)),
+        "B2_central": float(jb_res.get("B2_central", 0.0)),
+        "B3_2hit_central": float(jb_res.get("B3_2hit_central", 0.0)),
+        "B3_1hit_central": float(jb_res.get("B3_1hit_central", 0.0)),
+        "B4_central": float(jb_res.get("B4_central", 0.0)),
+        "B5_central": float(jb_res.get("B5_central", 0.0)),
+    }
+
+
+def _t5_eval_candidate_worker(wp: dict[str, Any]) -> dict[str, Any]:
+    return _T5_FORK_CTX["eval_one_candidate"](wp)
+
 PERIODS = ["2022", "2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025", "2026"]
 DEAD_VETONU_RUNS = {20667, 20668, 20675, 20677}
 PERIOD_TO_GEOM: dict[str, str] = {
@@ -1229,7 +1262,11 @@ def _reduce_data_fluka_shard(args: tuple[str, bool]) -> dict[str, Any]:
 
     pers = [p.decode() if isinstance(p, (bytes, np.bytes_)) else str(p) for p in rs["period"]]
     per_agg: dict[str, dict[str, float]] = {}
+    unique_runs: set[int] = set()
     for i, per in enumerate(pers):
+        r_id = int(rs["run"][i])
+        if int(rs["n_total"][i]) > 0:
+            unique_runs.add(r_id)
         d = per_agg.setdefault(per, {})
         for k in rs:
             if k in ("run", "period", "is_mc", "has_reduced_charge"):
@@ -1237,7 +1274,7 @@ def _reduce_data_fluka_shard(args: tuple[str, bool]) -> dict[str, Any]:
             d[k] = d.get(k, 0.0) + float(rs[k][i])
         d["n_runs"] = d.get("n_runs", 0.0) + 1.0
 
-    return {"per_agg": per_agg, "hists": hists, "events": events}
+    return {"per_agg": per_agg, "hists": hists, "events": events, "unique_runs": unique_runs}
 
 
 def _reduce_genie_shard(path: str) -> dict[str, Any]:
@@ -1265,7 +1302,9 @@ def load_all_t5_shards(workers: int) -> tuple[dict[str, Any], dict[str, Any], di
         hists: dict[str, dict[str, np.ndarray]] = {}
         hist_edges: dict[str, Any] = {}
         chunks: list[dict[str, np.ndarray]] = []
+        unique_runs: set[int] = set()
         for r in res_list:
+            unique_runs.update(r.get("unique_runs", set()))
             for per, vals in r["per_agg"].items():
                 tgt = per_agg.setdefault(per, {})
                 for k, v in vals.items():
@@ -1282,7 +1321,7 @@ def load_all_t5_shards(workers: int) -> tuple[dict[str, Any], dict[str, Any], di
             if len(r["events"]["run"]) > 0:
                 chunks.append(r["events"])
         events = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]} if chunks else {}
-        return {"per_agg": per_agg, "hists": hists, "edges": hist_edges, "events": events}
+        return {"per_agg": per_agg, "hists": hists, "edges": hist_edges, "events": events, "unique_runs": sorted(unique_runs)}
 
     with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
         data_res = list(ex.map(_reduce_data_fluka_shard, [(p, True) for p in data_paths], chunksize=8))
@@ -1332,12 +1371,14 @@ def evaluate_reduced_charge_layer(
     use_red: np.ndarray | bool,
     thr_red: float = 30.0,
     thr_raw: float = 40.0,
+    vn_status: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Fail-closed reduced-charge state machine matching TimingBlindingGuard.h / board #12:
       - !isfinite(q_raw) -> zone_a=False (act=True, fail-closed)
+      - use_red & fatal waveform missing/invalid bits (128|256) or status<0 or >=1024 -> zone_a=False (act=True)
       - use_red & (q_red <= -50000.0, e.g. -99999.0 AuxMissingKey) -> zone_a=False (act=True, fail-closed)
-      - use_red & (!isfinite(q_red) | ((q_red == 0) & (q_raw > 30)) | (|q_red + 1| < 1e-6) | (-50000 < q_red < -5))
+      - use_red & (!isfinite(q_red) | ((q_red == 0) & (q_raw > 30)) | (|q_red + 1| < 1e-6) | (-50000 < q_red < -5) | status&(8|64))
         -> raw fallback (isfinite(q_raw) & (q_raw < thr_raw))
       - use_red & (-5 <= q_red < 0, excluding -1) -> zone_a=True (act=False)
       - use_red & (q_red >= 0, valid) -> zone_a=(q_red < thr_red)
@@ -1359,6 +1400,18 @@ def evaluate_reduced_charge_layer(
     )
     is_quiet_neg = (~need_fallback) & (~aux_missing) & (qd >= -5.0) & (qd < 0.0)
     red_zone_a = (~need_fallback) & (~aux_missing) & (is_quiet_neg | (qd < float(thr_red)))
+
+    if vn_status is not None:
+        st_i = np.asarray(vn_status, dtype=np.int64)
+        st_bad = (st_i < 0) | (st_i >= 1024) | ((st_i & (8 | 64 | 128 | 256)) != 0)
+        st_missing = (st_i < 0) | (st_i >= 1024) | ((st_i & (128 | 256)) != 0)
+        red_valid = ur & (~aux_missing) & (~need_fallback) & (~st_bad)
+        zone_a = np.where(
+            raw_finite & (~(ur & aux_missing)) & (~(ur & st_missing)),
+            np.where(red_valid, red_zone_a, raw_zone_a),
+            False,
+        )
+        return ~zone_a
 
     zone_a = np.where(
         raw_finite & (~(ur & aux_missing)),
@@ -1402,8 +1455,8 @@ def _zone_a_mask(ev: dict[str, np.ndarray], mode: str = "era") -> tuple[np.ndarr
     else:  # 'era'
         use_red = has_red
 
-    act0 = evaluate_reduced_charge_layer(ev["q0_raw"], ev["q0_red"], use_red, thr_red=thr_red, thr_raw=thr_raw)
-    act1 = evaluate_reduced_charge_layer(ev["q1_raw"], ev["q1_red"], use_red, thr_red=thr_red, thr_raw=thr_raw)
+    act0 = evaluate_reduced_charge_layer(ev["q0_raw"], ev["q0_red"], use_red, thr_red=thr_red, thr_raw=thr_raw, vn_status=ev.get("vn0_status"))
+    act1 = evaluate_reduced_charge_layer(ev["q1_raw"], ev["q1_red"], use_red, thr_red=thr_red, thr_raw=thr_raw, vn_status=ev.get("vn1_status"))
     return act0, act1, act0.astype(np.int8) + act1.astype(np.int8)
 
 
@@ -1602,13 +1655,19 @@ class BackgroundEngine:
 
     def evaluate(self, wp: dict[str, Any], strict_edges: bool = True, run_zero_genie: bool = True) -> dict[str, Any]:
         if wp["strategy"] == "S0":
-            return evaluate_wp_from_counts(
+            s0_res = evaluate_wp_from_counts(
                 allow_2hit=False, allow_1hit=False,
                 n_edge_denom=max(self.edge_vn_tot, 1.0), grazing_sr_za_bound=0.0,
                 n_acc_denom_beam1=max(self.acc_denom_b1, 1.0),
                 n_acc_denom_emp_unp=max(self.acc_denom_eu, 1.0),
                 run_zero_genie=run_zero_genie,
             )
+            s0_res.update({
+                "B1": 0.0, "B2": 0.0, "B3": 0.0, "B3_err": 0.0,
+                "B4": 0.0, "B5": 0.0, "N_CR_obs": 0.0,
+                "N_CR_genie": 0.0, "N_CR_excess": 0.0, "n_nc_b1_zb": 0.0,
+            })
+            return s0_res
 
         wn = W_CAP_MAP.get(float(wp.get("wmax", 12.0)), "w12p0")
         first_hm = next(iter(self.data_agg["hists"].values()), {})
@@ -1723,7 +1782,10 @@ class BackgroundEngine:
         if wp["strategy"] == "S1":
             t1_floor = float(wp.get("t1", 3.0)) if allow_1h else float(wp.get("t2", 3.0))
         else:
-            t1_floor = float(wp.get("z1", 5.0)) * 0.52 if allow_1h else float(wp.get("z2", 5.0)) * 0.52
+            # Snap S2 pull->time floor conservatively downward to an exact self.t_edges boundary
+            raw_t1_floor = float(wp.get("z1", 5.0)) * 0.52 if allow_1h else float(wp.get("z2", 5.0)) * 0.52
+            le_edges = self.t_edges[self.t_edges <= raw_t1_floor + 1e-9]
+            t1_floor = float(le_edges[-1]) if le_edges.size > 0 else float(self.t_edges[0])
         if strict_edges:
             slice_histogram_exact(self.t_edges, t1_floor, tmax)
         acc_b1_hits = 0.0
@@ -2521,6 +2583,11 @@ def run_s3_nested_cv_evaluation(
     outer_fold_of_idx = np.full(len(y_s3), -1, dtype=np.int32)
     parent_to_outer_fold: dict[int, int] = {}
     feat_imps = np.zeros(len(S3_FEATURES), dtype=np.float64)
+    s3_scan_pool = (
+        multiprocessing.get_context("forkserver").Pool(processes=max(1, min(int(n_threads), len(thr_grid))))
+        if int(n_threads) > 1 and len(thr_grid) >= 8
+        else None
+    )
 
     def _scan_threshold(
         sig_sc: np.ndarray,
@@ -2537,7 +2604,9 @@ def run_s3_nested_cv_evaluation(
         g_edge_wt: np.ndarray,
         d_edge_wt: np.ndarray | None = None,
     ) -> tuple[float, list[dict[str, Any]]]:
-        rows = []
+        n_tail_den = max(float(np.sum(cr_wt[cr_nact == 1])), 1.0)
+        sig_ln_tr = t_sr_cr_rel_err if t_sr_cr_rel_err > 0.0 else 0.15
+        scan_items: list[dict[str, Any]] = []
         for thr in thr_grid:
             s_pass = float(np.sum(sig_wt[sig_sc >= thr]))
             m_cr = cr_sc >= thr
@@ -2567,37 +2636,26 @@ def run_s3_nested_cv_evaluation(
                 "n_cr_obs_1h": n_1h,
                 "mu_cr_genie_1h": mu_1h,
                 "mu_cr_genie_1h_sumw2": mu_1h_err ** 2,
-                "n_tail_denom": max(float(np.sum(cr_wt[cr_nact == 1])), 1.0),
+                "n_tail_denom": n_tail_den,
                 "transfer_sr_cr": t_sr_cr_tot,
-                "sigma_ln_transfer": t_sr_cr_rel_err if t_sr_cr_rel_err > 0.0 else 0.15,
+                "sigma_ln_transfer": sig_ln_tr,
                 "n_edge_obs": n_ed,
                 "n_edge_denom": max(edge_vn_tot, 1.0),
                 "mu_edge_genie": mu_ed,
                 "mu_edge_genie_sumw2": mu_ed_err ** 2,
             })
-            jb_res = evaluate_wp_from_counts(**kw)
-            b_over_srec = (jb_res["B_tot_central"] / s_pass * 100.0) if s_pass > 0 else 999.0
-            rows.append({
-                "threshold": round(float(thr), 6),
-                "S_rec_336fb": round(s_pass, 3),
-                "B_CR_data_weighted": round(n_2h + n_1h, 3),
-                "B_SR_proj": round(jb_res["B_tot_central"], 4),
-                "B_SR_err": round(jb_res["B_tot_err_sym"], 4),
-                "B_tot_err_sym": round(jb_res["B_tot_err_sym"], 4),
-                "B_tot_central": round(jb_res["B_tot_central"], 4),
-                "B_tot_UL90": round(jb_res["B_tot_UL90"], 4),
-                "B_tot_UL95": round(jb_res["B_tot_UL95"], 4),
-                "B_tot_zero_genie_UL90": round(jb_res["B_tot_zero_genie_UL90"], 4),
-                "dominant_ul90_component": jb_res["dominant_ul90_component"],
+            scan_items.append({
+                "thr": float(thr),
+                "s_pass": s_pass,
+                "n_2h": n_2h,
+                "n_1h": n_1h,
                 "n_prompt_leak": n_prompt_leak,
-                "B_over_Srec_pct": round(b_over_srec, 4),
-                "B1_central": float(jb_res.get("B1_central", 0.0)),
-                "B2_central": float(jb_res.get("B2_central", 0.0)),
-                "B3_2hit_central": float(jb_res.get("B3_2hit_central", 0.0)),
-                "B3_1hit_central": float(jb_res.get("B3_1hit_central", 0.0)),
-                "B4_central": float(jb_res.get("B4_central", 0.0)),
-                "B5_central": float(jb_res.get("B5_central", 0.0)),
+                "kw": kw,
             })
+        if s3_scan_pool is not None:
+            rows = s3_scan_pool.map(_t5_eval_s3_thr_worker, scan_items, chunksize=3)
+        else:
+            rows = [_t5_eval_s3_thr_worker(it) for it in scan_items]
         frontier = select_zero_muon_frontier(rows, ul90_budget=ul90_budget, min_s_rec=0.0, s_key="S_rec_336fb")
         sel_row = frontier["best_in_budget"] if frontier["best_in_budget"] is not None else frontier["min_ul90_candidate"]
         best_thr = float(sel_row["threshold"]) if sel_row else 0.9
@@ -2856,6 +2914,9 @@ def run_s3_nested_cv_evaluation(
         g_edge_wt=w_g_edge,
     )
     exploratory_oof_frontier = select_zero_muon_frontier(s3_roc_rows, ul90_budget=ul90_budget, min_s_rec=0.0, s_key="S_rec_336fb")
+    if s3_scan_pool is not None:
+        s3_scan_pool.close()
+        s3_scan_pool.join()
 
     # Map held-out outer scores back onto full mc array (and systematically shifted variants via score_with_heldout_models!)
     s3_score_mc = np.zeros(len(mc["run"]), dtype=np.float64)
@@ -3678,11 +3739,14 @@ def run_paired_bootstrap_and_coverage_toys(
 # 8. Main Pipeline
 # ---------------------------------------------------------------------------
 def main() -> None:
+    global EOS_BASE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=28)
+    parser.add_argument("--eos-base", default=EOS_BASE)
     parser.add_argument("--out-dir", default=str(OUT_DIR))
     parser.add_argument("--ul90-budget", type=float, default=0.50)
     args = parser.parse_args()
+    EOS_BASE = args.eos_base
 
     t_start = time.perf_counter()
     out_dir = Path(args.out_dir)
@@ -3696,7 +3760,13 @@ def main() -> None:
     fev = fluka_agg["events"]
 
     data_pers = data_agg["per_agg"]
-    n_data_runs_active = int(sum(d.get("n_runs", 0) for d in data_pers.values()))
+    man_runs = manifest.get("runs", {})
+    n_data_runs_active = len([
+        r for r in data_agg.get("unique_runs", [])
+        if r not in DEAD_VETONU_RUNS
+        and man_runs.get(str(r), {}).get("timing_valid", True)
+        and not man_runs.get(str(r), {}).get("dead_vetonu_hv", False)
+    ])
     n_data_events_active = int(sum(d.get("n_total", 0) for d in data_pers.values()))
     n_data_blinded_tot = int(sum(d.get("n_blinded", 0) for d in data_pers.values()))
     print(f"[Blinding Check] Active Data runs={n_data_runs_active}, events={n_data_events_active:,}, "
@@ -3859,11 +3929,19 @@ def main() -> None:
             "B_UL90_over_Srec_pct": round(b_ul90_over_srec, 3),
         }
 
-    with ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(candidates)))) as ex:
-        grid_rows = list(ex.map(_eval_one_candidate, candidates))
+    t_51_0 = time.perf_counter()
+    if args.workers > 1 and len(candidates) > 1:
+        _T5_FORK_CTX["eval_one_candidate"] = _eval_one_candidate
+        try:
+            with multiprocessing.get_context("fork").Pool(processes=max(1, min(args.workers, len(candidates)))) as pool:
+                grid_rows = pool.map(_t5_eval_candidate_worker, candidates, chunksize=8)
+        finally:
+            _T5_FORK_CTX.clear()
+    else:
+        grid_rows = [_eval_one_candidate(wp) for wp in candidates]
 
     write_tsv(out_dir / "s0_s1_s2_grid_scan.tsv", grid_rows)
-    print(f"[Task 5.1] Evaluated {len(grid_rows)} candidate working points.", flush=True)
+    print(f"[Task 5.1] Evaluated {len(grid_rows)} candidate working points in {time.perf_counter() - t_51_0:.2f}s (workers={args.workers}).", flush=True)
 
     # Gate strictly on B_tot_UL90 via select_zero_muon_frontier (NEVER clipped B_tot point estimate!)
     s1_pool = [r for r in grid_rows if r["strategy"] == "S1" and r["drop_2526_2hit"] == 0]
@@ -3900,6 +3978,19 @@ def main() -> None:
         1.0 / math.sqrt(max(bkg_eng.sr_prompt_tot, 1.0)),
         1.0 / math.sqrt(max(bkg_eng.geom_prompt_tot, 1.0)),
     )
+    act0_s3_d, act1_s3_d, n_act_s3_d = _zone_a_mask(dev, mode="era")
+    m_d_geom_1h_s3 = bkg_eng.m_d_geom & (n_act_s3_d == 1)
+    n_cr_1h0_prompt_s3 = float(np.count_nonzero(m_d_geom_1h_s3 & act0_s3_d))
+    n_cr_1h1_prompt_s3 = float(np.count_nonzero(m_d_geom_1h_s3 & act1_s3_d))
+    s3_tmax_acc = 18.0 if np.any(np.abs(bkg_eng.t_edges - 18.0) <= 1e-9) else float(bkg_eng.t_edges[-1])
+    acc_b1_s3 = 0.0
+    acc_eu_s3 = 0.0
+    for hm in bkg_eng.data_agg["hists"].values():
+        if "h_acc_b1_vn0_w16p0" in hm:
+            acc_b1_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_b1_vn0_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+            acc_b1_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_b1_vn1_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+            acc_eu_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_eu_vn0_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+            acc_eu_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_eu_vn1_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
     s3_res = run_s3_nested_cv_evaluation(
         mc=mc, w_nom=w_nom, m_fid_sr=m_fid_sr, dev=dev, fev=fev,
         t_sr_cr_tot=t_sr_cr_tot, t_sr_cr_rel_err=t_sr_cr_rel_err,
@@ -3908,10 +3999,14 @@ def main() -> None:
         b1_b5_base_kwargs={
             "n_sr_1hit_prompt_0": bkg_eng.sr_1hit0_tot,
             "n_sr_1hit_prompt_1": bkg_eng.sr_1hit1_tot,
+            "n_cr_1hit_prompt_0": n_cr_1h0_prompt_s3,
+            "n_cr_1hit_prompt_1": n_cr_1h1_prompt_s3,
             "n_sr_za_obs": bkg_eng.sr_za_era_tot,
             "mu_sr_za_genie": bkg_eng.genie_sr_za,
             "mu_sr_za_genie_sumw2": bkg_eng.genie_sr_za_err ** 2,
+            "n_acc_hits_beam1": acc_b1_s3,
             "n_acc_denom_beam1": max(bkg_eng.acc_denom_b1, 1.0),
+            "n_acc_hits_emp_unp": acc_eu_s3,
             "n_acc_denom_emp_unp": max(bkg_eng.acc_denom_eu, 1.0),
         },
     )
@@ -4651,8 +4746,11 @@ def main() -> None:
         if label in ("S0", "WP_Primary", "WP_Strict", "WP_S2"):
             r_match = next(r for r in grid_rows if r["name"] == wp["name"])
             b_comp = {
-                "B1": r_match["B1"], "B2": r_match["B2"], "B3": r_match["B3"],
-                "B4": r_match["B4"], "B5": r_match["B5"],
+                "B1": r_match.get("B1", r_match.get("B1_central", 0.0)),
+                "B2": r_match.get("B2", r_match.get("B2_central", 0.0)),
+                "B3": r_match.get("B3", float(r_match.get("B3_2hit_central", 0.0)) + float(r_match.get("B3_1hit_central", 0.0))),
+                "B4": r_match.get("B4", r_match.get("B4_central", 0.0)),
+                "B5": r_match.get("B5", r_match.get("B5_central", 0.0)),
                 "B_tot_central": r_match["B_tot_central"],
                 "B_tot_UL90": r_match["B_tot_UL90"],
                 "B_tot_UL95": r_match["B_tot_UL95"],
@@ -4737,7 +4835,21 @@ def main() -> None:
         },
         "paired_bootstrap_and_toys": boot_toys,
     }
-    (out_dir / "t5_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    def _json_sanitize(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: _json_sanitize(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_json_sanitize(v) for v in obj]
+        if isinstance(obj, (np.floating, float)):
+            fv = float(obj)
+            return fv if math.isfinite(fv) else None
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.bool_):
+            return bool(obj)
+        return obj
+
+    (out_dir / "t5_summary.json").write_text(json.dumps(_json_sanitize(summary), indent=2, allow_nan=False) + "\n")
     print(f"=== Stage T5 COMPLETE in {summary['total_wall_s']:.2f} s -> {out_dir} ===", flush=True)
 
 

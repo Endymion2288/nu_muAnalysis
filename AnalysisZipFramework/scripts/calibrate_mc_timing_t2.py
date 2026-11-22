@@ -1067,6 +1067,7 @@ def step_closure(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    global OUT_DIR
     parser = argparse.ArgumentParser(description="Stage T2 MC timing fitter and Data/FLUKA closure evaluator")
     parser.add_argument("--step", choices=["fit", "closure"], required=True)
     parser.add_argument("--mc-scan-glob", default="ntuples/timing_stage213/mc-scan/*.root")
@@ -1074,10 +1075,12 @@ def main() -> None:
     parser.add_argument("--data-closure-glob", default="ntuples/timing_stage213/data-closure/*.root")
     parser.add_argument("--fluka-closure-glob", default="ntuples/timing_stage213/fluka-closure/*.root")
     parser.add_argument("--genie-cov-json", default="ntuples/timing_stage213/genie_coverage_check.json")
+    parser.add_argument("--out-dir", default=str(OUT_DIR))
     parser.add_argument("--update-common-mode-json", action="store_true",
                         help="Write fitted period_common_mode back into mc_timing_calib.json during closure step")
     parser.add_argument("--workers", type=int, default=28)
     args = parser.parse_args()
+    OUT_DIR = Path(args.out_dir)
     if args.step == "fit":
         step_fit(args)
     else:

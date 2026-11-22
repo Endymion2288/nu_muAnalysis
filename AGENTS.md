@@ -54,7 +54,11 @@ make physics or configuration changes easier to review.
 ## 工作环境与作业提交
 
 当前工作节点为 `lxplus-gpu`，终端可使用 GPU；交互式调试和小规模验证可利用
-GPU，但大批量数据必须通过 HTCondor 提交。CVMFS 已提供所需软件包，Calypso 等
+GPU，但大批量数据及任何多核/多线程后处理（`--workers > 1`、`-j > 1`、多核
+`OMP_NUM_THREADS > 1` 或池化 Python 分析脚本）严禁在交互式 `lxplus` 本地运行，
+必须通过 HTCondor 提交（后处理统一使用
+`AnalysisZipFramework/scripts/submit_timing_postproc_condor.py`，本地只允许单核
+`-j 1` / `--workers 1` 的快速小样本冒烟检查）。CVMFS 已提供所需软件包，Calypso 等
 工具通常已经编译好；优先使用与实际配置匹配的现成构建，只有源码变化时才重新
 构建。真实 data 和 MC 位于 `/eos/experiment/faser`。
 

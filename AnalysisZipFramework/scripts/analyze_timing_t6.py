@@ -621,7 +621,11 @@ def analyze_all(args: argparse.Namespace) -> None:
     fluka_runs = {r: v for (m, r), v in merged_runs.items() if m == "fluka"}
 
     excluded_runs_map = {int(k): v for k, v in man.get("excluded_runs", {}).items()}
-    missing_all_runs = sorted(set(man_runs.keys()) - set(data_runs.keys()))
+    observed_valid_runs = {
+        r for r, st in data_runs.items()
+        if int(st["n_total"]) > 0 and man_runs.get(r, {}).get("timing_valid", True) and r not in excluded_runs_map
+    }
+    missing_all_runs = sorted(set(man_runs.keys()) - observed_valid_runs)
     missing_active_runs = [
         r for r in missing_all_runs
         if man_runs[r].get("timing_valid", True) and r not in excluded_runs_map
@@ -631,7 +635,7 @@ def analyze_all(args: argparse.Namespace) -> None:
             f"Missing {len(missing_active_runs)} active manifest data runs in shards: {missing_active_runs[:10]}"
         )
     print(
-        f"[T6 analyze] Coverage: Data={len(data_runs)}/{len(man_runs)} runs "
+        f"[T6 analyze] Coverage: Data={len(observed_valid_runs)}/{len(man_runs)} non-empty runs "
         f"(excluded_empty={len(missing_all_runs) - len(missing_active_runs)}), "
         f"GENIE={len(genie_runs)} MC runs, FLUKA={len(fluka_runs)} MC runs, "
         f"blinded_skipped={sum(v['n_blinded'] for v in data_runs.values()):,}"
@@ -641,7 +645,7 @@ def analyze_all(args: argparse.Namespace) -> None:
     rbr_rows: list[dict[str, Any]] = []
     for r in sorted(man_runs.keys()):
         meta = man_runs[r]
-        if r not in data_runs:
+        if (r not in data_runs) or (not meta.get("timing_valid", True)) or (r in excluded_runs_map) or (int(data_runs[r]["n_total"]) == 0):
             lumi_pb = float(meta["lumi_pb_inverse"])
             lumi_fb = lumi_pb * 1e-3
             rbr_rows.append({
@@ -811,33 +815,34 @@ def analyze_all(args: argparse.Namespace) -> None:
             "sigt0_with_ns": sig_mu,
         }
 
+    is_active_dq = lambda r: r["dq_flag"] not in ("dead_vetonu_hv", "empty_phys_excluded", "empty_phys")
     period_groups: list[tuple[str, list[dict[str, Any]]]] = []
     for p in PERIOD_ORDER:
-        period_groups.append((f"period_{p}_active", [r for r in rbr_rows if r["period"] == p and r["dq_flag"] != "dead_vetonu_hv"]))
+        period_groups.append((f"period_{p}_active", [r for r in rbr_rows if r["period"] == p and is_active_dq(r)]))
     period_groups += [
         ("2025_p0013_healthy", [r for r in rbr_rows if r["period"] == "2025" and r["reco_tag"] == "2025/p0013" and r["dq_flag"] == "healthy"]),
         ("2025_p0013_brokenPS", [r for r in rbr_rows if r["period"] == "2025" and r["dq_flag"] == "broken_ps_p0013"]),
-        ("2025_p0014_healthy", [r for r in rbr_rows if r["period"] == "2025" and r["reco_tag"] == "2025/p0014" and r["dq_flag"] != "dead_vetonu_hv"]),
-        ("2025_p0014_colliding", [r for r in rbr_rows if r["period"] == "2025" and r["reco_tag"] == "2025/p0014" and r["dq_flag"] != "dead_vetonu_hv" and r["n_colliding"] > 0]),
+        ("2025_p0014_healthy", [r for r in rbr_rows if r["period"] == "2025" and r["reco_tag"] == "2025/p0014" and is_active_dq(r)]),
+        ("2025_p0014_colliding", [r for r in rbr_rows if r["period"] == "2025" and r["reco_tag"] == "2025/p0014" and is_active_dq(r) and r["n_colliding"] > 0]),
         ("2025_dead_vetonu_hv", [r for r in rbr_rows if r["dq_flag"] == "dead_vetonu_hv"]),
-        ("2026_p0015_earlyPS3", [r for r in rbr_rows if r["period"] == "2026"]),
-        ("regime_CA_-160urad", [r for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv" and r["ca_regime"] == "CA_-160urad"]),
-        ("regime_CA_+150/+160urad", [r for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv" and r["ca_regime"] == "CA_+150/+160urad"]),
+        ("2026_p0015_earlyPS3", [r for r in rbr_rows if r["period"] == "2026" and is_active_dq(r)]),
+        ("regime_CA_-160urad", [r for r in rbr_rows if is_active_dq(r) and r["ca_regime"] == "CA_-160urad"]),
+        ("regime_CA_+150/+160urad", [r for r in rbr_rows if is_active_dq(r) and r["ca_regime"] == "CA_+150/+160urad"]),
         ("Run3_clean_reprocessed_5era", [
             r for r in rbr_rows
-            if r["dq_flag"] != "dead_vetonu_hv" and r["n_colliding"] > 0 and (
+            if is_active_dq(r) and r["n_colliding"] > 0 and (
                 r["period"] in ("2022", "2024_preCaloNu", "2024_postCaloNu", "2026")
                 or (r["period"] == "2025" and r["reco_tag"] == "2025/p0014")
             )
         ]),
         ("Run3_clean_reprocessed_6era_inc2023", [
             r for r in rbr_rows
-            if r["dq_flag"] != "dead_vetonu_hv" and r["n_colliding"] > 0 and (
+            if is_active_dq(r) and r["n_colliding"] > 0 and (
                 r["period"] in ("2022", "2023", "2024_preCaloNu", "2024_postCaloNu", "2026")
                 or (r["period"] == "2025" and r["reco_tag"] == "2025/p0014")
             )
         ]),
-        ("Run3_active_713", [r for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv"]),
+        ("Run3_active_711", [r for r in rbr_rows if is_active_dq(r)]),
         ("Run3_all_717_unfiltered", rbr_rows),
     ]
     per_rows = [summarize_subset(lbl, sub, sub) for lbl, sub in period_groups if sub]
@@ -1100,7 +1105,7 @@ def analyze_all(args: argparse.Namespace) -> None:
     eff_gm_edge_vn = float(np.sum(h1_rvn_a[m_edge_band]) / max(np.sum(h1_rvn_d[m_edge_band]), 1.0))
     eff_gm_sr_rim = float(np.sum(h1_rvn_a[m_sr_band]) / max(np.sum(h1_rvn_d[m_sr_band]), 1.0))
 
-    tot_active_lumi_fb = sum(r["lumi_fb"] for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv")
+    tot_active_lumi_fb = sum(r["lumi_fb"] for r in rbr_rows if is_active_dq(r))
     n_edge_vn_run3 = sum(r["n_cr_edge_vn_nom"] for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv")
     n_edge_vn_wp_run3 = sum(r["n_cr_edge_vn_wp_primary_nom"] for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv")
     # Stage T4/T5 CR-EdgeVN -> SR transfer factor: 25.0 grazing Zone-A muons bound / total Run-3 CR-EdgeVN tracks
@@ -1260,9 +1265,9 @@ def analyze_all(args: argparse.Namespace) -> None:
     # ── 5. Write t6_summary.json ────────────────────────────────────────────
     t6_summary = {
         "total_data_runs_manifest": len(man_runs),
-        "total_data_runs_observed": len(data_runs),
-        "excluded_empty_runs": sorted(set(missing_all_runs) - set(missing_active_runs)),
-        "active_dq_clean_runs": sum(1 for r in rbr_rows if r["dq_flag"] != "dead_vetonu_hv"),
+        "total_data_runs_observed": len(observed_valid_runs),
+        "excluded_empty_runs": sorted(r["run"] for r in rbr_rows if r["dq_flag"] in ("empty_phys_excluded", "empty_phys")),
+        "active_dq_clean_runs": sum(1 for r in rbr_rows if is_active_dq(r)),
         "dead_vetonu_hv_runs": [r["run"] for r in rbr_rows if r["dq_flag"] == "dead_vetonu_hv"],
         "broken_ps_p0013_runs": sum(1 for r in rbr_rows if r["dq_flag"] == "broken_ps_p0013"),
         "missing_bcid_cool_2025_runs": [r["run"] for r in rbr_rows if r["period"] == "2025" and r["n_total"] > 0 and r["n_colliding"] == 0],
@@ -1691,7 +1696,7 @@ def analyze_all(args: argparse.Namespace) -> None:
         b4_edge_vetogm_sector_upper90_333fb if math.isfinite(b4_edge_vetogm_sector_upper90_333fb) else 0.0,
     ]
     xb4 = np.arange(len(b4_labels))
-    axes[1].bar(xb4, b4_vals, color=["tab:blue", "tab:green", "tab:teal", "tab:olive"], alpha=0.88, width=0.55)
+    axes[1].bar(xb4, b4_vals, color=["tab:blue", "tab:green", "tab:cyan", "tab:olive"], alpha=0.88, width=0.55)
     axes[1].set_xticks(xb4); axes[1].set_xticklabels(b4_labels, rotation=12, ha="right", fontsize=8.2)
     axes[1].set_ylim(0, max(max(b4_vals), 0.05) * 1.40)
     axes[1].set_ylabel("Run-3 Grazing-Muon $B_4$ [Events in SR-ZoneB]")

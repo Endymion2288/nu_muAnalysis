@@ -361,3 +361,8 @@ ntuples/timing_stage214/
 !workbook/stage212_timing_t1/**/*.png
 !workbook/stage213_timing_t2/**/*.png
 !workbook/stage214_timing_t3/**/*.png
+
+# Stage219 timing audit remediation: ignore temporary EOS shards and binary boosters; keep PNG plots, JSON/TSV/NPZ audit bundles, and SHA256 manifests.
+ntuples/timing_stage219_tmp/
+workbook/stage219_timing_audit_remediation/t5/f7_models/*.ubj
+!workbook/stage219_timing_audit_remediation/**/*.png

@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # nuAnalysis S2 selection config (Stage 219 Audit Remediation):
-#   WP_S2: S2_dc25_z2_6.0_z1_4.5_Q180_w12 (dchi2 > 25, z2 > 6.0, z1 > 4.5, t2_floor > 1.5, Q2hit < 180 pC, w < 12 ns, dt < 16 ns)
+#   WP_S2: S2_dc25_z2_5.5_z1_6.0_Q150_w12 (dchi2 > 25, z2 > 5.5, z1 > 6.0, t2_floor > 1.5, Q2hit < 150 pC, w < 12 ns, dt < 16 ns)
 # Zone A (pure-charge veto) OR blinded-safe Zone B pull + Delta chi2_back rescue.
 # Use with:
 #   ./analysis --timing-calib <dir> --definitions-config config/definitions_timing.yaml --cuts-config config/cuts_timing_s2.yaml

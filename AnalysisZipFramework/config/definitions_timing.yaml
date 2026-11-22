@@ -171,35 +171,57 @@ Definitions:
   Timing_act_wave_ok_w12:
     expression: "(!VetoNu0_active || VetoNu0_wave_ok_w12) && (!VetoNu1_active || VetoNu1_wave_ok_w12)"
 
+  VetoNu0_wave_ok_w10:
+    expression: "VetoNu0_timing_valid && std::isfinite(VetoNu0_dt) && std::isfinite(VetoNu0_width) && VetoNu0_width > 1.5 && VetoNu0_width < 10.0"
+
+  VetoNu1_wave_ok_w10:
+    expression: "VetoNu1_timing_valid && std::isfinite(VetoNu1_dt) && std::isfinite(VetoNu1_width) && VetoNu1_width > 1.5 && VetoNu1_width < 10.0"
+
+  Timing_act_wave_ok_w10:
+    expression: "(!VetoNu0_active || VetoNu0_wave_ok_w10) && (!VetoNu1_active || VetoNu1_wave_ok_w10)"
+
   passed_S0:
     expression: "Timing_ZoneA"
 
-  # WP_Primary: S1_t2_4.0_t1_3.0_Q180_w16_tm18
+  # WP_Primary (Stage 219 frozen): S1_t2_3.5_t1_4.0_Q180_w10_tm18
   passed_S1_zoneB:
-    expression: "!Timing_ZoneA && Timing_Allow_SR_ZoneB && Timing_down_ok && Timing_act_wave_ok &&
-                 ((Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 180.0 && VetoNu0_dt > 4.0 && VetoNu0_dt < 18.0 && VetoNu1_dt > 4.0 && VetoNu1_dt < 18.0) ||
-                  (Timing_n_active == 1 && VetoNu0_active && VetoNu0_dt > 3.0 && VetoNu0_dt < 18.0) ||
-                  (Timing_n_active == 1 && VetoNu1_active && VetoNu1_dt > 3.0 && VetoNu1_dt < 18.0))"
+    expression: "!Timing_ZoneA && Timing_Allow_SR_ZoneB && Timing_down_ok && Timing_act_wave_ok_w10 &&
+                 ((Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 180.0 && VetoNu0_dt > 3.5 && VetoNu0_dt < 18.0 && VetoNu1_dt > 3.5 && VetoNu1_dt < 18.0) ||
+                  (Timing_n_active == 1 && VetoNu0_active && VetoNu0_dt > 4.0 && VetoNu0_dt < 18.0) ||
+                  (Timing_n_active == 1 && VetoNu1_active && VetoNu1_dt > 4.0 && VetoNu1_dt < 18.0))"
 
   passed_S1:
     expression: "passed_S0 || passed_S1_zoneB"
 
-  # WP_Strict: S1_t2_4.5_t1_3.5_Q150_w12_tm16 (strict subset of WP_Primary)
+  # WP_Strict (Stage 219 frozen): S1_t2_3.5_t1_4.0_Q150_w10_tm16 (strict subset of WP_Primary)
   passed_S1_strict_zoneB:
-    expression: "!Timing_ZoneA && Timing_Allow_SR_ZoneB && Timing_down_ok && Timing_act_wave_ok_w12 &&
-                 ((Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 150.0 && VetoNu0_dt > 4.5 && VetoNu0_dt < 16.0 && VetoNu1_dt > 4.5 && VetoNu1_dt < 16.0) ||
-                  (Timing_n_active == 1 && VetoNu0_active && VetoNu0_dt > 3.5 && VetoNu0_dt < 16.0) ||
-                  (Timing_n_active == 1 && VetoNu1_active && VetoNu1_dt > 3.5 && VetoNu1_dt < 16.0))"
+    expression: "!Timing_ZoneA && Timing_Allow_SR_ZoneB && Timing_down_ok && Timing_act_wave_ok_w10 &&
+                 ((Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 150.0 && VetoNu0_dt > 3.5 && VetoNu0_dt < 16.0 && VetoNu1_dt > 3.5 && VetoNu1_dt < 16.0) ||
+                  (Timing_n_active == 1 && VetoNu0_active && VetoNu0_dt > 4.0 && VetoNu0_dt < 16.0) ||
+                  (Timing_n_active == 1 && VetoNu1_active && VetoNu1_dt > 4.0 && VetoNu1_dt < 16.0))"
 
   passed_S1_strict:
     expression: "passed_S0 || passed_S1_strict_zoneB"
 
-  # WP_S2: S2_dc25_z2_6.0_z1_4.5_Q180_w12
+  # WP_S2 (Stage 219 frozen): S2_dc25_z2_5.5_z1_6.0_Q150_w12
   passed_S2_zoneB:
     expression: "!Timing_ZoneA && Timing_Allow_SR_ZoneB && Timing_down_ok && Timing_act_wave_ok_w12 &&
-                 ((Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 180.0 && VetoNu0_dt > 1.5 && VetoNu1_dt > 1.5 && VetoNu0_dt < 16.0 && VetoNu1_dt < 16.0 && std::isfinite(delta_chi2_back) && delta_chi2_back > 25.0 && std::isfinite(VetoNu0_pull) && VetoNu0_pull > 6.0 && std::isfinite(VetoNu1_pull) && VetoNu1_pull > 6.0) ||
-                  (Timing_n_active == 1 && VetoNu0_active && VetoNu0_dt > 0.0 && VetoNu0_dt < 16.0 && std::isfinite(VetoNu0_pull) && VetoNu0_pull > 4.5) ||
-                  (Timing_n_active == 1 && VetoNu1_active && VetoNu1_dt > 0.0 && VetoNu1_dt < 16.0 && std::isfinite(VetoNu1_pull) && VetoNu1_pull > 4.5))"
+                 ((Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 150.0 && VetoNu0_dt > 1.5 && VetoNu1_dt > 1.5 && VetoNu0_dt < 16.0 && VetoNu1_dt < 16.0 && std::isfinite(delta_chi2_back) && delta_chi2_back > 25.0 && std::isfinite(VetoNu0_pull) && VetoNu0_pull > 5.5 && std::isfinite(VetoNu1_pull) && VetoNu1_pull > 5.5) ||
+                  (Timing_n_active == 1 && VetoNu0_active && VetoNu0_dt > 0.0 && VetoNu0_dt < 16.0 && std::isfinite(VetoNu0_pull) && VetoNu0_pull > 6.0) ||
+                  (Timing_n_active == 1 && VetoNu1_active && VetoNu1_dt > 0.0 && VetoNu1_dt < 16.0 && std::isfinite(VetoNu1_pull) && VetoNu1_pull > 6.0))"
 
   passed_S2:
     expression: "passed_S0 || passed_S2_zoneB"
+
+  # Strictest provable minimum-B_tot_UL90 zero-added-muon timing rescue point (Stage 219 post-fix T5 scan):
+  #   S1_2hitOnly_t2_4.0_Q150_w10_tm18 (2-hit only, dt > 4.0 ns, dt < 18.0 ns, w < 10.0 ns, Q_max < 150 pC)
+  #   Eliminates 1-hit CR-Geom neutrino floor (B3_1hit = 0) & single-layer misses (B2 = 0);
+  #   B_tot_central = 0.004, B_tot_UL90 = 3.075, B_tot_UL95 = 4.278.
+  #   DATA SR-ZoneB remains locked (Timing_Allow_SR_ZoneB = false -> added muon background = 0).
+  passed_S1_zero_muon_zoneB:
+    expression: "!Timing_ZoneA && Timing_Allow_SR_ZoneB && Timing_down_ok && Timing_act_wave_ok_w10 &&
+                 (Timing_n_active == 2 && std::isfinite(VetoNu_qraw_max) && VetoNu_qraw_max < 150.0 &&
+                  VetoNu0_dt > 4.0 && VetoNu0_dt < 18.0 && VetoNu1_dt > 4.0 && VetoNu1_dt < 18.0)"
+
+  passed_S1_zero_muon:
+    expression: "passed_S0 || passed_S1_zero_muon_zoneB"
