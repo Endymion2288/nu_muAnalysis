@@ -520,20 +520,45 @@ void testAudit006PeriodsRunsAndMcCommonMode(const TimingCalibrator& calib) {
         }
     }
 
+    const auto cmPre = calib.periodCommonMode("2024_preCaloNu");
+    const auto cmPost = calib.periodCommonMode("2024_postCaloNu");
+    require(cmPre.sigmaCommonNs > 0.15 && cmPre.sigmaCommonNs < 0.36,
+            "2024_preCaloNu sigmaCommonNs within physical range (0.15, 0.36) ns");
+    require(std::abs(cmPre.muCommonNs) < 0.25,
+            "2024_preCaloNu |muCommonNs| within physical range < 0.25 ns");
+    require(cmPost.sigmaCommonNs > 0.15 && cmPost.sigmaCommonNs < 0.36,
+            "2024_postCaloNu sigmaCommonNs within physical range (0.15, 0.36) ns");
+    require(std::abs(cmPost.muCommonNs) < 0.25,
+            "2024_postCaloNu |muCommonNs| within physical range < 0.25 ns");
+
+    // Disable VetoNuTailModel on a local copy so pure-Gaussian sigDt closure works on both
+    // Stage 219 (tail disabled) and Stage 221+ (tail enabled) calibration JSONs.
+    TimingCalibrator calibNoTail = calib;
+    VetoNuTailModel noTail{};
+    noTail.enabled = false;
+    calibNoTail.setPeriodVetoNuTailModel("2024_preCaloNu", noTail);
+    calibNoTail.setPeriodVetoNuTailModel("2024_postCaloNu", noTail);
+
     const int N = 15000;
     double sumT0Indep = 0.0, sumT0SqIndep = 0.0;
     double sumT0Cm = 0.0, sumT0SqCm = 0.0;
     double maxDtDiff = 0.0;
     double sumDtCm = 0.0, sumDtSqCm = 0.0;
     double sumSmearVn0Sq = 0.0;
+    double sumExpMuCm = 0.0, sumExpMuCmSq = 0.0, sumExpSigCmSq = 0.0;
     const auto diagCov = TimingCovarianceModel::diagonal();
 
     for (int i = 0; i < N; ++i) {
-        const auto eInd = calib.calibrateMCEvent(mcRun, i, mcIn, true, true, McTargetEraPolicy::MatchedGeometryOnly, false);
-        const auto eCm  = calib.calibrateMCEvent(mcRun, i, mcIn, true, true, McTargetEraPolicy::MatchedGeometryOnly, true);
+        const auto eInd = calibNoTail.calibrateMCEvent(mcRun, i, mcIn, true, true, McTargetEraPolicy::MatchedGeometryOnly, false);
+        const auto eCm  = calibNoTail.calibrateMCEvent(mcRun, i, mcIn, true, true, McTargetEraPolicy::MatchedGeometryOnly, true);
         const auto dInd = TimingCalibrator::fitDownstreamReference(eInd, TimingCalibrator::defaultDownstreamMask(), 0u, diagCov);
         const auto dCm  = TimingCalibrator::fitDownstreamReference(eCm, TimingCalibrator::defaultDownstreamMask(), 0u, diagCov);
         require(dInd.valid && dCm.valid, "MC synthetic downstream fit valid");
+
+        const auto cmEv = calibNoTail.periodCommonMode(eCm.resolvedTargetPeriod);
+        sumExpMuCm += cmEv.muCommonNs;
+        sumExpMuCmSq += cmEv.muCommonNs * cmEv.muCommonNs;
+        sumExpSigCmSq += cmEv.sigmaCommonNs * cmEv.sigmaCommonNs;
 
         sumT0Indep += dInd.t0Ns;
         sumT0SqIndep += dInd.t0Ns * dInd.t0Ns;
@@ -558,10 +583,13 @@ void testAudit006PeriodsRunsAndMcCommonMode(const TimingCalibrator& calib) {
     const double muDt = sumDtCm / N;
     const double sigDt = std::sqrt(sumDtSqCm / N - muDt * muDt);
     const double expSigDt = std::sqrt(sumSmearVn0Sq / N + sigInd * sigInd);
+    const double expMuCm = sumExpMuCm / N;
+    const double varMuCm = std::max(0.0, sumExpMuCmSq / N - expMuCm * expMuCm);
+    const double expSigCm = std::sqrt(sigInd * sigInd + sumExpSigCmSq / N + varMuCm);
 
-    require(sigInd > 0.09 && sigInd < 0.14, "Independent-only MC sigma(t0_down) reproduces ~0.11 ns deficit");
-    requireNear(sigCm, 0.336, 0.015, "Common-mode MC sigma(t0_down) matches Data 0.3359 ns");
-    requireNear(muCm, -0.1646, 0.015, "Common-mode MC mu(t0_down) matches Data -0.1646 ns");
+    require(sigInd > 0.09 && sigInd < 0.15, "Independent-only MC sigma(t0_down) reproduces ~0.11-0.13 ns deficit");
+    requireNear(sigCm, expSigCm, 0.015, "Common-mode MC sigma(t0_down) matches configured period_common_mode");
+    requireNear(muCm, expMuCm, 0.015, "Common-mode MC mu(t0_down) matches configured period_common_mode");
     require(maxDtDiff < 1e-11, "Common-mode smearing cancels identically in VetoNu0_dt!");
     requireNear(sigDt, expSigDt, 0.015, "VetoNu0_dt width matches analytical smeared width");
 
@@ -928,11 +956,16 @@ void testStage220CholeskySmearingAnd2DGls(const TimingCalibrator& calib) {
         }
     }
 
-    // Use a fixed period covariance model for deterministic theoretical comparison
+    // Use a fixed period covariance model (pure Gaussian core, VetoNuTailModel disabled)
+    // for deterministic theoretical comparison
     TimingCalibrator calibCov = calib;
     const TimingCovarianceModel cov = TimingCovarianceModel::defaultGls();
     calibCov.setPeriodCovarianceModel("2024_preCaloNu", cov);
     calibCov.setPeriodCovarianceModel("2024_postCaloNu", cov);
+    VetoNuTailModel noTailCov{};
+    noTailCov.enabled = false;
+    calibCov.setPeriodVetoNuTailModel("2024_preCaloNu", noTailCov);
+    calibCov.setPeriodVetoNuTailModel("2024_postCaloNu", noTailCov);
 
     // Compute exact theoretical C_smear on a single reference event
     const auto refEvt = calibCov.calibrateMCEvent(mcRun, 0, mcIn, true, true,

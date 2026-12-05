@@ -267,6 +267,7 @@ def write_runner_script(
     eos_subdir: str,
     emulate_data_hw: bool = False,
     export_dctr_tree: bool = False,
+    no_common_mode: bool = False,
 ) -> Path:
     scanner_mode = "mc-scan" if mode == "mc-scan" else "closure-eval"
     out_url_dir = f"{EOS_HOME_XRD_PREFIX}/{eos_subdir}/{mode}"
@@ -279,6 +280,8 @@ def write_runner_script(
         flag_parts.append("--is-mc --timing-calib timing_calib")
         if emulate_data_hw:
             flag_parts.append("--emulate-data-hw")
+        if no_common_mode:
+            flag_parts.append("--no-common-mode")
     else:
         flag_parts.append("--timing-calib timing_calib --grl-config grl_config_run3_full.yaml")
     if export_dctr_tree:
@@ -335,6 +338,7 @@ def main() -> None:
         help="Directory containing ref_offsets_run3.json, tof_maps_run3.json, mc_timing_calib.json",
     )
     parser.add_argument("--emulate-data-hw", action="store_true", help="Forward --emulate-data-hw to mc_timing_scanner (MC modes)")
+    parser.add_argument("--no-common-mode", action="store_true", help="Forward --no-common-mode to mc_timing_scanner (fluka-closure mode)")
     parser.add_argument("--export-dctr-tree", action="store_true", help="Forward --export-dctr-tree to mc_timing_scanner")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--memory-mb", type=int, default=4500)
@@ -364,6 +368,10 @@ def main() -> None:
     if emulate_data_hw and args.mode == "data-closure":
         print("[submit] Ignoring --emulate-data-hw in data-closure mode (MC-only flag).")
         emulate_data_hw = False
+    no_common_mode = bool(args.no_common_mode)
+    if no_common_mode and args.mode != "fluka-closure":
+        print(f"[submit] Ignoring --no-common-mode in {args.mode} mode (fluka-closure only flag).")
+        no_common_mode = False
 
     eos_subdir = args.eos_subdir.strip("/")
     stage_dir = resolve_condor_dir(args.condor_base) / args.mode
@@ -418,7 +426,7 @@ def main() -> None:
         print(
             f"[submit] Dry-run only: would submit {len(remaining)} jobs to schedd={schedd_label} "
             f"(first: {[j['job_id'] for j in remaining[:5]]}, emulate_data_hw={emulate_data_hw}, "
-            f"export_dctr_tree={args.export_dctr_tree})"
+            f"no_common_mode={no_common_mode}, export_dctr_tree={args.export_dctr_tree})"
         )
         return
 
@@ -438,6 +446,7 @@ def main() -> None:
         eos_subdir,
         emulate_data_hw=emulate_data_hw,
         export_dctr_tree=args.export_dctr_tree,
+        no_common_mode=no_common_mode,
     )
 
     if args.run_local:

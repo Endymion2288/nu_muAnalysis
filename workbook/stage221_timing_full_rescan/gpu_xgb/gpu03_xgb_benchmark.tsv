@@ -1,0 +1,4 @@
+benchmark	n_events	n_features	metric_name	cpu_metric	cuda_metric	abs_diff	max_abs_pred_diff	med_abs_pred_diff	cpu_wall_s	cuda_wall_s	speedup	parity_pass	med_rel_pred_diff
+s3_gbdt_5fold_200k	200000	10	ROC_AUC	0.912732	0.912737	5.675457995346633e-06	0.14011070132255554	0.004339152947068214	11.77	2.804	4.198	True	
+real_f7_energy_ml_3seed_400r	256450	62	R68_pct	21.9966	21.97291	0.023689			75.954	33.901	2.24	True	0.00911453552544117
+real_faser_xgb_classifier_400r	256450	62	ROC_AUC	0.971156	0.971132	2.340634992292756e-05	0.2568584382534027	0.0023794472217559814	27.932	12.739	2.193	True	

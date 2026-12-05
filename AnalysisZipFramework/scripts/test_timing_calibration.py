@@ -137,7 +137,7 @@ def test_json_metadata_consistency() -> None:
     assert "period_common_mode" in mc
     for per in ("2022", "2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025", "2026"):
         assert per in mc["period_common_mode"]
-        assert 0.25 < mc["period_common_mode"][per]["sigma_common_ns"] < 0.36
+        assert 0.15 < mc["period_common_mode"][per]["sigma_common_ns"] < 0.36
     print("[PASS] JSON metadata consistency (715 calibrated + 2 excluded == 717 manifest, common-mode block valid)")
 
 

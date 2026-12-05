@@ -40,7 +40,12 @@ STAGE199_DIR = (
 EOS_PHYS_200094 = Path("/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200094/phy/s0014/FaserMC-MC24_Genie_24_xing_angle_wo_caloNu_epos_k-200094-00000-00009-s0014-PHYS.root")
 EOS_PHYS_200164 = Path("/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200164/phy/master_dev/FaserMC-MC24_Genie_24_xing_angle_wo_caloNu_epos_k_FTFP_INCLXX-200164-00000-00009-master_dev-PHYS.root")
 T3_PILOT_ROOT = Path("/afs/cern.ch/user/x/xcheng/.gemini/antigravity-cli/brain/faf353d8-f5d1-40f0-a2a4-d17c790836e6/scratch/t3_pilot_4runs.root")
-T3_BINARY = REPO_ROOT / "build/t3_genie_hits_scanner"
+_T3_BIN_ENV = os.environ.get("NU_MU_T3_BINARY", "").strip()
+T3_BINARY = (
+    (Path(_T3_BIN_ENV) if Path(_T3_BIN_ENV).is_absolute() else (REPO_ROOT / _T3_BIN_ENV))
+    if _T3_BIN_ENV
+    else (REPO_ROOT / "build/t3_genie_hits_scanner")
+)
 TIMING_CALIB_DIR = REPO_ROOT / "AnalysisZipFramework/config/timing_calib"
 
 
@@ -635,6 +640,275 @@ class TestT5SystMlT3(unittest.TestCase):
         self.assertLessEqual(acc["neutron_edep_linked_lower_bound_pct"], acc["neutron_edep_linked_plus_inferred_heuristic_pct"] + 1e-9)
         self.assertLessEqual(acc["neutron_edep_linked_plus_inferred_heuristic_pct"], acc["neutron_edep_upper_bound_hidedx_pct"] + 1e-9)
         self.assertLessEqual(acc["neutron_edep_upper_bound_hidedx_pct"], acc["neutron_edep_upper_bound_all_unmatched_pct"] + 1e-9)
+
+    # ------------------------------------------------------------------
+    # (6) Stage 221 E6: T3 Missing-Upstream-HITS Gate & Zero Dilution
+    # ------------------------------------------------------------------
+    def test_06_t3_missing_hits_gate_and_zero_dilution(self) -> None:
+        def _make_gate_fixture(run_specs: list[tuple[int, int, int, int, int]]) -> tuple[dict[int, dict[str, int]], dict[str, np.ndarray]]:
+            """Build synthetic (run_summary, ev) for audit_hits_run_integrity.
+            Each spec is (run, n_sr, n_hits_matched, n_vtx_match, g4_nhits_per_evt).
+            """
+            rs: dict[int, dict[str, int]] = {}
+            runs_l, vtx_l, nh_l = [], [], []
+            for r, n_sr, n_hm, n_vm, nh_evt in run_specs:
+                rs[r] = {"n_gen": n_sr * 10, "n_fid_pz100": n_sr * 2, "n_kin_sr": n_sr, "n_hits_matched": n_hm}
+                runs_l.append(np.full(n_sr, r, dtype=np.int32))
+                vm = np.zeros(n_sr, dtype=bool)
+                vm[:n_vm] = True
+                vtx_l.append(vm)
+                nh_l.append(np.full((n_sr, 2), nh_evt, dtype=np.int32))
+            ev_syn = {
+                "run": np.concatenate(runs_l),
+                "hits_vtx_match": np.concatenate(vtx_l),
+                "g4_nhits": np.concatenate(nh_l, axis=0),
+            }
+            return rs, ev_syn
+
+        # Case 1: 100% HITS pass with default allow_missing_hits_runs=False
+        rs1, ev1 = _make_gate_fixture([(200093, 500, 500, 500, 2), (200139, 500, 500, 500, 2)])
+        res1 = t3.audit_hits_run_integrity(rs1, ev1, allow_missing_hits_runs=False, min_hits_present_runs=2)
+        self.assertEqual(res1["hits_present_runs"], [200093, 200139])
+        self.assertEqual(res1["missing_hits_runs"], [])
+        self.assertAlmostEqual(res1["integrity"]["hits_match_fraction_present_runs"], 1.0, places=9)
+
+        # Case 2: Zero-HITS run fails closed with default allow_missing_hits_runs=False
+        rs2, ev2 = _make_gate_fixture([(200082, 400, 0, 0, 0), (200093, 500, 500, 500, 2), (200139, 500, 500, 500, 2)])
+        with self.assertRaises(RuntimeError):
+            t3.audit_hits_run_integrity(rs2, ev2, allow_missing_hits_runs=False, min_hits_present_runs=2)
+
+        # Case 3: Zero-HITS run + 200092-like 99.76% run + 100% run pass with allow=True & agg >= 99.9%
+        rs3, ev3 = _make_gate_fixture([
+            (200082, 400, 0, 0, 0),
+            (200092, 418, 417, 417, 2),   # 99.7608% (>= 99.0% per-run)
+            (200139, 1000, 1000, 1000, 2),  # agg present = 1417/1418 = 99.9295% (>= 99.9%)
+        ])
+        res3 = t3.audit_hits_run_integrity(rs3, ev3, allow_missing_hits_runs=True, min_hits_present_runs=2)
+        self.assertEqual(res3["missing_hits_runs"], [200082])
+        self.assertEqual(res3["hits_present_runs"], [200092, 200139])
+        self.assertEqual(res3["integrity"]["min_per_run_hits_match_run_present"], 200092)
+        self.assertAlmostEqual(res3["integrity"]["min_per_run_hits_match_fraction_present"], 417.0 / 418.0, places=6)
+        self.assertEqual(res3["per_run"][200082]["hits_status"], "missing_upstream_hits")
+        self.assertEqual(res3["per_run"][200092]["hits_status"], "present")
+
+        # Case 4: Partial corruption (50%) on a present run fails closed even with allow=True
+        # Use 200,000 events in 200139 so aggregate (200100/200200 = 99.95%) >= 99.9%, isolating the per-run gate!
+        rs4, ev4 = _make_gate_fixture([
+            (200082, 400, 0, 0, 0),
+            (200093, 200, 100, 100, 1),
+            (200139, 200000, 200000, 200000, 2),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Per-run HITS matching gate failed"):
+            t3.audit_hits_run_integrity(rs4, ev4, allow_missing_hits_runs=True, min_hits_present_runs=2)
+
+        # Case 4b: Run with n_hits_matched=0 but non-zero g4_nhits stays classified as present and fails closed
+        rs4b, ev4b = _make_gate_fixture([
+            (200082, 100, 0, 0, 1),
+            (200093, 50000, 50000, 50000, 2),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Per-run HITS matching gate failed"):
+            t3.audit_hits_run_integrity(rs4b, ev4b, allow_missing_hits_runs=True, min_hits_present_runs=1)
+
+        # Case 4c: Aggregate gate failure (agg_gate=0.999) when EVERY present run passes per_run_gate=0.99
+        rs4c, ev4c = _make_gate_fixture([
+            (200093, 1000, 995, 995, 2),  # 99.5% >= 99.0%
+            (200139, 1000, 995, 995, 2),  # 99.5% >= 99.0%, agg = 99.5% < 99.9%
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Aggregate HITS-present matching"):
+            t3.audit_hits_run_integrity(rs4c, ev4c, allow_missing_hits_runs=True, min_hits_present_runs=2)
+
+        # Case 4d: Per-run vtx/hits < agg_gate (0.999) failure even when hits/sr == 100% and vtx/sr >= 99%
+        rs4d, ev4d = _make_gate_fixture([
+            (200093, 1000, 1000, 995, 2),   # vtx/hits = 0.995 < 0.999
+            (200139, 20000, 20000, 20000, 2),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Per-run HITS matching gate failed"):
+            t3.audit_hits_run_integrity(rs4d, ev4d, allow_missing_hits_runs=True, min_hits_present_runs=2)
+
+        # Case 4e: Counter upper-bound consistency, n_sr==0 handling, sentinel & unknown-run fail-closed checks
+        # (i) n_vtx > n_hits
+        rs_vgt, ev_vgt = _make_gate_fixture([(200093, 1000, 995, 1000, 2), (200139, 1000, 1000, 1000, 2)])
+        with self.assertRaisesRegex(RuntimeError, "Per-run HITS matching gate failed"):
+            t3.audit_hits_run_integrity(rs_vgt, ev_vgt, allow_missing_hits_runs=True, min_hits_present_runs=2)
+        # (ii) n_hits > n_sr
+        rs_hgt, ev_hgt = _make_gate_fixture([(200093, 1000, 1005, 1000, 2), (200139, 1000, 1000, 1000, 2)])
+        with self.assertRaisesRegex(RuntimeError, "Per-run HITS matching gate failed"):
+            t3.audit_hits_run_integrity(rs_hgt, ev_hgt, allow_missing_hits_runs=True, min_hits_present_runs=2)
+        # (iii) Clean n_sr == 0 run classified as "no_kin_sr", excluded from hits_present_runs floor
+        rs_z0, ev_z0 = _make_gate_fixture([(200088, 0, 0, 0, 0), (200093, 500, 500, 500, 2)])
+        with self.assertRaisesRegex(RuntimeError, "HITS-present run count below floor"):
+            t3.audit_hits_run_integrity(rs_z0, ev_z0, allow_missing_hits_runs=False, min_hits_present_runs=2)
+        res_z0 = t3.audit_hits_run_integrity(rs_z0, ev_z0, allow_missing_hits_runs=False, min_hits_present_runs=1)
+        self.assertEqual(res_z0["per_run"][200088]["hits_status"], "no_kin_sr")
+        self.assertEqual(res_z0["per_run"][200088]["hits_match_frac"], 0.0)
+        self.assertEqual(res_z0["hits_present_runs"], [200093])
+        # (iv) Corrupted n_sr == 0 with n_hits > 0 fails closed
+        rs_zbad, ev_zbad = _make_gate_fixture([(200088, 0, 5, 0, 0), (200093, 500, 500, 500, 2)])
+        with self.assertRaisesRegex(RuntimeError, "Corrupted zero-SR run"):
+            t3.audit_hits_run_integrity(rs_zbad, ev_zbad, allow_missing_hits_runs=True, min_hits_present_runs=1)
+        # (v) Invalid hits_vtx_match sentinel (-1) fails closed
+        rs_sent, ev_sent = _make_gate_fixture([(200093, 100, 100, 100, 2)])
+        ev_sent["hits_vtx_match"] = np.full(100, -1, dtype=np.int32)
+        with self.assertRaisesRegex(RuntimeError, "Invalid non-binary sentinel"):
+            t3.audit_hits_run_integrity(rs_sent, ev_sent, allow_missing_hits_runs=False, min_hits_present_runs=1)
+        # (vi) Unknown run in ev["run"] absent from run_summary fails closed
+        rs_unk, ev_unk = _make_gate_fixture([(200093, 100, 100, 100, 2)])
+        ev_unk["run"][-1] = 299999
+        with self.assertRaisesRegex(RuntimeError, "absent from run_summary"):
+            t3.audit_hits_run_integrity(rs_unk, ev_unk, allow_missing_hits_runs=False, min_hits_present_runs=1)
+
+        # Case 5: Below min_hits_present_runs floor fails closed
+        with self.assertRaisesRegex(RuntimeError, "HITS-present run count below floor"):
+            t3.audit_hits_run_integrity(rs3, ev3, allow_missing_hits_runs=True, min_hits_present_runs=3)
+
+        # Case 6: 2-run task1_truth_dissection fixture verifies full-run PHYS counts + zero HITS dilution
+        # Run 200082 (nominal 2022_2023, missing HITS) + Run 200093 (nominal 2024_noCaloNu, present HITS)
+        n_per_run = 6  # per run: 2 Zone-A S0, 2 Zone-B S1-pass, 2 Zone-B S1-fail (prompt dt=0.5 ns)
+        n_tot = 2 * n_per_run
+        run_arr = np.array([200082] * n_per_run + [200093] * n_per_run, dtype=np.int32)
+        q_red = np.zeros((n_tot, 2), dtype=np.float32)
+        q_raw = np.zeros((n_tot, 2), dtype=np.float32)
+        vn_dt = np.zeros((n_tot, 2), dtype=np.float32)
+        vn_w = np.full((n_tot, 2), 6.0, dtype=np.float32)
+        vn_st = np.zeros((n_tot, 2), dtype=np.int32)
+        vn_valid = np.ones((n_tot, 2), dtype=bool)
+        g4_nhits = np.zeros((n_tot, 2), dtype=np.int32)
+        g4_dom_cat = np.zeros((n_tot, 2), dtype=np.int32)
+        g4_dom_ke = np.zeros((n_tot, 2), dtype=np.float32)
+        g4_dom_cos = np.zeros((n_tot, 2), dtype=np.float32)
+        g4_dedx = np.zeros((n_tot, 2), dtype=np.float32)
+        g4_t_ew = np.zeros((n_tot, 2), dtype=np.float32)
+        g4_sum_e = np.zeros((n_tot, 2), dtype=np.float32)
+        g4_prov_nhits = np.zeros((n_tot, 2, 3), dtype=np.int32)
+        g4_prov_sum_e = np.zeros((n_tot, 2, 3), dtype=np.float32)
+        g4_prov_qfrac = np.zeros((n_tot, 2, 3), dtype=np.float32)
+        g4_prov_lead_e = np.zeros((n_tot, 2, 3), dtype=np.float32)
+        g4_dom_prov = np.full((n_tot, 2), -1, dtype=np.int32)
+
+        for r_idx, base in enumerate((0, n_per_run)):
+            # 0,1: Zone-A (quiet VetoNu)
+            q_red[base:base + 2, :] = 5.0
+            q_raw[base:base + 2, :] = 5.0
+            # 2,3: Zone-B S1-pass (both layers active, delayed dt=6.0 ns)
+            q_red[base + 2:base + 4, :] = 80.0
+            q_raw[base + 2:base + 4, :] = 80.0
+            vn_dt[base + 2:base + 4, :] = 6.0
+            # 4,5: Zone-B S1-fail (both layers active, prompt dt=0.5 ns)
+            q_red[base + 4:base + 6, :] = 80.0
+            q_raw[base + 4:base + 6, :] = 80.0
+            vn_dt[base + 4:base + 6, :] = 0.5
+
+            if r_idx == 1:
+                # Present HITS on 200093 (protons, cat=1, linked provenance=0)
+                g4_nhits[base:base + n_per_run, :] = 2
+                g4_dom_cat[base:base + n_per_run, :] = 1
+                g4_dom_ke[base:base + n_per_run, :] = 120.0
+                g4_dom_cos[base:base + n_per_run, :] = 0.85
+                g4_dedx[base:base + n_per_run, :] = 0.65
+                g4_t_ew[base:base + n_per_run, :] = 5.0
+                g4_sum_e[base:base + n_per_run, :] = 4.0
+                g4_prov_nhits[base:base + n_per_run, :, 0] = 2
+                g4_prov_sum_e[base:base + n_per_run, :, 0] = 4.0
+                g4_prov_qfrac[base:base + n_per_run, :, 0] = 1.0
+                g4_prov_lead_e[base:base + n_per_run, :, 0] = 4.0
+                g4_dom_prov[base:base + n_per_run, :] = 0
+
+        ev_t1 = {
+            "run": run_arr,
+            "vn_q_red": q_red,
+            "vn_q_raw": q_raw,
+            "vn_dt": vn_dt,
+            "vn_dt_tgeom": vn_dt,
+            "vn_dt_trim": vn_dt,
+            "vn_t0_mc": np.zeros((n_tot, 2), dtype=np.float32),
+            "vn_sigma": np.full((n_tot, 2), 0.5, dtype=np.float32),
+            "sigma_t0_down": np.full(n_tot, 0.2, dtype=np.float32),
+            "vn_width": vn_w,
+            "vn_st": vn_st,
+            "vn_valid": vn_valid,
+            "n_down_used": np.full(n_tot, 6, dtype=np.int32),
+            "ndof_down": np.full(n_tot, 5, dtype=np.int32),
+            "chi2_down": np.full(n_tot, 4.0, dtype=np.float32),
+            "t0_down": np.zeros(n_tot, dtype=np.float32),
+            "n_down_tgeom": np.full(n_tot, 6, dtype=np.int32),
+            "ndof_down_tgeom": np.full(n_tot, 5, dtype=np.int32),
+            "chi2_down_tgeom": np.full(n_tot, 4.0, dtype=np.float32),
+            "t0_down_tgeom": np.zeros(n_tot, dtype=np.float32),
+            "n_down_trim": np.full(n_tot, 6, dtype=np.int32),
+            "ndof_down_trim": np.full(n_tot, 5, dtype=np.int32),
+            "chi2_down_trim": np.full(n_tot, 4.0, dtype=np.float32),
+            "t0_down_trim": np.zeros(n_tot, dtype=np.float32),
+            "vn_z_comb": np.where(vn_dt[:, 0] > 3.0, 6.0, 0.5).astype(np.float32),
+            "vn_z_comb_tgeom": np.where(vn_dt[:, 0] > 3.0, 6.0, 0.5).astype(np.float32),
+            "vn_z_comb_trim": np.where(vn_dt[:, 0] > 3.0, 6.0, 0.5).astype(np.float32),
+            "delta_chi2_back": np.where(vn_dt[:, 0] > 3.0, 20.0, 0.0).astype(np.float32),
+            "delta_chi2_back_tgeom": np.where(vn_dt[:, 0] > 3.0, 20.0, 0.0).astype(np.float32),
+            "delta_chi2_back_trim": np.where(vn_dt[:, 0] > 3.0, 20.0, 0.0).astype(np.float32),
+            "truth_dec_z": np.full(n_tot, -2600.0, dtype=np.float32),
+            "g4_nhits": g4_nhits,
+            "g4_dom_cat": g4_dom_cat,
+            "g4_dom_ke_mev": g4_dom_ke,
+            "g4_dom_cos_back": g4_dom_cos,
+            "g4_dedx": g4_dedx,
+            "g4_t_ew": g4_t_ew,
+            "g4_t_first": np.where(g4_nhits > 0, g4_t_ew, np.nan).astype(np.float32),
+            "g4_sum_e_mev": g4_sum_e,
+            "g4_sum_quenched_e_mev": g4_sum_e.copy(),
+            "g4_prov_nhits": g4_prov_nhits,
+            "g4_prov_sum_e_mev": g4_prov_sum_e,
+            "g4_prov_charge_frac": g4_prov_qfrac,
+            "g4_prov_lead_e_mev": g4_prov_lead_e,
+            "g4_dom_prov": g4_dom_prov,
+            "g4_lead_prov": g4_dom_prov.copy(),
+            "g4_linked_neutron_e_mev": np.zeros((n_tot, 2), dtype=np.float32),
+            "g4_inferred_neutron_e_mev": np.zeros((n_tot, 2), dtype=np.float32),
+            "g4_unmatched_hidedx_e_mev": np.zeros((n_tot, 2), dtype=np.float32),
+            "g4_unmatched_tot_e_mev": np.zeros((n_tot, 2), dtype=np.float32),
+            "g4_link_mismatch_bound_e_mev": np.zeros((n_tot, 2), dtype=np.float32),
+            "g4_nhits_bc_missing": np.zeros((n_tot, 2), dtype=np.int32),
+            "g4_nhits_multi_in_vtx": np.zeros((n_tot, 2), dtype=np.int32),
+            "g4_nhits_no_prim_chain": np.zeros((n_tot, 2), dtype=np.int32),
+            "g4_nhits_noncausal": np.zeros((n_tot, 2), dtype=np.int32),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            res_t1 = t3.task1_truth_dissection(ev_t1, mode="Trimmed3Sigma", out_dir=Path(td), hits_present_runs=[200093])
+        for sc_key in ("nominal_ftfp_bert_30ab", "all_69_runs"):
+            sc = res_t1[sc_key]
+            # PHYS-only totals include ALL runs (both 200082 and 200093)
+            self.assertEqual(sc["n_kin_sr"], 12)
+            self.assertEqual(sc["n_zoneA_s0"], 4)
+            self.assertEqual(sc["n_zoneB"], 8)
+            self.assertEqual(sc["n_s1"], 8)  # 4 Zone-A + 4 Zone-B S1-pass
+            # HITS-present scope excludes 200082 cleanly
+            self.assertEqual(sc["hits_present_runs_in_scope"], [200093])
+            self.assertEqual(sc["missing_hits_runs_in_scope"], [200082])
+            self.assertEqual(sc["n_kin_sr_hits_present"], 6)
+            self.assertEqual(sc["n_zoneB_hits_present"], 4)
+            self.assertEqual(sc["total_zoneB_fail_S1_all_runs"], 4)
+            self.assertEqual(sc["excluded_missing_hits_zoneB_fail_S1"], 2)
+            # Zero "none" (cat_id=0) dilution in species_rows
+            self.assertEqual(len(sc["species_rows"]), 1)
+            self.assertEqual(sc["species_rows"][0]["cat_id"], 1)
+            self.assertAlmostEqual(sc["species_rows"][0]["frac_zoneB_pct"], 100.0, places=6)
+            # Zero bogus electronic_noise_no_g4 & zero unexplained failures
+            anom = sc["anomaly_accounting_s1_fail"]
+            self.assertEqual(anom["total_zoneB_fail_S1"], 2)
+            self.assertEqual(anom["electronic_noise_no_g4"], 0)
+            self.assertEqual(anom["active_prompt_or_small_delay"], 2)
+            self.assertEqual(anom["unexplained"], 0)
+            # Zero zero_hit_events across all 3 ancestry provenance scopes
+            for sub_k in ("zoneB_active", "zoneB_s1_active", "sr_all_plates"):
+                self.assertEqual(sc["ancestry_provenance"][sub_k]["zero_hit_events"], 0)
+
+        # Positive control: WITHOUT hits_present_runs filter, missing-HITS run 200082 DOES cause
+        # 50% cat_id=0 ("none") dilution & bogus electronic_noise_no_g4 == 2!
+        with tempfile.TemporaryDirectory() as td:
+            res_unfilt = t3.task1_truth_dissection(ev_t1, mode="Trimmed3Sigma", out_dir=Path(td), hits_present_runs=None)
+        sc_u = res_unfilt["nominal_ftfp_bert_30ab"]
+        cat_ids_u = {r["cat_id"]: r["frac_zoneB_pct"] for r in sc_u["species_rows"]}
+        self.assertIn(0, cat_ids_u)
+        self.assertAlmostEqual(cat_ids_u[0], 50.0, places=6)
+        self.assertEqual(sc_u["anomaly_accounting_s1_fail"]["electronic_noise_no_g4"], 2)
 
 
 if __name__ == "__main__":

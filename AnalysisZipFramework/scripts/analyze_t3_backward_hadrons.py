@@ -625,7 +625,207 @@ def summarize_hits_ancestry_accounting(
     }
 
 
-def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) -> dict[str, Any]:
+def audit_hits_run_integrity(
+    run_summary: dict[int, dict[str, int]],
+    ev: dict[str, np.ndarray],
+    *,
+    allow_missing_hits_runs: bool = False,
+    min_hits_present_runs: int = 50,
+    agg_gate: float = 0.999,
+    per_run_gate: float = 0.99,
+) -> dict[str, Any]:
+    """Audit per-run and aggregate Geant4 HITS matching with fail-closed gates.
+
+    A run is classified as ``missing_upstream_hits`` ONLY when it has kinematic-SR
+    events (``n_kin_sr > 0``) AND strictly zero HITS records across all three
+    counters (``n_hits_matched == 0``, ``hits_vtx_match == 0``, ``g4_nhits == 0``).
+    Any partial corruption stays in ``present`` and trips the fail-closed gates.
+    """
+    runs_arr = np.asarray(ev["run"], dtype=np.int64)
+    vtx_raw = np.asarray(ev["hits_vtx_match"])
+    if vtx_raw.dtype != np.bool_:
+        if np.issubdtype(vtx_raw.dtype, np.floating) and not np.all(np.isfinite(vtx_raw)):
+            raise RuntimeError("Non-finite values found in ev['hits_vtx_match']")
+        if not np.all((vtx_raw == 0) | (vtx_raw == 1)):
+            raise RuntimeError("Invalid non-binary sentinel values found in ev['hits_vtx_match']")
+    vtx_arr = vtx_raw.astype(bool)
+    if len(runs_arr) != len(vtx_arr):
+        raise RuntimeError(f"Length mismatch: len(ev['run'])={len(runs_arr)} != len(ev['hits_vtx_match'])={len(vtx_arr)}")
+
+    has_g4_nhits = "g4_nhits" in ev
+    if has_g4_nhits:
+        g4_raw = np.asarray(ev["g4_nhits"])
+        if len(g4_raw) != len(runs_arr):
+            raise RuntimeError(f"Length mismatch: len(ev['g4_nhits'])={len(g4_raw)} != len(ev['run'])={len(runs_arr)}")
+        if g4_raw.size > 0 and np.any(g4_raw < 0):
+            raise RuntimeError("Negative hit counts found in ev['g4_nhits']")
+        g4_evt_sum = g4_raw.sum(axis=1, dtype=np.int64) if g4_raw.ndim >= 2 else g4_raw.astype(np.int64)
+    else:
+        g4_evt_sum = np.zeros(len(runs_arr), dtype=np.int64)
+
+    summary_runs_set = {int(r) for r in run_summary.keys()}
+    n_vtx_by_run: dict[int, int] = {}
+    g4_nhits_by_run: dict[int, int] = {}
+    if len(runs_arr) > 0:
+        uniq_runs, inv = np.unique(runs_arr, return_inverse=True)
+        unknown_runs = sorted(int(r) for r in uniq_runs if int(r) not in summary_runs_set)
+        if unknown_runs:
+            raise RuntimeError(f"ev['run'] contains run(s) absent from run_summary: {unknown_runs}")
+        vtx_sums = np.bincount(inv, weights=vtx_arr.astype(np.int64))
+        g4_sums = np.bincount(inv, weights=g4_evt_sum)
+        for idx, r_val in enumerate(uniq_runs):
+            ri = int(r_val)
+            n_vtx_by_run[ri] = int(round(float(vtx_sums[idx])))
+            g4_nhits_by_run[ri] = int(round(float(g4_sums[idx])))
+
+    hits_present_runs: list[int] = []
+    missing_hits_runs: list[int] = []
+    per_run: dict[int, dict[str, Any]] = {}
+
+    for r in sorted(run_summary):
+        rs = run_summary[r]
+        n_sr_r = int(rs.get("n_kin_sr", 0))
+        n_hits_r = int(rs.get("n_hits_matched", 0))
+        n_vtx_r = int(n_vtx_by_run.get(r, 0))
+        g4_nhits_r = int(g4_nhits_by_run.get(r, 0))
+        if n_sr_r < 0 or n_hits_r < 0 or n_vtx_r < 0 or g4_nhits_r < 0:
+            raise RuntimeError(
+                f"Negative HITS integrity counter on run {r}: "
+                f"n_kin_sr={n_sr_r}, n_hits_matched={n_hits_r}, n_vtx={n_vtx_r}, g4_nhits={g4_nhits_r}"
+            )
+        if n_sr_r == 0:
+            if n_hits_r > 0 or n_vtx_r > 0 or g4_nhits_r > 0:
+                raise RuntimeError(
+                    f"Corrupted zero-SR run {r}: n_kin_sr=0 but "
+                    f"n_hits_matched={n_hits_r}, n_vtx={n_vtx_r}, g4_nhits={g4_nhits_r}"
+                )
+            hits_status = "no_kin_sr"
+            hits_match_frac = 0.0
+        elif n_hits_r == 0 and n_vtx_r == 0 and g4_nhits_r == 0:
+            hits_status = "missing_upstream_hits"
+            missing_hits_runs.append(int(r))
+            hits_match_frac = 0.0
+        else:
+            hits_status = "present"
+            hits_present_runs.append(int(r))
+            hits_match_frac = n_hits_r / n_sr_r
+        per_run[int(r)] = {
+            "hits_status": hits_status,
+            "n_hits_vtx_match": n_vtx_r,
+            "hits_match_frac": hits_match_frac,
+            "g4_nhits_sum": g4_nhits_r,
+        }
+
+    if missing_hits_runs and not allow_missing_hits_runs:
+        raise RuntimeError(
+            f"Upstream HITS missing on {len(missing_hits_runs)} run(s) {missing_hits_runs}; "
+            "pass --allow-missing-hits-runs to audit HITS-present runs only."
+        )
+
+    if len(hits_present_runs) < int(min_hits_present_runs):
+        raise RuntimeError(
+            f"HITS-present run count below floor: {len(hits_present_runs)} < min_hits_present_runs={min_hits_present_runs}"
+        )
+
+    per_run_failures: list[str] = []
+    min_per_run_frac = 1.0
+    min_per_run_id: int | None = None
+    present_sr = 0
+    present_hits = 0
+    present_vtx = 0
+    for r in hits_present_runs:
+        n_sr_r = int(run_summary[r].get("n_kin_sr", 0))
+        n_hits_r = int(run_summary[r].get("n_hits_matched", 0))
+        n_vtx_r = int(per_run[r]["n_hits_vtx_match"])
+        present_sr += n_sr_r
+        present_hits += n_hits_r
+        present_vtx += n_vtx_r
+        if n_sr_r > 0:
+            frac_h = n_hits_r / n_sr_r
+            frac_v = n_vtx_r / n_sr_r
+            frac_vg = n_vtx_r / max(n_hits_r, 1)
+            if min_per_run_id is None or frac_h < min_per_run_frac:
+                min_per_run_frac = frac_h
+                min_per_run_id = int(r)
+            if (
+                n_hits_r > n_sr_r
+                or n_vtx_r > n_sr_r
+                or n_vtx_r > n_hits_r
+                or frac_h < per_run_gate
+                or frac_v < per_run_gate
+                or frac_vg < agg_gate
+            ):
+                per_run_failures.append(
+                    f"run={r} (hits={n_hits_r}/{n_sr_r}={frac_h:.6f}, vtx={n_vtx_r}/{n_sr_r}={frac_v:.6f}, vtx/hits={frac_vg:.6f})"
+                )
+
+    if per_run_failures:
+        raise RuntimeError(
+            f"Per-run HITS matching gate failed (per_run_gate={per_run_gate:.4f}, vtx/hits>={agg_gate:.4f}) "
+            f"on {len(per_run_failures)} HITS-present run(s): {'; '.join(per_run_failures[:10])}"
+        )
+
+    if present_sr <= 0:
+        raise RuntimeError("No kinematic-SR events found across HITS-present runs.")
+
+    present_match_frac = present_hits / present_sr
+    present_vtx_frac = present_vtx / present_sr
+    vtx_given_matched_frac = present_vtx / max(present_hits, 1)
+    if (
+        present_match_frac < agg_gate
+        or present_vtx_frac < agg_gate
+        or vtx_given_matched_frac < agg_gate
+    ):
+        raise RuntimeError(
+            f"Aggregate HITS-present matching below {100.0 * agg_gate:.2f}% gate: "
+            f"match={present_match_frac:.6f}, vtx={present_vtx_frac:.6f}, "
+            f"vtx_given_matched={vtx_given_matched_frac:.6f} "
+            f"(present_runs={len(hits_present_runs)}, missing_runs={len(missing_hits_runs)})"
+        )
+
+    tot_gen = sum(int(v.get("n_gen", 0)) for v in run_summary.values())
+    tot_fid = sum(int(v.get("n_fid_pz100", 0)) for v in run_summary.values())
+    tot_sr = sum(int(v.get("n_kin_sr", 0)) for v in run_summary.values())
+    tot_hits = sum(int(v.get("n_hits_matched", 0)) for v in run_summary.values())
+    tot_vtx_match = int(np.count_nonzero(vtx_arr))
+    missing_sr = sum(int(run_summary[r].get("n_kin_sr", 0)) for r in missing_hits_runs)
+    match_frac = tot_hits / max(tot_sr, 1)
+    vtx_match_frac = tot_vtx_match / max(tot_sr, 1)
+
+    integrity = {
+        "total_gen_events": tot_gen,
+        "total_fid_pz100": tot_fid,
+        "total_kin_sr": tot_sr,
+        "total_hits_matched": tot_hits,
+        "total_hits_vtx_match": tot_vtx_match,
+        "hits_match_fraction": match_frac,
+        "hits_vtx_match_fraction": vtx_match_frac,
+        "n_hits_present_runs": len(hits_present_runs),
+        "n_missing_hits_runs": len(missing_hits_runs),
+        "hits_present_runs": hits_present_runs,
+        "missing_hits_runs": missing_hits_runs,
+        "total_kin_sr_hits_present": present_sr,
+        "total_kin_sr_missing_hits": missing_sr,
+        "hits_match_fraction_present_runs": present_match_frac,
+        "hits_vtx_match_fraction_present_runs": present_vtx_frac,
+        "hits_vtx_given_matched_fraction": vtx_given_matched_frac,
+        "min_per_run_hits_match_fraction_present": min_per_run_frac,
+        "min_per_run_hits_match_run_present": min_per_run_id,
+    }
+    return {
+        "hits_present_runs": hits_present_runs,
+        "missing_hits_runs": missing_hits_runs,
+        "per_run": per_run,
+        "integrity": integrity,
+    }
+
+
+def task1_truth_dissection(
+    ev: dict[str, np.ndarray],
+    mode: str,
+    out_dir: Path,
+    hits_present_runs: list[int] | set[int] | np.ndarray | None = None,
+) -> dict[str, Any]:
     """Task 1: Dissect VetoNuHits + TruthEvent backward species, kinematics, topology & 100% anomaly classification."""
     nom_runs = np.array(
         list(GEOM_TRIPLETS["2022_2023"]["FTFP_BERT"])
@@ -635,6 +835,13 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
     )
     m_nom = np.isin(ev["run"], nom_runs)
     sel = evaluate_selection_masks(ev, mode=mode, use_raw40=False)
+
+    if hits_present_runs is not None:
+        hits_present_set = {int(r) for r in hits_present_runs}
+        m_hits_present = np.isin(ev["run"], np.array(sorted(hits_present_set), dtype=np.int32))
+    else:
+        hits_present_set = None
+        m_hits_present = np.ones(len(ev["run"]), dtype=bool)
 
     # Dissect on Nominal FTFP_BERT 30 ab^-1 first, AND record all-69 runs cross-check
     results: dict[str, Any] = {}
@@ -655,66 +862,88 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
         n_fasernu = int(np.count_nonzero(z_vtx < -1850.0))
         n_lead = int(np.count_nonzero(z_vtx >= -1850.0))
 
-        # Primary active layer: higher q_red when both active, else the single active layer
+        # Primary active layer (PHYS-only kinematics/charge asymmetry across full scope)
         q_red_b = np.where(np.isfinite(ev["vn_q_red"][m_zb]), ev["vn_q_red"][m_zb], -1.0)
         prim_idx = np.where(topo_v0, 0, np.where(topo_v1, 1, np.where(q_red_b[:, 1] >= q_red_b[:, 0], 1, 0)))
         rows_b = np.arange(n_zb)
-        prim_cat = ev["g4_dom_cat"][m_zb][rows_b, prim_idx]
-        prim_ke = ev["g4_dom_ke_mev"][m_zb][rows_b, prim_idx]
-        prim_cos = ev["g4_dom_cos_back"][m_zb][rows_b, prim_idx]
-        prim_dedx = ev["g4_dedx"][m_zb][rows_b, prim_idx]
-        prim_tew = ev["g4_t_ew"][m_zb][rows_b, prim_idx]
         prim_dt = sel["dt"][m_zb][rows_b, prim_idx]
-        prim_w = ev["vn_width"][m_zb][rows_b, prim_idx]
-        prim_nh = ev["g4_nhits"][m_zb][rows_b, prim_idx]
         denom_q = np.maximum(q_red_b[:, 0], 0.0) + np.maximum(q_red_b[:, 1], 0.0)
         denom_q_safe = np.where(denom_q > 0.0, denom_q, 1.0)
         aq = np.where(denom_q > 0.0, (np.maximum(q_red_b[:, 1], 0.0) - np.maximum(q_red_b[:, 0], 0.0)) / denom_q_safe, 0.0)
 
+        # HITS-dependent truth dissection restricted strictly to HITS-present runs (zero dilution!)
+        scope_runs_unique = sorted(int(r) for r in np.unique(ev["run"][m_scope])) if n_sr > 0 else []
+        if hits_present_set is None:
+            hits_present_in_scope = list(scope_runs_unique)
+            missing_hits_in_scope: list[int] = []
+        else:
+            hits_present_in_scope = [r for r in scope_runs_unique if r in hits_present_set]
+            missing_hits_in_scope = [r for r in scope_runs_unique if r not in hits_present_set]
+
+        m_scope_hits = m_scope & m_hits_present
+        m_zb_hits = m_scope_hits & sel["zone_b"]
+        n_sr_hits = int(np.count_nonzero(m_scope_hits))
+        n_zb_hits = int(np.count_nonzero(m_zb_hits))
+
+        act_bh = sel["act"][m_zb_hits]
+        topo_both_h = act_bh[:, 0] & act_bh[:, 1]
+        topo_v1_h = (~act_bh[:, 0]) & act_bh[:, 1]
+        topo_v0_h = act_bh[:, 0] & (~act_bh[:, 1])
+        q_red_bh = np.where(np.isfinite(ev["vn_q_red"][m_zb_hits]), ev["vn_q_red"][m_zb_hits], -1.0)
+        prim_idx_h = np.where(topo_v0_h, 0, np.where(topo_v1_h, 1, np.where(q_red_bh[:, 1] >= q_red_bh[:, 0], 1, 0)))
+        rows_bh = np.arange(n_zb_hits)
+        prim_cat_h = ev["g4_dom_cat"][m_zb_hits][rows_bh, prim_idx_h]
+        prim_ke_h = ev["g4_dom_ke_mev"][m_zb_hits][rows_bh, prim_idx_h]
+        prim_cos_h = ev["g4_dom_cos_back"][m_zb_hits][rows_bh, prim_idx_h]
+        prim_dedx_h = ev["g4_dedx"][m_zb_hits][rows_bh, prim_idx_h]
+        prim_dt_h = sel["dt"][m_zb_hits][rows_bh, prim_idx_h]
+
         species_rows = []
-        s1_zb = sel["passed_s1"][m_zb]
-        s2_zb = sel["passed_s2"][m_zb]
+        s1_zb_all = sel["passed_s1"][m_zb]
+        s1_zb_h = sel["passed_s1"][m_zb_hits]
+        s2_zb_h = sel["passed_s2"][m_zb_hits]
         for cat_id, cat_name in G4_CAT_NAMES.items():
-            mc = prim_cat == cat_id
+            mc = prim_cat_h == cat_id
             cnt = int(np.count_nonzero(mc))
             if cnt == 0:
                 continue
-            ke_st = _core_stats(prim_ke[mc])
-            cos_st = _core_stats(prim_cos[mc])
-            dedx_st = _core_stats(prim_dedx[mc])
-            dt_st = _core_stats(prim_dt[mc])
+            ke_st = _core_stats(prim_ke_h[mc])
+            cos_st = _core_stats(prim_cos_h[mc])
+            dedx_st = _core_stats(prim_dedx_h[mc])
+            dt_st = _core_stats(prim_dt_h[mc])
             species_rows.append({
                 "scope": scope_name,
                 "cat_id": cat_id,
                 "species": cat_name,
                 "count": cnt,
-                "frac_zoneB_pct": 100.0 * cnt / max(n_zb, 1),
-                "both_pct": 100.0 * int(np.count_nonzero(mc & topo_both)) / cnt,
-                "vn1_only_pct": 100.0 * int(np.count_nonzero(mc & topo_v1)) / cnt,
-                "vn0_only_pct": 100.0 * int(np.count_nonzero(mc & topo_v0)) / cnt,
-                "s1_rescue_pct": 100.0 * int(np.count_nonzero(mc & s1_zb)) / cnt,
-                "s2_rescue_pct": 100.0 * int(np.count_nonzero(mc & s2_zb)) / cnt,
+                "frac_zoneB_pct": 100.0 * cnt / max(n_zb_hits, 1),
+                "both_pct": 100.0 * int(np.count_nonzero(mc & topo_both_h)) / cnt,
+                "vn1_only_pct": 100.0 * int(np.count_nonzero(mc & topo_v1_h)) / cnt,
+                "vn0_only_pct": 100.0 * int(np.count_nonzero(mc & topo_v0_h)) / cnt,
+                "s1_rescue_pct": 100.0 * int(np.count_nonzero(mc & s1_zb_h)) / cnt,
+                "s2_rescue_pct": 100.0 * int(np.count_nonzero(mc & s2_zb_h)) / cnt,
                 "ke_med_MeV": ke_st["median"],
                 "cos_back_med": cos_st["median"],
                 "dedx_med_MeV_mm": dedx_st["median"],
                 "dt_med_ns": dt_st["median"],
             })
 
-        # 100% mutually-exclusive anomaly accounting for ALL Zone B failures under S1
-        fail = ~s1_zb
+        # 100% mutually-exclusive anomaly accounting for ALL Zone B failures under S1 (HITS-present runs only)
+        n_fail_all_runs = int(np.count_nonzero(~s1_zb_all))
+        fail = ~s1_zb_h
         n_fail = int(np.count_nonzero(fail))
-        st_b = ev["vn_st"][m_zb]
-        w_b = ev["vn_width"][m_zb]
-        dt_b = sel["dt"][m_zb]
-        vok_b = ev["vn_valid"][m_zb].astype(bool)
-        nh_b = ev["g4_nhits"][m_zb]
-        nd_b = ev["n_down_used"][m_zb] if mode == "AllValid" else (ev["n_down_tgeom"][m_zb] if mode == "TimingGeom" else ev["n_down_trim"][m_zb])
-        down_ok_b = sel["down_ok"][m_zb]
+        st_b = ev["vn_st"][m_zb_hits]
+        w_b = ev["vn_width"][m_zb_hits]
+        dt_b = sel["dt"][m_zb_hits]
+        vok_b = ev["vn_valid"][m_zb_hits].astype(bool)
+        nh_b = ev["g4_nhits"][m_zb_hits]
+        nd_b = ev["n_down_used"][m_zb_hits] if mode == "AllValid" else (ev["n_down_tgeom"][m_zb_hits] if mode == "TimingGeom" else ev["n_down_trim"][m_zb_hits])
+        down_ok_b = sel["down_ok"][m_zb_hits]
 
-        act_no_g4 = (~act_b[:, 0] | (nh_b[:, 0] == 0)) & (~act_b[:, 1] | (nh_b[:, 1] == 0))
-        any_act_sat = (act_b[:, 0] & ((st_b[:, 0] & 4) != 0)) | (act_b[:, 1] & ((st_b[:, 1] & 4) != 0))
-        any_act_cbfail = (act_b[:, 0] & (~vok_b[:, 0]) & ((st_b[:, 0] & 4) == 0)) | (act_b[:, 1] & (~vok_b[:, 1]) & ((st_b[:, 1] & 4) == 0))
-        any_act_width = (act_b[:, 0] & vok_b[:, 0] & ((w_b[:, 0] >= 19.5) | (w_b[:, 0] <= 1.5))) | (act_b[:, 1] & vok_b[:, 1] & ((w_b[:, 1] >= 19.5) | (w_b[:, 1] <= 1.5)))
+        act_no_g4 = (~act_bh[:, 0] | (nh_b[:, 0] == 0)) & (~act_bh[:, 1] | (nh_b[:, 1] == 0))
+        any_act_sat = (act_bh[:, 0] & ((st_b[:, 0] & 4) != 0)) | (act_bh[:, 1] & ((st_b[:, 1] & 4) != 0))
+        any_act_cbfail = (act_bh[:, 0] & (~vok_b[:, 0]) & ((st_b[:, 0] & 4) == 0)) | (act_bh[:, 1] & (~vok_b[:, 1]) & ((st_b[:, 1] & 4) == 0))
+        any_act_width = (act_bh[:, 0] & vok_b[:, 0] & ((w_b[:, 0] >= 19.5) | (w_b[:, 0] <= 1.5))) | (act_bh[:, 1] & vok_b[:, 1] & ((w_b[:, 1] >= 19.5) | (w_b[:, 1] <= 1.5)))
 
         # Timing threshold per active topology
         c_noise = fail & act_no_g4
@@ -730,16 +959,18 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
         c_width = rem & any_act_width
         rem = rem & (~c_width)
         # Remaining failures must be dt <= threshold OR dt >= 22 ns on at least one active layer
-        has_late = (act_b[:, 0] & (dt_b[:, 0] >= 22.0)) | (act_b[:, 1] & (dt_b[:, 1] >= 22.0))
+        has_late = (act_bh[:, 0] & (dt_b[:, 0] >= 22.0)) | (act_bh[:, 1] & (dt_b[:, 1] >= 22.0))
         c_late = rem & has_late
         rem = rem & (~c_late)
-        has_prompt_2 = topo_both & ((dt_b[:, 0] <= 2.2) | (dt_b[:, 1] <= 2.2))
-        has_prompt_1 = (topo_v0 & (dt_b[:, 0] <= 3.0)) | (topo_v1 & (dt_b[:, 1] <= 3.0))
+        has_prompt_2 = topo_both_h & ((dt_b[:, 0] <= 2.2) | (dt_b[:, 1] <= 2.2))
+        has_prompt_1 = (topo_v0_h & (dt_b[:, 0] <= 3.0)) | (topo_v1_h & (dt_b[:, 1] <= 3.0))
         c_prompt = rem & (has_prompt_2 | has_prompt_1)
         c_unexp = rem & (~c_prompt)
 
         anomaly_counts = {
             "total_zoneB_fail_S1": n_fail,
+            "total_zoneB_fail_S1_all_runs": n_fail_all_runs,
+            "excluded_missing_hits_zoneB_fail_S1": n_fail_all_runs - n_fail,
             "electronic_noise_no_g4": int(np.count_nonzero(c_noise)),
             "downstream_lt2_hits": int(np.count_nonzero(c_down_miss)),
             "downstream_chi2_ge_5": int(np.count_nonzero(c_down_chi2)),
@@ -752,14 +983,20 @@ def task1_truth_dissection(ev: dict[str, np.ndarray], mode: str, out_dir: Path) 
         }
         assert anomaly_counts["unexplained"] == 0, f"Unexplained S1 Zone B failures: {anomaly_counts}"
 
-        anc_zb = summarize_hits_ancestry_accounting(ev, mask=m_zb, scope_name=f"{scope_name}_zoneB_active", active_mask=sel["act"])
-        anc_s1 = summarize_hits_ancestry_accounting(ev, mask=m_zb & sel["passed_s1"], scope_name=f"{scope_name}_zoneB_s1_active", active_mask=sel["act"])
-        anc_sr = summarize_hits_ancestry_accounting(ev, mask=m_scope, scope_name=f"{scope_name}_sr_all_plates", active_mask=None)
+        anc_zb = summarize_hits_ancestry_accounting(ev, mask=m_zb_hits, scope_name=f"{scope_name}_zoneB_active", active_mask=sel["act"])
+        anc_s1 = summarize_hits_ancestry_accounting(ev, mask=m_zb_hits & sel["passed_s1"], scope_name=f"{scope_name}_zoneB_s1_active", active_mask=sel["act"])
+        anc_sr = summarize_hits_ancestry_accounting(ev, mask=m_scope_hits, scope_name=f"{scope_name}_sr_all_plates", active_mask=None)
 
         results[scope_name] = {
             "n_kin_sr": n_sr,
+            "n_kin_sr_hits_present": n_sr_hits,
             "n_zoneA_s0": n_s0,
             "n_zoneB": n_zb,
+            "n_zoneB_hits_present": n_zb_hits,
+            "hits_present_runs_in_scope": hits_present_in_scope,
+            "missing_hits_runs_in_scope": missing_hits_in_scope,
+            "total_zoneB_fail_S1_all_runs": n_fail_all_runs,
+            "excluded_missing_hits_zoneB_fail_S1": n_fail_all_runs - n_fail,
             "zoneB_frac_of_sr_pct": 100.0 * n_zb / max(n_sr, 1),
             "n_s1": n_s1,
             "n_s2": n_s2,
@@ -1824,18 +2061,40 @@ def make_figures(
     task2_res: dict[str, Any],
     task34_res: dict[str, Any],
     out_dir: Path,
+    hits_present_runs: list[int] | set[int] | np.ndarray | None = None,
 ) -> list[str]:
     """Generate 6 crisp publication-style figures in workbook/stage214_timing_t3/."""
     plt.rcParams.update({"font.size": 10, "axes.grid": True, "grid.alpha": 0.25})
     figs: list[str] = []
 
-    nom_runs = np.array(
-        list(GEOM_TRIPLETS["2022_2023"]["FTFP_BERT"])
-        + list(GEOM_TRIPLETS["2024_noCaloNu"]["FTFP_BERT"])
-        + list(GEOM_TRIPLETS["2024_CaloNu"]["FTFP_BERT"]),
-        dtype=np.int32,
-    )
+    nom_triplets = [
+        GEOM_TRIPLETS["2022_2023"]["FTFP_BERT"],
+        GEOM_TRIPLETS["2024_noCaloNu"]["FTFP_BERT"],
+        GEOM_TRIPLETS["2024_CaloNu"]["FTFP_BERT"],
+    ]
+    nom_runs_list = [r for trip in nom_triplets for r in trip]
+    nom_runs = np.array(nom_runs_list, dtype=np.int32)
     m_nom = np.isin(ev["run"], nom_runs)
+    if hits_present_runs is not None:
+        hits_present_set = {int(r) for r in hits_present_runs}
+        m_hits_present = np.isin(ev["run"], np.array(sorted(hits_present_set), dtype=np.int32))
+        nom_present = [r for r in nom_runs_list if r in hits_present_set]
+        nom_missing = [r for r in nom_runs_list if r not in hits_present_set]
+    else:
+        hits_present_set = set(nom_runs_list)
+        m_hits_present = np.ones(len(ev["run"]), dtype=bool)
+        nom_present = list(nom_runs_list)
+        nom_missing = []
+
+    if not nom_missing:
+        nom_hits_label = "Nominal 30 ab$^{-1}$"
+    else:
+        n_complete_triplets = sum(1 for trip in nom_triplets if all(r in hits_present_set for r in trip))
+        if n_complete_triplets > 0 and len(nom_present) == 3 * n_complete_triplets:
+            nom_hits_label = f"Nominal HITS-present ({10 * n_complete_triplets} ab$^{{-1}}$)"
+        else:
+            nom_hits_label = f"Nominal HITS-present ({len(nom_present)}/{len(nom_runs_list)} runs)"
+
     sel = evaluate_selection_masks(ev, mode=winner_mode, use_raw40=False)
     m_zb = m_nom & sel["zone_b"]
     act_b = sel["act"][m_zb]
@@ -1858,7 +2117,7 @@ def make_figures(
     axes[0].set_yticks(y_pos)
     axes[0].set_yticklabels(names)
     axes[0].invert_yaxis()
-    axes[0].set_xlabel("Nominal 30 ab$^{-1}$ GENIE Zone B events")
+    axes[0].set_xlabel(f"{nom_hits_label} GENIE Zone B events")
     axes[0].set_title("VetoNuHits Dominant Truth Species by Layer Topology")
     axes[0].legend(fontsize=9)
 
@@ -1884,9 +2143,9 @@ def make_figures(
     rows_b = np.arange(len(prim_idx))
     prim_dt = sel["dt"][m_zb][rows_b, prim_idx]
     prim_cat = ev["g4_dom_cat"][m_zb][rows_b, prim_idx]
-    prim_ke = ev["g4_dom_ke_mev"][m_zb][rows_b, prim_idx]
     z_b = ev["truth_dec_z"][m_zb]
     ok_dt = np.isfinite(prim_dt) & (prim_dt > -3.0) & (prim_dt < 30.0)
+    ok_dt_hits = ok_dt & m_hits_present[m_zb]
     h2 = axes[0].hist2d(z_b[ok_dt], prim_dt[ok_dt], bins=[40, 45], range=[[-3050, -2300], [-2.0, 26.0]], cmap="viridis", norm=matplotlib.colors.LogNorm())
     fig.colorbar(h2[3], ax=axes[0], label="Events")
     z_line = np.linspace(-3020, -2300, 100)
@@ -1900,14 +2159,14 @@ def make_figures(
 
     bins_dt = np.linspace(-2.0, 28.0, 61)
     for cid, cname, col in [(1, "proton", "#d62728"), (2, "pi+-", "#1f77b4"), (4, "n recoil/nuc", "#9467bd"), (5, "gamma -> e", "#2ca02c"), (6, "cascade e", "#ff7f0e")]:
-        mc = ok_dt & (prim_cat == cid)
+        mc = ok_dt_hits & (prim_cat == cid)
         if np.count_nonzero(mc) > 50:
             axes[1].hist(prim_dt[mc], bins=bins_dt, histtype="step", lw=1.8, label=f"{cname} (med {np.median(prim_dt[mc]):.1f} ns)", color=col)
     axes[1].axvline(2.2, color="black", ls=":", lw=1.2)
     axes[1].axvline(3.0, color="black", ls="--", lw=1.2)
     axes[1].axvline(22.0, color="gray", ls="-.", lw=1.2, label="Upper bound 22 ns")
     axes[1].set_xlabel(r"Calibrated Delay $\Delta t$ [ns]")
-    axes[1].set_ylabel("Nominal 30 ab$^{-1}$ Events / 0.5 ns")
+    axes[1].set_ylabel(f"{nom_hits_label} Events / 0.5 ns")
     axes[1].set_title(r"$\Delta t$ Spectrum by Dominant VetoNu Particle")
     axes[1].legend(fontsize=8.5)
     fig.tight_layout()
@@ -2081,6 +2340,18 @@ def main() -> int:
     parser.add_argument("--eos-dir", default=EOS_RUNS_DIR, help="EOS directory containing T3 shards.")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for TSVs, JSON, PNGs.")
     parser.add_argument("--workers", type=int, default=28, help="Multiprocessing worker count.")
+    parser.add_argument(
+        "--allow-missing-hits-runs",
+        action="store_true",
+        default=False,
+        help="Allow runs with zero upstream HITS files while strictly gating all HITS-present runs (>=99.9%% aggregate, >=99.0%% per-run).",
+    )
+    parser.add_argument(
+        "--min-hits-present-runs",
+        type=int,
+        default=50,
+        help="Minimum required number of HITS-present GENIE runs (fail-closed floor, default: 50).",
+    )
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -2104,28 +2375,44 @@ def main() -> int:
     run_summary, ev, run_hists, load_wall = load_all_shards(args.eos_dir, args.workers)
     print(f"[T3] Loaded {len(run_summary)} runs, {len(ev['run']):,} SR events in {load_wall:.2f} s", flush=True)
 
-    # Gate 1: Verify all 69 GENIE runs and >99.9% HITS vertex matching
+    # Gate 1: Verify all 69 GENIE runs and strict HITS vertex matching on HITS-present runs
     expected_runs = {int(r) for r in manifest["genie_mc_runs"].keys()}
     missing_runs = sorted(expected_runs - set(run_summary.keys()))
     if missing_runs:
         raise RuntimeError(f"Missing GENIE runs in Stage T3 outputs: {missing_runs}")
 
-    tot_gen = sum(v["n_gen"] for v in run_summary.values())
-    tot_fid = sum(v["n_fid_pz100"] for v in run_summary.values())
-    tot_sr = sum(v["n_kin_sr"] for v in run_summary.values())
-    tot_hits = sum(v["n_hits_matched"] for v in run_summary.values())
-    tot_vtx_match = int(np.count_nonzero(ev["hits_vtx_match"]))
-    match_frac = tot_hits / max(tot_sr, 1)
-    vtx_match_frac = tot_vtx_match / max(tot_sr, 1)
-    print(f"[T3] Integrity: runs={len(run_summary)}/69, n_gen={tot_gen:,}, n_fid={tot_fid:,}, n_sr={tot_sr:,}, hits_matched={tot_hits:,} ({100*match_frac:.4f}%), hits_vtx_match={tot_vtx_match:,} ({100*vtx_match_frac:.4f}%)", flush=True)
-    if match_frac < 0.999 or vtx_match_frac < 0.999:
-        raise RuntimeError(f"HITS vertex matching below 99.9% gate: {match_frac:.6f} / {vtx_match_frac:.6f}")
+    hits_audit = audit_hits_run_integrity(
+        run_summary,
+        ev,
+        allow_missing_hits_runs=args.allow_missing_hits_runs,
+        min_hits_present_runs=args.min_hits_present_runs,
+    )
+    integrity = hits_audit["integrity"]
+    hits_present_runs = hits_audit["hits_present_runs"]
+    per_run_audit = hits_audit["per_run"]
+    print(
+        f"[T3] Integrity: runs={len(run_summary)}/69 (hits_present={integrity['n_hits_present_runs']}, "
+        f"missing_hits={integrity['n_missing_hits_runs']}), n_gen={integrity['total_gen_events']:,}, "
+        f"n_fid={integrity['total_fid_pz100']:,}, n_sr={integrity['total_kin_sr']:,}, "
+        f"hits_matched={integrity['total_hits_matched']:,} "
+        f"(all={100*integrity['hits_match_fraction']:.4f}%, "
+        f"present={100*integrity['hits_match_fraction_present_runs']:.4f}%, "
+        f"min_run={integrity['min_per_run_hits_match_run_present']}:{100*integrity['min_per_run_hits_match_fraction_present']:.4f}%)",
+        flush=True,
+    )
 
-    # Save per-run inventory TSV
+    # Save per-run inventory TSV (enriched with per-run HITS audit columns)
     inv_rows = []
     for r in sorted(run_summary):
         rs = run_summary[r]
-        inv_rows.append({"run": r, **rs})
+        pa = per_run_audit[r]
+        inv_rows.append({
+            "run": r,
+            **rs,
+            "hits_status": pa["hits_status"],
+            "n_hits_vtx_match": pa["n_hits_vtx_match"],
+            "hits_match_frac": round(pa["hits_match_frac"], 6),
+        })
     write_tsv(args.out_dir / "t3_run_inventory.tsv", inv_rows)
 
     # Task 2 first to freeze optimal t0_down estimator
@@ -2136,28 +2423,20 @@ def main() -> int:
 
     # Task 1 using optimal downstream estimator (and AllValid comparison recorded in Task 2)
     print(f"[T3] Running Task 1: Backward hadron truth dissection ({winner})...", flush=True)
-    task1_res = task1_truth_dissection(ev, winner, args.out_dir)
+    task1_res = task1_truth_dissection(ev, winner, args.out_dir, hits_present_runs=hits_present_runs)
 
     print("[T3] Running Tasks 3 & 4: raw40 vs red30, 5 G4 models (H5), 6D acceptance (H1/H6), ML domain shift...", flush=True)
     task34_res = task3_and_task4_evaluation(run_summary, ev, run_hists, winner, lumi_info, args.out_dir)
 
     print("[T3] Generating figures...", flush=True)
-    figs = make_figures(ev, winner, task1_res, task2_res, task34_res, args.out_dir)
+    figs = make_figures(ev, winner, task1_res, task2_res, task34_res, args.out_dir, hits_present_runs=hits_present_runs)
 
     summary = {
         "schema_version": 1,
         "load_wall_s": round(load_wall, 3),
         "total_wall_s": round(time.perf_counter() - t_start, 3),
         "n_runs": len(run_summary),
-        "integrity": {
-            "total_gen_events": tot_gen,
-            "total_fid_pz100": tot_fid,
-            "total_kin_sr": tot_sr,
-            "total_hits_matched": tot_hits,
-            "total_hits_vtx_match": tot_vtx_match,
-            "hits_match_fraction": match_frac,
-            "hits_vtx_match_fraction": vtx_match_frac,
-        },
+        "integrity": integrity,
         "lumi_info_fb_inv": lumi_info,
         "t0_down_winner": winner,
         "task1_truth_dissection": task1_res,

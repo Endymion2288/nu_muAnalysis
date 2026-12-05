@@ -1,0 +1,154 @@
+{
+  "gpu_name": "Tesla T4",
+  "torch_version": "2.10.0",
+  "xgboost_version": "2.1.3",
+  "n_threads_cpu": 1,
+  "resolve_compute_device": {
+    "auto": [
+      "cuda",
+      "cuda"
+    ],
+    "cuda": [
+      "cuda",
+      "cuda"
+    ],
+    "cpu": [
+      "cpu",
+      "cpu"
+    ]
+  },
+  "benchmarks": [
+    {
+      "benchmark": "s3_gbdt_5fold_200k",
+      "n_events": 200000,
+      "n_features": 10,
+      "metric_name": "ROC_AUC",
+      "cpu_metric": 0.912732,
+      "cuda_metric": 0.912737,
+      "abs_diff": 5.675457995346633e-06,
+      "max_abs_pred_diff": 0.14011070132255554,
+      "med_abs_pred_diff": 0.004339152947068214,
+      "cpu_wall_s": 11.77,
+      "cuda_wall_s": 2.804,
+      "speedup": 4.198,
+      "parity_pass": true
+    },
+    {
+      "benchmark": "real_f7_energy_ml_3seed_400r",
+      "n_events": 256450,
+      "n_features": 62,
+      "metric_name": "R68_pct",
+      "cpu_metric": 21.9966,
+      "cuda_metric": 21.97291,
+      "abs_diff": 0.023689,
+      "med_rel_pred_diff": 0.00911453552544117,
+      "cpu_wall_s": 75.954,
+      "cuda_wall_s": 33.901,
+      "speedup": 2.24,
+      "parity_pass": true
+    },
+    {
+      "benchmark": "real_faser_xgb_classifier_400r",
+      "n_events": 256450,
+      "n_features": 62,
+      "metric_name": "ROC_AUC",
+      "cpu_metric": 0.971156,
+      "cuda_metric": 0.971132,
+      "abs_diff": 2.340634992292756e-05,
+      "max_abs_pred_diff": 0.2568584382534027,
+      "med_abs_pred_diff": 0.0023794472217559814,
+      "cpu_wall_s": 27.932,
+      "cuda_wall_s": 12.739,
+      "speedup": 2.193,
+      "parity_pass": true
+    }
+  ],
+  "stage221_f7_model_inference_parity": [
+    {
+      "model": "M1_F7_62_trainS0_seed0_2026110255.ubj",
+      "n_eval": 5000,
+      "n_features": 62,
+      "max_abs_pred_diff": 1.0967254638671875e-05,
+      "pass": true
+    },
+    {
+      "model": "M1_F7_62_trainS0_seed1_2026110256.ubj",
+      "n_eval": 5000,
+      "n_features": 62,
+      "max_abs_pred_diff": 8.58306884765625e-06,
+      "pass": true
+    },
+    {
+      "model": "M1_F7_62_trainS0_seed2_2026110257.ubj",
+      "n_eval": 5000,
+      "n_features": 62,
+      "max_abs_pred_diff": 9.059906005859375e-06,
+      "pass": true
+    },
+    {
+      "model": "M2_F7_58_noVN_trainS0_seed0_2026110255.ubj",
+      "n_eval": 5000,
+      "n_features": 58,
+      "max_abs_pred_diff": 9.059906005859375e-06,
+      "pass": true
+    },
+    {
+      "model": "M2_F7_58_noVN_trainS0_seed1_2026110256.ubj",
+      "n_eval": 5000,
+      "n_features": 58,
+      "max_abs_pred_diff": 1.049041748046875e-05,
+      "pass": true
+    },
+    {
+      "model": "M2_F7_58_noVN_trainS0_seed2_2026110257.ubj",
+      "n_eval": 5000,
+      "n_features": 58,
+      "max_abs_pred_diff": 1.0013580322265625e-05,
+      "pass": true
+    },
+    {
+      "model": "M3_F7_58_noVN_trainS1_seed0_2026110255.ubj",
+      "n_eval": 5000,
+      "n_features": 58,
+      "max_abs_pred_diff": 7.62939453125e-06,
+      "pass": true
+    },
+    {
+      "model": "M3_F7_58_noVN_trainS1_seed1_2026110256.ubj",
+      "n_eval": 5000,
+      "n_features": 58,
+      "max_abs_pred_diff": 8.58306884765625e-06,
+      "pass": true
+    },
+    {
+      "model": "M3_F7_58_noVN_trainS1_seed2_2026110257.ubj",
+      "n_eval": 5000,
+      "n_features": 58,
+      "max_abs_pred_diff": 7.62939453125e-06,
+      "pass": true
+    },
+    {
+      "model": "M4_F7_62_trainS1_seed0_2026110255.ubj",
+      "n_eval": 5000,
+      "n_features": 62,
+      "max_abs_pred_diff": 9.5367431640625e-06,
+      "pass": true
+    },
+    {
+      "model": "M4_F7_62_trainS1_seed1_2026110256.ubj",
+      "n_eval": 5000,
+      "n_features": 62,
+      "max_abs_pred_diff": 1.239776611328125e-05,
+      "pass": true
+    },
+    {
+      "model": "M4_F7_62_trainS1_seed2_2026110257.ubj",
+      "n_eval": 5000,
+      "n_features": 62,
+      "max_abs_pred_diff": 1.1444091796875e-05,
+      "pass": true
+    }
+  ],
+  "all_parity_passed": true,
+  "f7_med_rel_pred_diff": 0.00911453552544117
+}

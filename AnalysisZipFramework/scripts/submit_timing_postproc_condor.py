@@ -101,6 +101,7 @@ def _stage_commands(
     cpus: int,
     ul90_budget: float,
     custom_cmd: str = "",
+    t3_allow_missing_hits_runs: bool = False,
 ) -> str:
     eos_tmp_root = f"/eos/user/x/xcheng/FASER/nu_muAnalysis/{eos_tmp_subdir.strip('/')}"
     out_base_str = str(out_base)
@@ -122,12 +123,13 @@ sync_stage_to_eos "{stage_label}" """.rstrip()
         )
         return "\n\n".join(cmds)
     if stage in ("t3", "all"):
+        t3_extra = " \\\n  --allow-missing-hits-runs" if t3_allow_missing_hits_runs else ""
         cmds.append(
             f"""mkdir -p out/t3
 python3 AnalysisZipFramework/scripts/analyze_t3_backward_hadrons.py \\
   --eos-dir "{eos_tmp_root}/t3" \\
   --out-dir "out/t3" \\
-  --workers "{cpus}"
+  --workers "{cpus}"{t3_extra}
 sync_stage_to_eos t3"""
         )
     if stage in ("t4", "all"):
@@ -197,6 +199,7 @@ def _write_runner(
     ul90_budget: float,
     gpus: int = 0,
     custom_cmd: str = "",
+    t3_allow_missing_hits_runs: bool = False,
 ) -> Path:
     cmd_block = _stage_commands(
         stage=stage,
@@ -206,6 +209,7 @@ def _write_runner(
         cpus=cpus,
         ul90_budget=ul90_budget,
         custom_cmd=custom_cmd,
+        t3_allow_missing_hits_runs=t3_allow_missing_hits_runs,
     )
     if "INNER_EOF" in cmd_block:
         raise ValueError("--custom-cmd must not contain the reserved token 'INNER_EOF'")
@@ -303,6 +307,12 @@ def main() -> None:
     parser.add_argument("--flavour", default="longlunch")
     parser.add_argument("--ul90-budget", type=float, default=0.50)
     parser.add_argument(
+        "--t3-allow-missing-hits-runs",
+        action="store_true",
+        default=False,
+        help="Forward --allow-missing-hits-runs to analyze_t3_backward_hadrons.py when --stage is t3 or all",
+    )
+    parser.add_argument(
         "--custom-cmd",
         default="",
         help="Shell command to run inside staged scratch dir when --stage custom",
@@ -358,6 +368,7 @@ def main() -> None:
         ul90_budget=args.ul90_budget,
         gpus=args.gpus,
         custom_cmd=args.custom_cmd,
+        t3_allow_missing_hits_runs=args.t3_allow_missing_hits_runs,
     )
 
     log_path = logs_dir / f"condor_postproc_{stage_label}.log"

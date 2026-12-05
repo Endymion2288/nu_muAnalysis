@@ -366,3 +366,11 @@ ntuples/timing_stage214/
 ntuples/timing_stage219_tmp/
 workbook/stage219_timing_audit_remediation/t5/f7_models/*.ubj
 !workbook/stage219_timing_audit_remediation/**/*.png
+
+# Stage220-221 timing calibration upgrade & full Run-3 rescan: ignore local builds, temporary EOS shards, and binary models/matrices; keep compact PNG plots and JSON/TSV audit bundles.
+build_stage220/
+build_t3_stage221/
+ntuples/stage221_timing_tmp/
+workbook/stage221_timing_full_rescan/t5/f7_models/*.ubj
+workbook/stage221_timing_full_rescan/t5/*.npz
+!workbook/stage221_timing_full_rescan/**/*.png
