@@ -32,6 +32,24 @@ REPO_DIR = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from timing_blinding_guard import filter_unblinded_arrays
+from calibrate_scint_timing import (
+    HALF_CLOCK_PERIOD_NS,
+    LHC_CLOCK_FREQ_MHZ,
+    LHC_CLOCK_PERIOD_NS,
+    QUARTER_CLOCK_PERIOD_NS,
+    wrap_lhc_clock,
+)
+
+# Canonical 21 2025 runs missing COOL BCID phase folder (t6_summary.json:12-34)
+MISSING_COOL_BCID_2025_RUNS: tuple[int, ...] = (
+    19116, 19146, 19150, 19201, 19221, 19222, 19268,
+    19269, 19270, 19284, 19286, 19300, 19301, 19324,
+    19327, 19330, 19337, 19410, 19411, 20281, 20282,
+)
+MISSING_COOL_BCID_2025_SET: frozenset[int] = frozenset(MISSING_COOL_BCID_2025_RUNS)
+
+BCID_AUDIT_MIN_R = 0.95
+BCID_AUDIT_MAX_ABS_DELTA_NS = 0.25
 
 DQ_MANIFEST_PATH = Path("/eos/home-x/xcheng/FASER/DQ_timing_trigger_2022_2026_L10/manifest.json")
 FILE_CONFIG_PATH = REPO_DIR / "AnalysisZipFramework/config/file_config.yaml"
@@ -462,8 +480,8 @@ def _audit_run16023_and_14647() -> dict[str, Any]:
                 "loc_mean_s512": float(np.mean(arr[f"{ch}_localtime"][s512])) if np.any(s512) else None,
                 "trig_mean_s0": float(np.mean(arr[f"{ch}_triggertime"][s0])) if np.any(s0) else None,
                 "trig_mean_s512": float(np.mean(arr[f"{ch}_triggertime"][s512])) if np.any(s512) else None,
-                "bcid_cmean_s0": float((np.degrees(np.angle(np.mean(np.exp(1j * 2 * np.pi * arr[f"{ch}_bcidtime"][s0] / 25.0)))) % 360.0) * 25.0 / 360.0) if np.any(s0) else None,
-                "bcid_cmean_s512": float((np.degrees(np.angle(np.mean(np.exp(1j * 2 * np.pi * arr[f"{ch}_bcidtime"][s512] / 25.0)))) % 360.0) * 25.0 / 360.0) if np.any(s512) else None,
+                "bcid_cmean_s0": float((np.degrees(np.angle(np.mean(np.exp(1j * 2 * np.pi * arr[f"{ch}_bcidtime"][s0] / LHC_CLOCK_PERIOD_NS)))) % 360.0) * LHC_CLOCK_PERIOD_NS / 360.0) if np.any(s0) else None,
+                "bcid_cmean_s512": float((np.degrees(np.angle(np.mean(np.exp(1j * 2 * np.pi * arr[f"{ch}_bcidtime"][s512] / LHC_CLOCK_PERIOD_NS)))) % 360.0) * LHC_CLOCK_PERIOD_NS / 360.0) if np.any(s512) else None,
             }
             ch_rows.append(entry)
             if run == 16023 and ch == "Veto20":
@@ -788,7 +806,7 @@ def build_manifest_and_audit(workers: int) -> None:
         for ax, key_s0, key_s512, xlabel, rng in (
             (axes[0], "loc_s0", "loc_s512", "Veto20_localtime [ns]", None),
             (axes[1], "trig_s0", "trig_s512", "Veto20_triggertime [ns]", None),
-            (axes[2], "bcid_s0", "bcid_s512", "Veto20_bcidtime [ns]", (0, 25)),
+            (axes[2], "bcid_s0", "bcid_s512", "Veto20_bcidtime [ns]", (0.0, LHC_CLOCK_PERIOD_NS)),
         ):
             v0 = np.asarray(pp[key_s0])
             v1 = np.asarray(pp[key_s512])
@@ -860,9 +878,22 @@ def build_manifest_and_audit(workers: int) -> None:
         p.pop("sample_dx_vnu", None)
         p.pop("sample_dt_vnu", None)
 
+    # Optional calibrated-run COOL BCID audit (R_bcid > 0.95 & |delta_local_minus_bcid| < 0.25 ns)
+    bcid_run_audit: dict[str, Any] = {"skipped": True}
+    ref_offsets_default = calib_dir / "ref_offsets_run3.json"
+    if ref_offsets_default.exists():
+        pass1_tsv_default = REPO_DIR / "workbook/stage212_timing_t1/pass1_run_offsets_summary.tsv"
+        bcid_run_audit = audit_calibrated_runs_bcid_contract(
+            ref_offsets_path=ref_offsets_default,
+            pass1_summary_tsv_path=pass1_tsv_default if pass1_tsv_default.exists() else None,
+            out_tsv_path=out_dir / "bcid_cool_run_audit.tsv",
+        )
+
     audit_summary = {
         "wall_s": round(time.perf_counter() - t_start, 3),
         "workers": workers,
+        "lhc_clock_freq_mhz": LHC_CLOCK_FREQ_MHZ,
+        "lhc_clock_period_ns": LHC_CLOCK_PERIOD_NS,
         "quirk_eos_access": quirk_access,
         "docs_status": docs_status,
         "period_summary": period_summary,
@@ -870,14 +901,326 @@ def build_manifest_and_audit(workers: int) -> None:
         "unfilt_vs_back": fut_pairs,
         "run_benchmarks": run_bench,
         "mip_summary": mip_summary,
+        "bcid_cool_run_audit": bcid_run_audit,
         "manifest_bytes": (calib_dir / "run3_timing_manifest.json").stat().st_size,
     }
     (out_dir / "audit_summary.json").write_text(json.dumps(audit_summary, indent=2) + "\n")
     print(f"T0 audit finished in {audit_summary['wall_s']} s; manifest bytes={audit_summary['manifest_bytes']}.")
 
 
+def compute_bcid_resultant_length(bcid_times: np.ndarray) -> float:
+    """
+    Compute circular resultant length R_bcid = |mean(exp(i * 2*pi * t_bcid / T_BCID))|
+    using the exact LHC clock period (24.95074100... ns).
+    """
+    arr = np.asarray(bcid_times, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if len(arr) == 0:
+        return 0.0
+    ang = 2.0 * np.pi * arr / LHC_CLOCK_PERIOD_NS
+    return float(np.hypot(float(np.mean(np.cos(ang))), float(np.mean(np.sin(ang)))))
+
+
+def compute_local_minus_bcid_consistency(
+    bcid_ch: np.ndarray,
+    loc_ch: np.ndarray,
+    status_ch: np.ndarray,
+    bcid_ref: np.ndarray,
+    loc_ref: np.ndarray,
+    status_ref: np.ndarray,
+    r_bcid_min: float = BCID_AUDIT_MIN_R,
+    max_abs_delta_ns: float = BCID_AUDIT_MAX_ABS_DELTA_NS,
+) -> dict[str, Any]:
+    """
+    Event-level consistency check between Digitizer-2-aligned localtime differences
+      d_loc = (loc_ch + 16.0 * is_dig2_ch) - (loc_ref + 16.0 * is_dig2_ref)
+    and circular BCID differences wrap_lhc_clock(bcid_ch - bcid_ref), returning
+    R_bcid and median |delta_local_minus_bcid| [ns].
+    """
+    bc = np.asarray(bcid_ch, dtype=np.float64)
+    lc = np.asarray(loc_ch, dtype=np.float64)
+    sc = np.asarray(status_ch, dtype=np.int64)
+    br = np.asarray(bcid_ref, dtype=np.float64)
+    lr = np.asarray(loc_ref, dtype=np.float64)
+    sr = np.asarray(status_ref, dtype=np.int64)
+
+    ok = (
+        np.isfinite(bc) & np.isfinite(lc) & np.isfinite(br) & np.isfinite(lr)
+        & (sc >= 0) & ((sc & ~512) == 0)
+        & (sr >= 0) & ((sr & ~512) == 0)
+    )
+    n_ok = int(np.count_nonzero(ok))
+    if n_ok < 10:
+        return {
+            "n_events": n_ok,
+            "r_bcid": 0.0,
+            "delta_local_minus_bcid_ns": float("nan"),
+            "passes_r_bcid": False,
+            "passes_delta_local_minus_bcid": False,
+            "passes": False,
+        }
+
+    r_bcid = compute_bcid_resultant_length(bc[ok])
+    # Digitizer-2 status bit 9 (512) shifts localtime by -16.0 ns (exact 500 MHz 8-tick shift)
+    dig2_c = ((sc[ok] & 512) != 0).astype(np.float64)
+    dig2_r = ((sr[ok] & 512) != 0).astype(np.float64)
+    d_loc = (lc[ok] + 16.0 * dig2_c) - (lr[ok] + 16.0 * dig2_r)
+    d_bcid = wrap_lhc_clock(bc[ok] - br[ok])
+
+    # Circularly compare event-by-event variations around run-level channel cable offset
+    d_loc_med = float(np.median(d_loc))
+    ang_b = 2.0 * np.pi * d_bcid / LHC_CLOCK_PERIOD_NS
+    d_bcid_med = float(
+        wrap_lhc_clock(
+            np.arctan2(float(np.mean(np.sin(ang_b))), float(np.mean(np.cos(ang_b))))
+            * LHC_CLOCK_PERIOD_NS / (2.0 * np.pi)
+        )
+    )
+    resid = wrap_lhc_clock((d_loc - d_loc_med) - wrap_lhc_clock(d_bcid - d_bcid_med))
+    delta_med = float(np.median(resid))
+    delta_iqr_rms = float(np.sqrt(np.mean(np.clip(resid, -2.0, 2.0) ** 2)))
+    passes_r = bool(r_bcid > r_bcid_min)
+    passes_d = bool(np.isfinite(delta_med) and abs(delta_med) < max_abs_delta_ns and delta_iqr_rms < max_abs_delta_ns)
+    return {
+        "n_events": n_ok,
+        "r_bcid": round(r_bcid, 5),
+        "delta_local_minus_bcid_ns": round(delta_med, 5),
+        "rms_local_minus_bcid_ns": round(delta_iqr_rms, 5),
+        "passes_r_bcid": passes_r,
+        "passes_delta_local_minus_bcid": passes_d,
+        "passes": passes_r and passes_d,
+    }
+
+
+def audit_calibrated_runs_bcid_contract(
+    ref_offsets_path: Path | str,
+    pass1_summary_tsv_path: Path | str | None = None,
+    out_tsv_path: Path | str | None = None,
+    r_bcid_min: float = BCID_AUDIT_MIN_R,
+    max_abs_delta_ns: float = BCID_AUDIT_MAX_ABS_DELTA_NS,
+    audit_channels: tuple[str, ...] = (
+        "VetoNu0", "VetoNu1", "Veto10", "Veto11", "Veto20", "Veto21",
+        "Timing01", "Timing23", "Muon0", "Muon1",
+    ),
+) -> dict[str, Any]:
+    """
+    P0-COOL audit across all calibrated runs in ref_offsets_run3.json (and optional
+    pass1_run_offsets_summary.tsv), explicitly flagging the 21 2025 missing-COOL-BCID
+    runs (19116..20282) and verifying across core non-showering channels:
+      1) circular resultant length R_bcid > 0.95 (when Pass-1 summary is supplied), and
+      2) |wrap_lhc_clock(delta_lb - period_baseline)| < 0.25 ns where
+         delta_lb = wrap_lhc_clock((t_trig_rel[c] - t_trig_rel[ref]) - (t_ref_bcid[c] - t_ref_bcid[ref]))
+         and period_baseline is the circular median across runs in that period (when >= 3 runs
+         have that channel, removing fixed geometric aperture offsets such as Timing23 y>0 vs
+         Veto20 r<50mm while catching any run-level clock drift >= 0.25 ns), plus exact un-centered
+         |(dloc_shift_512 + 16.0) - dtrig_shift_512| < 0.25 ns when st512 is present.
+    """
+    ref_data = json.loads(Path(ref_offsets_path).read_text())
+    runs_node = ref_data.get("runs", {})
+
+    pass1_r_map: dict[tuple[int, str], float] = {}
+    pass1_dloc512_map: dict[tuple[int, str], float] = {}
+    pass1_dtrig512_map: dict[tuple[int, str], float] = {}
+    has_pass1_tsv = False
+    if pass1_summary_tsv_path is not None and Path(pass1_summary_tsv_path).exists():
+        has_pass1_tsv = True
+        with open(pass1_summary_tsv_path, newline="") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                try:
+                    rr = int(row["run"])
+                    cc = str(row["channel"])
+                    if row.get("bcid_R"):
+                        pass1_r_map[(rr, cc)] = float(row["bcid_R"])
+                    if row.get("dloc_shift_512_ns"):
+                        pass1_dloc512_map[(rr, cc)] = float(row["dloc_shift_512_ns"])
+                    if row.get("dtrig_shift_512_ns"):
+                        pass1_dtrig512_map[(rr, cc)] = float(row["dtrig_shift_512_ns"])
+                except Exception:
+                    continue
+
+    def _select_ref_channel(chs: dict[str, Any]) -> str | None:
+        for cand in ("Veto20", "Veto10", "Veto21", "Timing01", "Timing23"):
+            cobj = chs.get(cand)
+            if isinstance(cobj, dict) and cobj.get("t_ref_bcid") is not None and cobj.get("t_trig_rel_ref") is not None:
+                return cand
+        for cname, cobj in chs.items():
+            if isinstance(cobj, dict) and cobj.get("t_ref_bcid") is not None and cobj.get("t_trig_rel_ref") is not None:
+                return cname
+        return None
+
+    # Pass 1: Gather per-(period, ref_ch, channel) raw delta_lb values to compute robust circular median baselines
+    sorted_run_keys = sorted(runs_node.keys(), key=lambda x: int(x))
+    per_ch_deltas: dict[tuple[str, str, str], list[float]] = {}
+    run_ref_map: dict[int, str | None] = {}
+    for r_str in sorted_run_keys:
+        run = int(r_str)
+        robj = runs_node[r_str]
+        period = str(robj.get("period", ""))
+        chs = robj.get("channels", {})
+        ref_ch = _select_ref_channel(chs)
+        run_ref_map[run] = ref_ch
+        if ref_ch is None:
+            continue
+        ref_bcid = float(chs[ref_ch]["t_ref_bcid"])
+        ref_trig = float(chs[ref_ch]["t_trig_rel_ref"])
+        for cname in audit_channels:
+            cobj = chs.get(cname)
+            if not isinstance(cobj, dict):
+                continue
+            tb = cobj.get("t_ref_bcid")
+            tt = cobj.get("t_trig_rel_ref")
+            if tb is None or tt is None:
+                continue
+            dlb = float(wrap_lhc_clock((float(tt) - ref_trig) - (float(tb) - ref_bcid)))
+            if np.isfinite(dlb):
+                per_ch_deltas.setdefault((period, ref_ch, cname), []).append(dlb)
+
+    period_baselines: dict[tuple[str, str, str], float] = {}
+    for key, vals in per_ch_deltas.items():
+        if len(vals) >= 3:
+            arr_v = np.asarray(vals, dtype=np.float64)
+            ang = 2.0 * np.pi * arr_v / LHC_CLOCK_PERIOD_NS
+            c0 = float(
+                wrap_lhc_clock(
+                    np.arctan2(float(np.mean(np.sin(ang))), float(np.mean(np.cos(ang))))
+                    * LHC_CLOCK_PERIOD_NS / (2.0 * np.pi)
+                )
+            )
+            med_shift = float(np.median(wrap_lhc_clock(arr_v - c0)))
+            period_baselines[key] = float(wrap_lhc_clock(c0 + med_shift))
+        else:
+            period_baselines[key] = 0.0
+
+    tsv_rows: list[dict[str, Any]] = []
+    missing_cool_records: list[dict[str, Any]] = []
+    failed_runs: list[dict[str, Any]] = []
+    n_fail_r = 0
+    n_fail_delta = 0
+
+    for r_str in sorted_run_keys:
+        run = int(r_str)
+        robj = runs_node[r_str]
+        period = str(robj.get("period", ""))
+        chs = robj.get("channels", {})
+        is_missing_cool = run in MISSING_COOL_BCID_2025_SET
+        ref_ch = run_ref_map[run]
+
+        min_r_run = float("inf")
+        max_abs_delta_run = 0.0
+        n_ch_checked = 0
+        fail_reasons: list[str] = []
+
+        if ref_ch is None:
+            fail_reasons.append("no_valid_reference_channel")
+            min_r_run = 0.0
+            max_abs_delta_run = float("nan")
+        else:
+            ref_bcid = float(chs[ref_ch]["t_ref_bcid"])
+            ref_trig = float(chs[ref_ch]["t_trig_rel_ref"])
+            for cname in audit_channels:
+                cobj = chs.get(cname)
+                if not isinstance(cobj, dict):
+                    continue
+                tb = cobj.get("t_ref_bcid")
+                tt = cobj.get("t_trig_rel_ref")
+                if tb is None or tt is None:
+                    continue
+                n_ch_checked += 1
+                # Period-baseline-subtracted clock consistency removes fixed geometric aperture offsets
+                # (e.g. Timing23 y>0 vs Veto20 r<50mm ~+0.60 ns) while catching any run-level drift >= 0.25 ns.
+                raw_delta_lb = float(wrap_lhc_clock((float(tt) - ref_trig) - (float(tb) - ref_bcid)))
+                base_lb = period_baselines.get((period, ref_ch, cname), 0.0)
+                delta_lb = float(wrap_lhc_clock(raw_delta_lb - base_lb))
+                max_abs_delta_run = max(max_abs_delta_run, abs(delta_lb))
+                if abs(delta_lb) >= max_abs_delta_ns:
+                    fail_reasons.append(f"{cname}:delta={delta_lb:+.4f}ns")
+
+                # Exact un-centered Digitizer-2 localtime 16.0 ns alignment check when measured in Pass-1 TSV
+                if (run, cname) in pass1_dloc512_map and (run, cname) in pass1_dtrig512_map:
+                    dig2_resid = (pass1_dloc512_map[(run, cname)] + 16.0) - pass1_dtrig512_map[(run, cname)]
+                    max_abs_delta_run = max(max_abs_delta_run, abs(dig2_resid))
+                    if abs(dig2_resid) >= max_abs_delta_ns:
+                        fail_reasons.append(f"{cname}:dig2_loc16={dig2_resid:+.4f}ns")
+
+                if (run, cname) in pass1_r_map:
+                    rc = pass1_r_map[(run, cname)]
+                    min_r_run = min(min_r_run, rc)
+                    if rc <= r_bcid_min:
+                        fail_reasons.append(f"{cname}:R={rc:.4f}")
+
+        if not np.isfinite(min_r_run):
+            min_r_run = float("nan")
+
+        pass_r = True if not has_pass1_tsv else bool(np.isfinite(min_r_run) and min_r_run > r_bcid_min)
+        pass_delta = bool(ref_ch is not None and np.isfinite(max_abs_delta_run) and max_abs_delta_run < max_abs_delta_ns)
+        if not pass_r:
+            n_fail_r += 1
+        if not pass_delta:
+            n_fail_delta += 1
+
+        row_out = {
+            "run": run,
+            "period": period,
+            "is_missing_cool_bcid": is_missing_cool,
+            "ref_channel": ref_ch or "",
+            "n_channels_checked": n_ch_checked,
+            "min_r_bcid": "" if not np.isfinite(min_r_run) else f"{min_r_run:.5f}",
+            "max_abs_delta_local_minus_bcid_ns": "" if not np.isfinite(max_abs_delta_run) else f"{max_abs_delta_run:.5f}",
+            "passes_r_bcid": pass_r,
+            "passes_delta_local_minus_bcid": pass_delta,
+            "passes_all": pass_r and pass_delta,
+            "fail_details": ";".join(fail_reasons),
+        }
+        tsv_rows.append(row_out)
+        if is_missing_cool:
+            missing_cool_records.append(row_out)
+        if not (pass_r and pass_delta):
+            failed_runs.append(row_out)
+
+    if out_tsv_path is not None and tsv_rows:
+        out_p = Path(out_tsv_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_p, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(tsv_rows[0].keys()), delimiter="\t")
+            writer.writeheader()
+            writer.writerows(tsv_rows)
+
+    missing_cool_pass_count = sum(1 for r in missing_cool_records if r["passes_all"])
+    return {
+        "n_calibrated_runs_audited": len(tsv_rows),
+        "has_pass1_r_bcid": has_pass1_tsv,
+        "r_bcid_threshold": r_bcid_min,
+        "max_abs_delta_local_minus_bcid_threshold_ns": max_abs_delta_ns,
+        "n_runs_fail_r_bcid": n_fail_r,
+        "n_runs_fail_delta_local_minus_bcid": n_fail_delta,
+        "n_missing_cool_bcid_expected": len(MISSING_COOL_BCID_2025_RUNS),
+        "n_missing_cool_bcid_present": len(missing_cool_records),
+        "n_missing_cool_bcid_passing": missing_cool_pass_count,
+        "missing_cool_bcid_runs_flagged": missing_cool_records,
+        "failed_runs": failed_runs[:50],
+        "all_pass": (n_fail_r == 0 and n_fail_delta == 0),
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--workers", type=int, default=28)
+    parser.add_argument("--audit-bcid-runs", action="store_true",
+                        help="Run standalone P0-COOL calibrated-run R_bcid & |delta_local_minus_bcid| audit")
+    parser.add_argument("--ref-offsets", default=str(REPO_DIR / "AnalysisZipFramework/config/timing_calib/ref_offsets_run3.json"))
+    parser.add_argument("--pass1-tsv", default=str(REPO_DIR / "workbook/stage212_timing_t1/pass1_run_offsets_summary.tsv"))
+    parser.add_argument("--out-dir", default=str(REPO_DIR / "workbook/stage211_timing_t0"))
     args = parser.parse_args()
-    build_manifest_and_audit(args.workers)
+    if args.audit_bcid_runs:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        p1_tsv = Path(args.pass1_tsv) if args.pass1_tsv and Path(args.pass1_tsv).exists() else None
+        res = audit_calibrated_runs_bcid_contract(
+            ref_offsets_path=args.ref_offsets,
+            pass1_summary_tsv_path=p1_tsv,
+            out_tsv_path=out_dir / "bcid_cool_run_audit.tsv",
+        )
+        (out_dir / "bcid_cool_run_audit_summary.json").write_text(json.dumps(res, indent=2) + "\n")
+        print(json.dumps({k: v for k, v in res.items() if k not in ("missing_cool_bcid_runs_flagged", "failed_runs")}, indent=2))
+    else:
+        build_manifest_and_audit(args.workers)

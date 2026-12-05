@@ -302,8 +302,7 @@ enum HitProvenance : int {
 };
 
 inline bool isStrictTimingWaveformStatus(int status) {
-    return status >= 0 && ((static_cast<uint32_t>(status) & ~512u) == 0u) &&
-           TimingCalibrator::isGoodWaveformStatus(status);
+    return TimingCalibrator::isGoodTimingWaveformStatus(status);
 }
 
 // Unified reduced-charge Zone A state machine (aligned with TimingBlindingGuard / board #12):
@@ -1074,7 +1073,7 @@ struct PhysReader {
         bind("Preshower1_charge", &Preshower1_charge);
     }
 
-    RawInputArray buildInputs(int leadIdx, double& leadYTrigOut) const {
+    RawInputArray buildInputs(int leadIdx, double& leadYTrigOut, const TimingCalibrator* calib = nullptr) const {
         RawInputArray arr{};
         auto getPos = [&](const std::vector<double>* xv, const std::vector<double>* yv, double& x, double& y, bool& ok) {
             x = 999999.0; y = 999999.0; ok = false;
@@ -1097,6 +1096,8 @@ struct PhysReader {
         auto fill = [&](int chIdx, int i, bool pres, double x, double y, bool ok) {
             auto& s = arr[chIdx];
             s.present = pres;
+            s.rawStatus = pres ? static_cast<int>(st[i]) : -1;
+            s.isDigitizer2 = pres && TimingCalibrator::isDigitizer2Status(st[i]);
             s.goodStatus = pres && isStrictTimingWaveformStatus(st[i]);
             s.localTime = loc[i];
             s.rawCharge = qRaw[i];
@@ -1109,12 +1110,14 @@ struct PhysReader {
         fill(3, 3, hasNativeVeto11, xV1, yV1, okV1);
         fill(4, 4, true, xV2, yV2, okV2);
         fill(5, 5, true, xV2, yV2, okV2);
-        arr[6] = TimingCalibrator::combineTimingPairMC(
-            isStrictTimingWaveformStatus(st[6]), loc[6], qRaw[6], w[6],
-            isStrictTimingWaveformStatus(st[7]), loc[7], qRaw[7], w[7], xTr, yTr, okTr);
-        arr[7] = TimingCalibrator::combineTimingPairMC(
-            isStrictTimingWaveformStatus(st[8]), loc[8], qRaw[8], w[8],
-            isStrictTimingWaveformStatus(st[9]), loc[9], qRaw[9], w[9], xTr, yTr, okTr);
+        const TimingCalib::TimingPairCalib* pair01 = calib ? calib->getMcTimingPairCalib(run, 0) : nullptr;
+        const TimingCalib::TimingPairCalib* pair23 = calib ? calib->getMcTimingPairCalib(run, 1) : nullptr;
+        arr[6] = TimingCalibrator::combineTimingPairMCWithStatus(
+            st[6], loc[6], qRaw[6], w[6],
+            st[7], loc[7], qRaw[7], w[7], xTr, yTr, okTr, pair01);
+        arr[7] = TimingCalibrator::combineTimingPairMCWithStatus(
+            st[8], loc[8], qRaw[8], w[8],
+            st[9], loc[9], qRaw[9], w[9], xTr, yTr, okTr, pair23);
         fill(8, 10, true, xP1, yP1, okP1);
         fill(9, 11, true, xP2, yP2, okP2);
         return arr;
@@ -1397,8 +1400,8 @@ int main(int argc, char* argv[]) {
             for (Long64_t i = 0; i < nEnt; ++i) {
                 nt->GetEntry(i);
                 ++nEntriesScanned;
-                const bool ok0 = (rd.loc[0] > 100.0f && isStrictTimingWaveformStatus(rd.st[0]) && rd.qRaw[0] > 8.0f && rd.w[0] < 7.5f);
-                const bool ok1 = (rd.loc[1] > 100.0f && isStrictTimingWaveformStatus(rd.st[1]) && rd.qRaw[1] > 8.0f && rd.w[1] < 7.5f);
+                const bool ok0 = (rd.loc[0] > 20.0f && isStrictTimingWaveformStatus(rd.st[0]) && rd.qRaw[0] > 8.0f && rd.w[0] < 7.5f);
+                const bool ok1 = (rd.loc[1] > 20.0f && isStrictTimingWaveformStatus(rd.st[1]) && rd.qRaw[1] > 8.0f && rd.w[1] < 7.5f);
                 if (!ok0 && !ok1) continue;
 
                 const int sub = (rd.eventID >= 0) ? (rd.eventID / 1000) : (subStart + static_cast<int>(i / 1000LL));
@@ -1496,6 +1499,7 @@ int main(int argc, char* argv[]) {
     Float_t eT0Down = 0, eSigT0Down = 0, eChi2Down = 0;
     Float_t eT0DownTrigGeom = 0, eChi2DownTrigGeom = 0;
     Float_t eT0DownTrim = 0, eChi2DownTrim = 0;
+    Bool_t eDownTrimPostUnwrapAnom = false, eDownTrimPostSuspect16Ns = false;
     Float_t eDtComb = 0, eZComb = 0, eDt10 = 0, eDeltaChi2Back = 0, eBeta = 0;
     Float_t eDtCombTg = 0, eZCombTg = 0, eDeltaChi2BackTg = 0;
     Float_t eDtCombTrim = 0, eZCombTrim = 0, eDeltaChi2BackTrim = 0;
@@ -1565,6 +1569,8 @@ int main(int argc, char* argv[]) {
     evTree->Branch("ndof_down_trim", &eNdofDownTrim);
     evTree->Branch("t0_down_trim", &eT0DownTrim);
     evTree->Branch("chi2_down_trim", &eChi2DownTrim);
+    evTree->Branch("down_trim_post_unwrap_anom", &eDownTrimPostUnwrapAnom);
+    evTree->Branch("down_trim_post_suspect_16ns", &eDownTrimPostSuspect16Ns);
     evTree->Branch("vn_dt_comb", &eDtComb);
     evTree->Branch("vn_z_comb", &eZComb);
     evTree->Branch("vn_dt10", &eDt10);
@@ -1728,7 +1734,7 @@ int main(int argc, char* argv[]) {
             const double leadThetaMrad = std::atan(std::hypot(leadPx, leadPy) / (*rd.tk_pz0)[leadIdx]) * 1000.0;
 
             double leadYTrig = kNaN;
-            const RawInputArray inputs = rd.buildInputs(leadIdx, leadYTrig);
+            const RawInputArray inputs = rd.buildInputs(leadIdx, leadYTrig, calib.get());
             const double leadRVn = inputs[0].validPos ? std::hypot(inputs[0].xMm, inputs[0].yMm) : kNaN;
             const double leadRIft = inputs[4].validPos ? std::hypot(inputs[4].xMm, inputs[4].yMm) : kNaN;
 
@@ -1755,12 +1761,23 @@ int main(int argc, char* argv[]) {
             if (!TimingBlinding::isKinematicSignalRegion(kinEv)) continue;
             ++rc[7]; // nKinSr
 
-            // Calibrate timing with smeared MC TimingCalibrator
+            // Calibrate timing with smeared MC TimingCalibrator & period-specific GLS covariance
             const auto evt = calib->calibrateMCEvent(rd.run, static_cast<int64_t>(rd.eventID), inputs, true, true);
-            const auto downAll = TimingCalibrator::fitDownstreamReferenceMode(evt, DownstreamMode::AllValid, leadYTrig, &inputs);
-            const auto downTg = TimingCalibrator::fitDownstreamReferenceMode(evt, DownstreamMode::TimingGeom, leadYTrig, &inputs);
-            const auto downTr = TimingCalibrator::fitDownstreamReferenceMode(evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs);
-            const auto spd = TimingCalibrator::fitSpeedAndArrival(evt);
+            const std::string targetPeriod = !evt.resolvedTargetPeriod.empty()
+                ? evt.resolvedTargetPeriod
+                : TimingCalibrator::targetDataPeriodForMC(rd.run, static_cast<int64_t>(rd.eventID));
+            const auto covModel = calib->periodCovarianceModel(targetPeriod);
+            const auto downAll = TimingCalibrator::fitDownstreamReferenceMode(
+                evt, DownstreamMode::AllValid, leadYTrig, &inputs,
+                TimingCalibrator::defaultDownstreamMask(), 0u, covModel);
+            const auto downTg = TimingCalibrator::fitDownstreamReferenceMode(
+                evt, DownstreamMode::TimingGeom, leadYTrig, &inputs,
+                TimingCalibrator::defaultDownstreamMask(), 0u, covModel);
+            const auto downTr = TimingCalibrator::fitDownstreamReferenceMode(
+                evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs,
+                TimingCalibrator::defaultDownstreamMask(), 0u, covModel);
+            const auto spd = TimingCalibrator::fitSpeedAndArrival(
+                evt, TimingCalibrator::defaultPrimaryMask(), covModel);
 
             const bool za0Red = evalReducedZoneA(rd.hasReduced, rd.qRaw[0], rd.VetoNu0_reduced_charge);
             const bool za1Red = evalReducedZoneA(rd.hasReduced, rd.qRaw[1], rd.VetoNu1_reduced_charge);
@@ -1768,10 +1785,10 @@ int main(int argc, char* argv[]) {
             const bool act1Red = !za1Red;
             const bool act0Raw40 = !(std::isfinite(rd.qRaw[0]) && rd.qRaw[0] < 40.0f);
             const bool act1Raw40 = !(std::isfinite(rd.qRaw[1]) && rd.qRaw[1] < 40.0f);
-            const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, downAll, act0Red, act1Red);
-            const auto backTg = TimingCalibrator::evaluateBackwardHypothesis(evt, downTg, act0Red, act1Red);
-            const auto backTrim = TimingCalibrator::evaluateBackwardHypothesis(evt, downTr, act0Red, act1Red);
-            const auto backRaw40 = TimingCalibrator::evaluateBackwardHypothesis(evt, downAll, act0Raw40, act1Raw40);
+            const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, downAll, act0Red, act1Red, covModel);
+            const auto backTg = TimingCalibrator::evaluateBackwardHypothesis(evt, downTg, act0Red, act1Red, covModel);
+            const auto backTrim = TimingCalibrator::evaluateBackwardHypothesis(evt, downTr, act0Red, act1Red, covModel);
+            const auto backRaw40 = TimingCalibrator::evaluateBackwardHypothesis(evt, downAll, act0Raw40, act1Raw40, covModel);
 
             // Lookup matched Geant4 HITS entry ONLY on kinematic-SR events!
             VetoNuTruthDissection dis;
@@ -1837,7 +1854,8 @@ int main(int argc, char* argv[]) {
                 eVnDtTg[pl] = (downTg.valid && evt.channels[pl].valid) ? static_cast<float>(evt.channels[pl].tCalNs - downTg.t0Ns) : static_cast<float>(kNaN);
                 eVnDtTrim[pl] = (downTr.valid && evt.channels[pl].valid) ? static_cast<float>(evt.channels[pl].tCalNs - downTr.t0Ns) : static_cast<float>(kNaN);
                 eVnSigma[pl] = evt.channels[pl].valid ? static_cast<float>(evt.channels[pl].sigmaCalNs) : static_cast<float>(kNaN);
-                const double combSig = (downAll.valid && evt.channels[pl].valid) ? std::hypot(evt.channels[pl].sigmaCalNs, downAll.sigmaT0Ns) : kNaN;
+                const double combSig = (downAll.valid && evt.channels[pl].valid)
+                    ? TimingCalibrator::computeDeltaTSigma(evt, downAll, pl, covModel) : kNaN;
                 eVnPull[pl] = (std::isfinite(eVnDt[pl]) && combSig > 0.0) ? static_cast<float>(eVnDt[pl] / combSig) : static_cast<float>(kNaN);
                 eVnT0Mc[pl] = evt.channels[pl].valid ? static_cast<float>(evt.channels[pl].t2Ns) : static_cast<float>(kNaN);
 
@@ -1903,6 +1921,8 @@ int main(int argc, char* argv[]) {
             eNdofDownTrim = downTr.ndof;
             eT0DownTrim = downTr.valid ? static_cast<float>(downTr.t0Ns) : static_cast<float>(kNaN);
             eChi2DownTrim = downTr.valid ? static_cast<float>(downTr.chi2) : static_cast<float>(kNaN);
+            eDownTrimPostUnwrapAnom = downTr.postTrimUnwrapAnomaly;
+            eDownTrimPostSuspect16Ns = downTr.postTrimSuspect16Ns;
 
             eDtComb = back.valid ? static_cast<float>(back.dtCombNs) : static_cast<float>(kNaN);
             eZComb = back.valid ? static_cast<float>(back.zComb) : static_cast<float>(kNaN);

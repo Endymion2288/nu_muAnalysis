@@ -225,3 +225,16 @@ Definitions:
 
   passed_S1_zero_muon:
     expression: "passed_S0 || passed_S1_zero_muon_zoneB"
+
+  # ── Stage 220 Opt-In Timing Diagnostics (do not alter frozen Stage 219 selections) ──
+  Timing_pretrim_ok:
+    expression: "!Timing_pretrim_unwrap_anomaly && !Timing_pretrim_suspect_16ns"
+
+  t0_down_smear_shift:
+    expression: "(std::isfinite(t0_down) && std::isfinite(t0_down_noSmear)) ? (t0_down - t0_down_noSmear) : std::numeric_limits<double>::quiet_NaN()"
+
+  VetoNu_dt10_consistent:
+    expression: "std::isfinite(VetoNu_dt10) && std::abs(VetoNu_dt10) < 2.5"
+
+  VetoNu_cone_back_ok:
+    expression: "std::isfinite(delta_chi2_back_cone) && delta_chi2_back_cone > 25.0 && std::isfinite(VetoNu_z_comb_cone) && VetoNu_z_comb_cone > 5.5"

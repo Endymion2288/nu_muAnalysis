@@ -41,11 +41,26 @@ using TimingCalib::TimingChannel;
 using TimingCalib::TimingCalibrator;
 using TimingCalib::DownstreamMode;
 using TimingCalib::kNumChannels;
-using TimingCalib::kBunchSpacingNs;
+using TimingCalib::kNumStations;
+using TimingCalib::kLhcClockPeriodNs;
+using TimingCalib::kHalfClockPeriodNs;
+using TimingCalib::kQuarterClockPeriodNs;
 using RawInputArray = std::array<TimingCalib::RawChannelInput, kNumChannels>;
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr float kNaNF = std::numeric_limits<float>::quiet_NaN();
+
+inline int waveformStatusBucket(int st) noexcept {
+    if (st == 0) return 0;
+    if (st == 512) return 1;
+    if (st >= 0) {
+        const uint32_t u = static_cast<uint32_t>(st);
+        if ((u & static_cast<uint32_t>(TimingCalib::WaveformStatusBit::WaveOverflow)) != 0u) return 2;
+        if ((u & static_cast<uint32_t>(TimingCalib::WaveformStatusBit::GFitFailed)) != 0u) return 3;
+        if ((u & static_cast<uint32_t>(TimingCalib::WaveformStatusBit::Secondary)) != 0u) return 4;
+    }
+    return 5;
+}
 
 // ── C++17 SFINAE hooks for pre-merge main & post-merge #11/#12/#21 headers ──
 template <typename T, typename = void>
@@ -122,12 +137,12 @@ inline bool isGoodChargeStatusUnified(int st, bool allowOverflow = true) noexcep
 }
 
 template <typename Slot>
-inline void setOptionalRawStatus(Slot& slot, int st, bool isPs23 = false) noexcept {
+inline void setOptionalRawStatus(Slot& slot, int st) noexcept {
     if constexpr (HasRawStatusField<Slot>::value) {
         slot.rawStatus = st;
     }
     if constexpr (HasDigitizer2Field<Slot>::value) {
-        slot.isDigitizer2 = isPs23 || ((st >= 0) && ((static_cast<uint32_t>(st) & 512u) != 0u));
+        slot.isDigitizer2 = slot.present && (st >= 0) && ((static_cast<uint32_t>(st) & 512u) != 0u);
     }
 }
 
@@ -355,6 +370,7 @@ struct DownstreamDiagnostics {
     float split_station_pull{kNaNF};
     uint8_t passes_station_guard{0};
     uint8_t unwrap_anomaly{0};
+    uint8_t pretrim_unwrap_anomaly{0};
 };
 
 template <typename Cal = TimingCalibrator, typename EvtT = TimingCalib::EventTimingOutput, typename DownT = TimingCalib::DownstreamRefResult>
@@ -363,7 +379,8 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
     const DownT& down,
     double leadYTrig,
     const RawInputArray& raw,
-    uint32_t allowedMask) {
+    uint32_t allowedMask,
+    const TimingCalib::TimingCovarianceModel& cov = TimingCalib::TimingCovarianceModel::defaultGls()) {
     DownstreamDiagnostics d;
     if constexpr (HasNStationsUsedField<DownT>::value &&
                   HasPassesDownstreamGuardFn<Cal>::value &&
@@ -379,8 +396,9 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
         d.split_station_dt = down.splitValid ? static_cast<float>(down.splitDiffNs) : kNaNF;
         d.split_station_pull = down.splitValid ? static_cast<float>(down.splitPull) : kNaNF;
         d.passes_station_guard = Cal::passesDownstreamRefGuard(down, &evt) ? 1 : 0;
-        d.unwrap_anomaly = (evt.unwrapInterStationAnomaly || evt.hasSuspect16NsShift ||
-                            evt.dig2ShiftAnomaly || evt.anchorBcidPhaseAnomaly) ? 1 : 0;
+        d.unwrap_anomaly = (down.postTrimUnwrapAnomaly || down.postTrimSuspect16Ns) ? 1 : 0;
+        d.pretrim_unwrap_anomaly = (evt.unwrapInterStationAnomaly || evt.hasSuspect16NsShift ||
+                                    evt.dig2ShiftAnomaly || evt.anchorBcidPhaseAnomaly) ? 1 : 0;
     } else {
         auto solveSimple = [&](uint32_t mask, double& tOut, double& sigOut, int& nOut) -> bool {
             double wsum = 0.0, wt = 0.0;
@@ -438,7 +456,7 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
         }
 
         const auto untrim = TimingCalibrator::fitDownstreamReferenceMode(
-            evt, DownstreamMode::TimingGeom, leadYTrig, &raw, allowedMask, 0u);
+            evt, DownstreamMode::TimingGeom, leadYTrig, &raw, allowedMask, 0u, cov);
         d.t0_down_untrimmed = untrim.valid ? static_cast<float>(untrim.t0Ns) : kNaNF;
         d.chi2_down_untrimmed = untrim.valid ? static_cast<float>(untrim.chi2) : kNaNF;
         d.n_down_trimmed = (down.valid && untrim.valid) ? std::max(0, untrim.nUsed - down.nUsed) : 0;
@@ -456,17 +474,18 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
 
         bool unwrapAnom = false;
         if (evt.anchorChannel >= 0 && evt.anchorChannel < kNumChannels &&
-            std::abs(evt.channels[evt.anchorChannel].t1Ns) > 6.25) {
+            std::abs(evt.channels[evt.anchorChannel].t1Ns) > kQuarterClockPeriodNs) {
             unwrapAnom = true;
         }
         for (int c = 2; c < kNumChannels; ++c) {
             if (evt.channels[c].unwrapFailed) unwrapAnom = true;
             if (down.valid && evt.channels[c].valid &&
-                std::abs(evt.channels[c].tCalNs - down.t0Ns) > 6.25) {
+                std::abs(evt.channels[c].tCalNs - down.t0Ns) > kQuarterClockPeriodNs) {
                 unwrapAnom = true;
             }
         }
         d.unwrap_anomaly = unwrapAnom ? 1 : 0;
+        d.pretrim_unwrap_anomaly = d.unwrap_anomaly;
 
         bool guard = down.valid &&
             (down.nUsed >= 2) &&
@@ -503,12 +522,13 @@ template <typename Cal = TimingCalibrator>
 inline double computeDeltaTSigmaUnified(
     const TimingCalib::EventTimingOutput& evt,
     const TimingCalib::DownstreamRefResult& down,
-    int targetCh) noexcept {
+    int targetCh,
+    const TimingCalib::TimingCovarianceModel& cov = TimingCalib::TimingCovarianceModel::defaultGls()) noexcept {
     if (!down.valid || targetCh < 0 || targetCh >= kNumChannels || !evt.channels[targetCh].valid) {
         return kNaN;
     }
     if constexpr (HasComputeDeltaTSigmaFn<Cal>::value) {
-        return Cal::computeDeltaTSigma(evt, down, targetCh);
+        return Cal::computeDeltaTSigma(evt, down, targetCh, cov);
     } else {
         return std::hypot(evt.channels[targetCh].sigmaCalNs, down.sigmaT0Ns);
     }
@@ -724,9 +744,30 @@ struct ScannerEventAux {
     int32_t vn1Status{0};
     int32_t v20Status{0};
     int32_t v21Status{0};
+    std::array<int32_t, 4> timingStatus{-1, -1, -1, -1};
     uint8_t genieClass{0};     // 0: N/A or non-GENIE, 1: fiducial nu_mu CC, 2: other neutrino interaction
     bool vetoCaloNuPmt{false}; // true if MC in CaloNu run and truth_dec_z inside CaloNu PMT
 };
+
+inline void accumulateT4StationStatusCounts(
+    uint64_t counts[kNumStations][6],
+    const RawInputArray& raw,
+    const std::array<int32_t, 4>& timingSt) noexcept {
+    const auto& meta = TimingCalibrator::channelMetadata();
+    for (int c = 0; c < kNumChannels; ++c) {
+        if (c == static_cast<int>(TimingChannel::Timing01) ||
+            c == static_cast<int>(TimingChannel::Timing23)) {
+            continue;
+        }
+        if (!raw[c].present) continue;
+        const int s = static_cast<int>(meta[c].station);
+        ++counts[s][waveformStatusBucket(raw[c].rawStatus)];
+    }
+    const int sTim = static_cast<int>(TimingCalib::TimingStation::Timing);
+    for (int p = 0; p < 4; ++p) {
+        ++counts[sTim][waveformStatusBucket(timingSt[p])];
+    }
+}
 
 constexpr std::array<int, kNumChannels> kChannelPlaneIdx = {{
     0, 0, // VetoNu0, VetoNu1
@@ -879,6 +920,38 @@ struct T4RunStats {
     uint64_t nNonCollUnpDownTrk{0};
     uint64_t nNonCollEmptyDownTrk{0};
 
+    // Stage 220 (BUG-6): Phase-decoupled non-colliding cosmic B5 counters (strictly non-colliding!)
+    uint64_t nNonCollB1DownOkNom{0};
+    uint64_t nNonCollB1DownOkPhaseFree{0};
+    uint64_t nNonCollUnpDownOkNom{0};
+    uint64_t nNonCollUnpDownOkPhaseFree{0};
+    uint64_t nNonCollEmptyDownOkNom{0};
+    uint64_t nNonCollEmptyDownOkPhaseFree{0};
+    uint64_t nCosmicDownOkNom{0};
+    uint64_t nCosmicDownOkPhaseFree{0};
+    uint64_t nNonCollEmptyZoneBDelayedNom{0};
+    uint64_t nNonCollEmptyZoneBDelayedPhaseFree{0};
+    uint64_t nCosmicZoneBDelayedNom{0};
+    uint64_t nCosmicZoneBDelayedPhaseFree{0};
+
+    // Stage 220 (BUG-1): Pre-trim vs post-trim unwrap anomaly counts on colliding SR
+    uint64_t nSrPreTrimUnwrapAnom{0};
+    uint64_t nSrPostTrimUnwrapAnom{0};
+
+    // Stage 220 (P1-2): Unblinded CR-LowPz ([25,45), [45,68), [68,90) GeV) tail & dt10 cut counters
+    uint64_t nLowPzAll[3]{};
+    uint64_t nLowPzDownOk[3]{};
+    uint64_t nLowPz2HitPrompt[3]{};
+    uint64_t nLowPzTailGt1p5[3]{};
+    uint64_t nLowPzTailGt3p5[3]{};
+    uint64_t nLowPzTailGt3p5Dt10Cut[3]{};
+
+    // Stage 220 (P0-2c): Per-station waveform status breakdown counters
+    // Kept separate between strictly unbiased CR-LowPz (< 90 GeV) and unblinded REG_KIN_SR
+    // to prevent SR Zone-B blinding censorship from biasing Data-vs-MC status efficiency comparisons.
+    uint64_t stationStatusCountsLowPz[kNumStations][6]{};
+    uint64_t stationStatusCountsSr[kNumStations][6]{};
+
     // Covariance accumulators for (u0, u1) vs (dt0, dt1)
     CovAccum covSrU1p0;
     CovAccum covSrDt1p0;
@@ -961,6 +1034,37 @@ struct T4RunStats {
         nNonCollUnpDownTrk += o.nNonCollUnpDownTrk;
         nNonCollEmptyDownTrk += o.nNonCollEmptyDownTrk;
 
+        nNonCollB1DownOkNom += o.nNonCollB1DownOkNom;
+        nNonCollB1DownOkPhaseFree += o.nNonCollB1DownOkPhaseFree;
+        nNonCollUnpDownOkNom += o.nNonCollUnpDownOkNom;
+        nNonCollUnpDownOkPhaseFree += o.nNonCollUnpDownOkPhaseFree;
+        nNonCollEmptyDownOkNom += o.nNonCollEmptyDownOkNom;
+        nNonCollEmptyDownOkPhaseFree += o.nNonCollEmptyDownOkPhaseFree;
+        nCosmicDownOkNom += o.nCosmicDownOkNom;
+        nCosmicDownOkPhaseFree += o.nCosmicDownOkPhaseFree;
+        nNonCollEmptyZoneBDelayedNom += o.nNonCollEmptyZoneBDelayedNom;
+        nNonCollEmptyZoneBDelayedPhaseFree += o.nNonCollEmptyZoneBDelayedPhaseFree;
+        nCosmicZoneBDelayedNom += o.nCosmicZoneBDelayedNom;
+        nCosmicZoneBDelayedPhaseFree += o.nCosmicZoneBDelayedPhaseFree;
+
+        nSrPreTrimUnwrapAnom += o.nSrPreTrimUnwrapAnom;
+        nSrPostTrimUnwrapAnom += o.nSrPostTrimUnwrapAnom;
+
+        for (int b = 0; b < 3; ++b) {
+            nLowPzAll[b] += o.nLowPzAll[b];
+            nLowPzDownOk[b] += o.nLowPzDownOk[b];
+            nLowPz2HitPrompt[b] += o.nLowPz2HitPrompt[b];
+            nLowPzTailGt1p5[b] += o.nLowPzTailGt1p5[b];
+            nLowPzTailGt3p5[b] += o.nLowPzTailGt3p5[b];
+            nLowPzTailGt3p5Dt10Cut[b] += o.nLowPzTailGt3p5Dt10Cut[b];
+        }
+        for (int s = 0; s < kNumStations; ++s) {
+            for (int b = 0; b < 6; ++b) {
+                stationStatusCountsLowPz[s][b] += o.stationStatusCountsLowPz[s][b];
+                stationStatusCountsSr[s][b] += o.stationStatusCountsSr[s][b];
+            }
+        }
+
         covSrU1p0.addFrom(o.covSrU1p0);
         covSrDt1p0.addFrom(o.covSrDt1p0);
         covSrU1p5.addFrom(o.covSrU1p5);
@@ -987,6 +1091,19 @@ struct T4PeriodHists {
     FastHist1D hGeomDt0HiQ, hGeomDt1HiQ, hGeomDt0W12, hGeomDt1W12;
     FastHist1D hGeomWidthPrompt, hGeomWidthPosTail;
     FastHist1D hDownT1Sat;
+
+    // Stage 220 (BUG-6): Phase-free non-colliding cosmic diagnostics
+    FastHist1D hNonCollT0DownPhaseFree;
+    FastHist1D hNonCollDt0PhaseFree, hNonCollDt1PhaseFree;
+
+    // Stage 220 (P1-2 & P1-5b): Unblinded CR-LowPz ([25,45), [45,68), [68,90) GeV) & |VetoNu_dt10| < 2.5 ns histograms
+    std::array<FastHist1D, 3> hLowPzDt0;
+    std::array<FastHist1D, 3> hLowPzDt1;
+    std::array<FastHist1D, 3> hLowPzDt10;
+    std::array<FastHist1D, 3> hLowPzDt0Dt10Cut;
+    std::array<FastHist1D, 3> hLowPzDt1Dt10Cut;
+    FastHist1D hGeomDt10, hGeomDt0Dt10Cut, hGeomDt1Dt10Cut;
+    FastHist1D hSrDt10Prompt;
 
     void init(const std::string& p) {
         if (initialized) return;
@@ -1019,7 +1136,22 @@ struct T4PeriodHists {
         hGeomDt1W12.init(600, -25.0, 35.0);
         hGeomWidthPrompt.init(100, 0.0, 25.0);
         hGeomWidthPosTail.init(100, 0.0, 25.0);
-        hDownT1Sat.init(500, -12.5, 12.5);
+        hDownT1Sat.init(500, -kHalfClockPeriodNs, kHalfClockPeriodNs);
+
+        hNonCollT0DownPhaseFree.init(500, -kHalfClockPeriodNs, kHalfClockPeriodNs);
+        hNonCollDt0PhaseFree.init(600, -25.0, 35.0);
+        hNonCollDt1PhaseFree.init(600, -25.0, 35.0);
+        for (int b = 0; b < 3; ++b) {
+            hLowPzDt0[b].init(600, -25.0, 35.0);
+            hLowPzDt1[b].init(600, -25.0, 35.0);
+            hLowPzDt10[b].init(400, -10.0, 10.0);
+            hLowPzDt0Dt10Cut[b].init(600, -25.0, 35.0);
+            hLowPzDt1Dt10Cut[b].init(600, -25.0, 35.0);
+        }
+        hGeomDt10.init(400, -10.0, 10.0);
+        hGeomDt0Dt10Cut.init(600, -25.0, 35.0);
+        hGeomDt1Dt10Cut.init(600, -25.0, 35.0);
+        hSrDt10Prompt.init(400, -10.0, 10.0);
     }
 
     void mergeFrom(const T4PeriodHists& o) {
@@ -1051,6 +1183,20 @@ struct T4PeriodHists {
         hGeomWidthPrompt.addFrom(o.hGeomWidthPrompt);
         hGeomWidthPosTail.addFrom(o.hGeomWidthPosTail);
         hDownT1Sat.addFrom(o.hDownT1Sat);
+        hNonCollT0DownPhaseFree.addFrom(o.hNonCollT0DownPhaseFree);
+        hNonCollDt0PhaseFree.addFrom(o.hNonCollDt0PhaseFree);
+        hNonCollDt1PhaseFree.addFrom(o.hNonCollDt1PhaseFree);
+        for (int b = 0; b < 3; ++b) {
+            hLowPzDt0[b].addFrom(o.hLowPzDt0[b]);
+            hLowPzDt1[b].addFrom(o.hLowPzDt1[b]);
+            hLowPzDt10[b].addFrom(o.hLowPzDt10[b]);
+            hLowPzDt0Dt10Cut[b].addFrom(o.hLowPzDt0Dt10Cut[b]);
+            hLowPzDt1Dt10Cut[b].addFrom(o.hLowPzDt1Dt10Cut[b]);
+        }
+        hGeomDt10.addFrom(o.hGeomDt10);
+        hGeomDt0Dt10Cut.addFrom(o.hGeomDt0Dt10Cut);
+        hGeomDt1Dt10Cut.addFrom(o.hGeomDt1Dt10Cut);
+        hSrDt10Prompt.addFrom(o.hSrDt10Prompt);
     }
 };
 
@@ -1083,6 +1229,8 @@ struct T4TailRecord {
     float sig_t0_down{0.0f};
     float chi2_ndof_down{0.0f};
     float dchi2_back{0.0f};
+    float dchi2_back_cone{kNaNF};
+    float z_comb_cone{kNaNF};
     float vgm_max_q{-1.0f};
     int32_t n_down_used{0};
     int32_t n_down_stations{0};
@@ -1095,6 +1243,7 @@ struct T4TailRecord {
     float split_station_dt{kNaNF};
     float split_station_pull{kNaNF};
     uint8_t passes_station_guard{0};
+    uint8_t passes_phase_free_guard{0};
     int32_t vn0_status{-1};
     int32_t vn1_status{-1};
     uint8_t vn0_sat{0};
@@ -1201,6 +1350,7 @@ ROOT::RDF::RNode prepareNode(
     TChain& chain,
     const SchemaSignature& sig,
     const std::shared_ptr<const GRLUtils::GRLTimes>& grl,
+    const std::shared_ptr<const TimingCalibrator>& calib,
     bool bypassGrl,
     bool isMC,
     bool isGenie) {
@@ -1305,8 +1455,7 @@ ROOT::RDF::RNode prepareNode(
 
     auto fillSlot = [](TimingCalib::RawChannelInput& slot,
                        bool present, int planeIdx, const ScannerTrackData& tk,
-                       Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w,
-                       bool isPs23 = false) {
+                       Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w) {
         slot.present = present;
         slot.goodStatus = present && isGoodTimingStatusUnified(st);
         slot.bcidTime = bcid;
@@ -1317,7 +1466,7 @@ ROOT::RDF::RNode prepareNode(
         slot.xMm = tk.x[planeIdx];
         slot.yMm = tk.y[planeIdx];
         slot.validPos = tk.validPos[planeIdx];
-        setOptionalRawStatus(slot, st, isPs23);
+        setOptionalRawStatus(slot, st);
     };
 
     df = df.Define("_raw_a",
@@ -1365,8 +1514,8 @@ ROOT::RDF::RNode prepareNode(
                         Int_t m0_st, Float_t m0_b, Float_t m0_t, Float_t m0_l, Float_t m0_q, Float_t m0_w,
                         Int_t m1_st, Float_t m1_b, Float_t m1_t, Float_t m1_l, Float_t m1_q, Float_t m1_w) -> RawInputArray {
             RawInputArray arr = prev;
-            fillSlot(arr[10], sig.hasPreshower23, 4, tk, p2_st, p2_b, p2_t, p2_l, p2_q, p2_w, true);
-            fillSlot(arr[11], sig.hasPreshower23, 5, tk, p3_st, p3_b, p3_t, p3_l, p3_q, p3_w, true);
+            fillSlot(arr[10], sig.hasPreshower23, 4, tk, p2_st, p2_b, p2_t, p2_l, p2_q, p2_w);
+            fillSlot(arr[11], sig.hasPreshower23, 5, tk, p3_st, p3_b, p3_t, p3_l, p3_q, p3_w);
             fillSlot(arr[12], sig.hasMuon,        6, tk, m0_st, m0_b, m0_t, m0_l, m0_q, m0_w);
             fillSlot(arr[13], sig.hasMuon,        7, tk, m1_st, m1_b, m1_t, m1_l, m1_q, m1_w);
             return arr;
@@ -1378,42 +1527,43 @@ ROOT::RDF::RNode prepareNode(
          "Muon1_status",      "Muon1_bcidtime",      "Muon1_triggertime",      "Muon1_localtime",      "Muon1_raw_charge",      "Muon1_width"});
 
     df = df.Define("_raw",
-        [isMC](const RawInputArray& prev, const ScannerTrackData& tk,
-               Int_t t0_st, Float_t t0_b, Float_t t0_t, Float_t t0_l, Float_t t0_q, Float_t t0_w,
-               Int_t t1_st, Float_t t1_b, Float_t t1_t, Float_t t1_l, Float_t t1_q, Float_t t1_w,
-               Int_t t2_st, Float_t t2_b, Float_t t2_t, Float_t t2_l, Float_t t2_q, Float_t t2_w,
-               Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
+        [isMC, calib](Int_t run, const RawInputArray& prev, const ScannerTrackData& tk,
+                      Int_t t0_st, Float_t t0_b, Float_t t0_t, Float_t t0_l, Float_t t0_q, Float_t t0_w,
+                      Int_t t1_st, Float_t t1_b, Float_t t1_t, Float_t t1_l, Float_t t1_q, Float_t t1_w,
+                      Int_t t2_st, Float_t t2_b, Float_t t2_t, Float_t t2_l, Float_t t2_q, Float_t t2_w,
+                      Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
             RawInputArray arr = prev;
-            const bool g0 = isGoodTimingStatusUnified(t0_st);
-            const bool g1 = isGoodTimingStatusUnified(t1_st);
-            const bool g2 = isGoodTimingStatusUnified(t2_st);
-            const bool g3 = isGoodTimingStatusUnified(t3_st);
             if (!isMC) {
-                arr[6] = TimingCalibrator::combineTimingPair(
-                    g0, t0_b, t0_t, t0_l, t0_q, t0_w,
-                    g1, t1_b, t1_t, t1_l, t1_q, t1_w,
-                    tk.x[3], tk.y[3], tk.validPos[3]);
-                arr[7] = TimingCalibrator::combineTimingPair(
-                    g2, t2_b, t2_t, t2_l, t2_q, t2_w,
-                    g3, t3_b, t3_t, t3_l, t3_q, t3_w,
-                    tk.x[3], tk.y[3], tk.validPos[3]);
+                const TimingCalib::TimingPairCalib* pair01 = nullptr;
+                const TimingCalib::TimingPairCalib* pair23 = nullptr;
+                if (calib) {
+                    const std::string per = canonicalPeriodForDataRun(run);
+                    pair01 = calib->getDataTimingPairCalib(per, 0);
+                    pair23 = calib->getDataTimingPairCalib(per, 1);
+                }
+                arr[6] = TimingCalibrator::combineTimingPairWithStatus(
+                    t0_st, t0_b, t0_t, t0_l, t0_q, t0_w,
+                    t1_st, t1_b, t1_t, t1_l, t1_q, t1_w,
+                    tk.x[3], tk.y[3], tk.validPos[3], pair01);
+                arr[7] = TimingCalibrator::combineTimingPairWithStatus(
+                    t2_st, t2_b, t2_t, t2_l, t2_q, t2_w,
+                    t3_st, t3_b, t3_t, t3_l, t3_q, t3_w,
+                    tk.x[3], tk.y[3], tk.validPos[3], pair23);
             } else {
-                arr[6] = TimingCalibrator::combineTimingPairMC(
-                    g0, t0_l, t0_q, t0_w,
-                    g1, t1_l, t1_q, t1_w,
-                    tk.x[3], tk.y[3], tk.validPos[3]);
-                arr[7] = TimingCalibrator::combineTimingPairMC(
-                    g2, t2_l, t2_q, t2_w,
-                    g3, t3_l, t3_q, t3_w,
-                    tk.x[3], tk.y[3], tk.validPos[3]);
+                const TimingCalib::TimingPairCalib* pair01 = calib ? calib->getMcTimingPairCalib(run, 0) : nullptr;
+                const TimingCalib::TimingPairCalib* pair23 = calib ? calib->getMcTimingPairCalib(run, 1) : nullptr;
+                arr[6] = TimingCalibrator::combineTimingPairMCWithStatus(
+                    t0_st, t0_l, t0_q, t0_w,
+                    t1_st, t1_l, t1_q, t1_w,
+                    tk.x[3], tk.y[3], tk.validPos[3], pair01);
+                arr[7] = TimingCalibrator::combineTimingPairMCWithStatus(
+                    t2_st, t2_l, t2_q, t2_w,
+                    t3_st, t3_l, t3_q, t3_w,
+                    tk.x[3], tk.y[3], tk.validPos[3], pair23);
             }
-            const int st01 = !g0 ? t0_st : (!g1 ? t1_st : (((t0_st >= 0 && (t0_st & 512) != 0) || (t1_st >= 0 && (t1_st & 512) != 0)) ? 512 : 0));
-            const int st23 = !g2 ? t2_st : (!g3 ? t3_st : (((t2_st >= 0 && (t2_st & 512) != 0) || (t3_st >= 0 && (t3_st & 512) != 0)) ? 512 : 0));
-            setOptionalRawStatus(arr[6], st01, false);
-            setOptionalRawStatus(arr[7], st23, false);
             return arr;
         },
-        {"_raw_c", "_tk",
+        {"run", "_raw_c", "_tk",
          "Timing0_status", "Timing0_bcidtime", "Timing0_triggertime", "Timing0_localtime", "Timing0_raw_charge", "Timing0_width",
          "Timing1_status", "Timing1_bcidtime", "Timing1_triggertime", "Timing1_localtime", "Timing1_raw_charge", "Timing1_width",
          "Timing2_status", "Timing2_bcidtime", "Timing2_triggertime", "Timing2_localtime", "Timing2_raw_charge", "Timing2_width",
@@ -1427,6 +1577,7 @@ ROOT::RDF::RNode prepareNode(
                        Float_t vn0red, Float_t vn1red,
                        Float_t vgm0, Float_t vgm1,
                        Int_t vn0st, Int_t vn1st, Int_t v20st, Int_t v21st,
+                       Int_t t0st, Int_t t1st, Int_t t2st, Int_t t3st,
                        const ROOT::VecOps::RVec<int>& tpdg,
                        const ROOT::VecOps::RVec<double>& tdx,
                        const ROOT::VecOps::RVec<double>& tdy,
@@ -1449,6 +1600,7 @@ ROOT::RDF::RNode prepareNode(
             a.vn1Status = vn1st;
             a.v20Status = v20st;
             a.v21Status = v21st;
+            a.timingStatus = {{t0st, t1st, t2st, t3st}};
             if (isGenie && sig.hasTruth && !tpdg.empty() && !tdx.empty() && !tdy.empty() && !tdz.empty() && !tpz.empty()) {
                 const double x0 = tdx[0], y0 = tdy[0], z0 = tdz[0];
                 const double pzGeV = tpz[0] * 1e-3;
@@ -1476,6 +1628,7 @@ ROOT::RDF::RNode prepareNode(
          "VetoNu0_reduced_charge", "VetoNu1_reduced_charge",
          "VetoGm0_raw_charge", "VetoGm1_raw_charge",
          "VetoNu0_status", "VetoNu1_status", "Veto20_status", "Veto21_status",
+         "Timing0_status", "Timing1_status", "Timing2_status", "Timing3_status",
          "truth_pdg", "truth_dec_x", "truth_dec_y", "truth_dec_z", "truth_pz"});
 
     return df;
@@ -1603,6 +1756,30 @@ void writeOutput(
     st->Branch("n_noncoll_b1_downtrk", &row.nNonCollB1DownTrk);
     st->Branch("n_noncoll_unp_downtrk", &row.nNonCollUnpDownTrk);
     st->Branch("n_noncoll_empty_downtrk", &row.nNonCollEmptyDownTrk);
+    st->Branch("n_noncoll_b1_downok_nom", &row.nNonCollB1DownOkNom);
+    st->Branch("n_noncoll_b1_downok_phasefree", &row.nNonCollB1DownOkPhaseFree);
+    st->Branch("n_noncoll_unp_downok_nom", &row.nNonCollUnpDownOkNom);
+    st->Branch("n_noncoll_unp_downok_phasefree", &row.nNonCollUnpDownOkPhaseFree);
+    st->Branch("n_noncoll_empty_downok_nom", &row.nNonCollEmptyDownOkNom);
+    st->Branch("n_noncoll_empty_downok_phasefree", &row.nNonCollEmptyDownOkPhaseFree);
+    st->Branch("n_cosmic_downok_nom", &row.nCosmicDownOkNom);
+    st->Branch("n_cosmic_downok_phasefree", &row.nCosmicDownOkPhaseFree);
+    st->Branch("n_noncoll_empty_zoneb_delayed_nom", &row.nNonCollEmptyZoneBDelayedNom);
+    st->Branch("n_noncoll_empty_zoneb_delayed_phasefree", &row.nNonCollEmptyZoneBDelayedPhaseFree);
+    st->Branch("n_cosmic_zoneb_delayed_nom", &row.nCosmicZoneBDelayedNom);
+    st->Branch("n_cosmic_zoneb_delayed_phasefree", &row.nCosmicZoneBDelayedPhaseFree);
+    st->Branch("n_sr_pretrim_unwrap_anom", &row.nSrPreTrimUnwrapAnom);
+    st->Branch("n_sr_posttrim_unwrap_anom", &row.nSrPostTrimUnwrapAnom);
+    constexpr std::array<const char*, 3> kLowPzBranchLabels = {{"25_45", "45_68", "68_90"}};
+    for (int b = 0; b < 3; ++b) {
+        const std::string suf = kLowPzBranchLabels[b];
+        st->Branch(("n_lowpz_all_" + suf).c_str(), &row.nLowPzAll[b]);
+        st->Branch(("n_lowpz_downok_" + suf).c_str(), &row.nLowPzDownOk[b]);
+        st->Branch(("n_lowpz_2hit_prompt_" + suf).c_str(), &row.nLowPz2HitPrompt[b]);
+        st->Branch(("n_lowpz_tail_gt1p5_" + suf).c_str(), &row.nLowPzTailGt1p5[b]);
+        st->Branch(("n_lowpz_tail_gt3p5_" + suf).c_str(), &row.nLowPzTailGt3p5[b]);
+        st->Branch(("n_lowpz_tail_gt3p5_dt10cut_" + suf).c_str(), &row.nLowPzTailGt3p5Dt10Cut[b]);
+    }
     writeCovBranches(st, row.covSrU1p0, "cov_sr_u_1p0");
     writeCovBranches(st, row.covSrDt1p0, "cov_sr_dt_1p0");
     writeCovBranches(st, row.covSrU1p5, "cov_sr_u_1p5");
@@ -1622,6 +1799,28 @@ void writeOutput(
         st->Fill();
     }
     st->Write();
+
+    // Separate top-level TTree for 2D per-station waveform status matrices (keeps t4_run_summary
+    // strictly 0D-scalar for estimate_timing_bkg_abcd.py and keeps period_*/ strictly 1D TH1D).
+    TTree* stStatus = new TTree(
+        "t4_station_status",
+        "Per-run per-station waveform status breakdown (CR-LowPz unbiased vs REG_KIN_SR)");
+    stStatus->Branch("run", &row.run);
+    stStatus->Branch("period", &period);
+    stStatus->Branch("is_mc", &row.isMC);
+    stStatus->Branch("is_cosmic", &row.isCosmic);
+    stStatus->Branch("counts_lowpz", row.stationStatusCountsLowPz,
+                     ("counts_lowpz[" + std::to_string(kNumStations) + "][6]/l").c_str());
+    stStatus->Branch("counts_sr", row.stationStatusCountsSr,
+                     ("counts_sr[" + std::to_string(kNumStations) + "][6]/l").c_str());
+    for (const auto& [r, s] : runStats) {
+        row = s;
+        if (s.isCosmic) period = "2024_cos";
+        else if (s.isMC) period = TimingCalibrator::mcFamilyForRun(r);
+        else period = canonicalPeriodForDataRun(r);
+        stStatus->Fill();
+    }
+    stStatus->Write();
 
     TTree* ev = new TTree("t4_tail_events", "Stage T4 unblinded tails, 1-hit events, sidebands, non-colliding, cosmics & MC");
     T4TailRecord rec;
@@ -1653,6 +1852,8 @@ void writeOutput(
     ev->Branch("sig_t0_down", &rec.sig_t0_down);
     ev->Branch("chi2_ndof_down", &rec.chi2_ndof_down);
     ev->Branch("dchi2_back", &rec.dchi2_back);
+    ev->Branch("dchi2_back_cone", &rec.dchi2_back_cone);
+    ev->Branch("z_comb_cone", &rec.z_comb_cone);
     ev->Branch("vgm_max_q", &rec.vgm_max_q);
     ev->Branch("n_down_used", &rec.n_down_used);
     ev->Branch("n_down_stations", &rec.n_down_stations);
@@ -1665,6 +1866,7 @@ void writeOutput(
     ev->Branch("split_station_dt", &rec.split_station_dt);
     ev->Branch("split_station_pull", &rec.split_station_pull);
     ev->Branch("passes_station_guard", &rec.passes_station_guard);
+    ev->Branch("passes_phase_free_guard", &rec.passes_phase_free_guard);
     ev->Branch("vn0_status", &rec.vn0_status);
     ev->Branch("vn1_status", &rec.vn1_status);
     ev->Branch("vn0_sat", &rec.vn0_sat);
@@ -1707,6 +1909,22 @@ void writeOutput(
         h.hGeomWidthPrompt.toTH1D("h_geom_width_prompt", "CR-Geom VetoNu width (|dt|<=1.0);ns;Hits").Write();
         h.hGeomWidthPosTail.toTH1D("h_geom_width_postail", "CR-Geom VetoNu width (dt>1.5);ns;Hits").Write();
         h.hDownT1Sat.toTH1D("h_down_t1_sat", "Downstream t1 (satellite-bunch monitor);ns;Events").Write();
+        h.hNonCollT0DownPhaseFree.toTH1D("h_noncoll_t0_down_phasefree", "Non-colliding/cosmic t0_down (phase-free guard);ns;Events").Write();
+        h.hNonCollDt0PhaseFree.toTH1D("h_noncoll_dt0_phasefree", "Non-colliding/cosmic VetoNu0 dt (phase-free guard);ns;Events").Write();
+        h.hNonCollDt1PhaseFree.toTH1D("h_noncoll_dt1_phasefree", "Non-colliding/cosmic VetoNu1 dt (phase-free guard);ns;Events").Write();
+        constexpr std::array<const char*, 3> kLowPzLabels = {{"25_45", "45_68", "68_90"}};
+        for (int b = 0; b < 3; ++b) {
+            const std::string suf = kLowPzLabels[b];
+            h.hLowPzDt0[b].toTH1D("h_lowpz_dt0_" + suf, "CR-LowPz (" + suf + ") VetoNu0 dt;ns;Events").Write();
+            h.hLowPzDt1[b].toTH1D("h_lowpz_dt1_" + suf, "CR-LowPz (" + suf + ") VetoNu1 dt;ns;Events").Write();
+            h.hLowPzDt10[b].toTH1D("h_lowpz_dt10_" + suf, "CR-LowPz (" + suf + ") VetoNu dt1 - dt0;ns;Events").Write();
+            h.hLowPzDt0Dt10Cut[b].toTH1D("h_lowpz_dt0_dt10cut_" + suf, "CR-LowPz (" + suf + ") VetoNu0 dt (|dt10|<2.5 ns);ns;Events").Write();
+            h.hLowPzDt1Dt10Cut[b].toTH1D("h_lowpz_dt1_dt10cut_" + suf, "CR-LowPz (" + suf + ") VetoNu1 dt (|dt10|<2.5 ns);ns;Events").Write();
+        }
+        h.hGeomDt10.toTH1D("h_geom_dt10", "CR-Geom VetoNu dt1 - dt0;ns;Events").Write();
+        h.hGeomDt0Dt10Cut.toTH1D("h_geom_dt0_dt10cut", "CR-Geom VetoNu0 dt (|dt10|<2.5 ns);ns;Events").Write();
+        h.hGeomDt1Dt10Cut.toTH1D("h_geom_dt1_dt10cut", "CR-Geom VetoNu1 dt (|dt10|<2.5 ns);ns;Events").Write();
+        h.hSrDt10Prompt.toTH1D("h_sr_dt10_prompt", "SR unblinded VetoNu dt1 - dt0;ns;Events").Write();
         outFile->cd();
     }
     outFile->Close();
@@ -1873,7 +2091,7 @@ int main(int argc, char* argv[]) {
         for (const auto& f : grp.files) chain.Add(f.c_str());
         INFO("T4 group (", skey, "): ", grp.files.size(), " files, slots=", nSlots);
 
-        ROOT::RDF::RNode df = prepareNode(chain, grp.sig, grlTimes, bypassGrl, isMC, isGenie);
+        ROOT::RDF::RNode df = prepareNode(chain, grp.sig, grlTimes, calib, bypassGrl, isMC, isGenie);
         if (maxEvents > 0) df = df.Range(static_cast<ULong64_t>(maxEvents));
 
         std::vector<std::unordered_map<int, T4RunStats>> slotRuns(nSlots);
@@ -1963,13 +2181,20 @@ int main(int argc, char* argv[]) {
                         std::isfinite(evt.channels[iVN1].tCalNs) && evt.channels[iVN1].tCalNs > 2.2) ++rs.nAccVn1DelayedT1;
                 }
 
+                const std::string covPeriod = !evt.resolvedTargetPeriod.empty()
+                    ? evt.resolvedTargetPeriod
+                    : (isMC ? TimingCalibrator::targetDataPeriodForMC(run, eventID)
+                            : canonicalPeriodForDataRun(run));
+                const auto covModel = calib->periodCovarianceModel(covPeriod);
+
                 const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
                 const auto down = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
+                    TimingCalibrator::defaultDownstreamMask(), 0u, covModel);
                 const auto downA = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u, covModel);
                 const auto downB = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownB, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownB, 0u, covModel);
 
                 const double dt0 = (down.valid && evt.channels[iVN0].valid) ? (evt.channels[iVN0].tCalNs - down.t0Ns) : kNaN;
                 const double dt1 = (down.valid && evt.channels[iVN1].valid) ? (evt.channels[iVN1].tCalNs - down.t0Ns) : kNaN;
@@ -2042,6 +2267,69 @@ int main(int argc, char* argv[]) {
                     std::isfinite(tk.leadNDoF) && tk.leadNDoF >= 9.0 &&
                     std::isfinite(tk.leadChi2NDF) && tk.leadChi2NDF < 15.0;
 
+                // Strictly unblinded CR-LowPz ([25,45), [45,68), [68,90) GeV; disjoint from pz > 100 GeV SR!)
+                const bool passLowPzTrk =
+                    isColl && passPhysTrig && passCaloNuClean && passDownScint &&
+                    longTracks > 0 &&
+                    std::isfinite(tk.leadPz0GeV) && tk.leadPz0GeV >= 25.0 && tk.leadPz0GeV < 90.0 &&
+                    tk.leadNLayers >= 7 &&
+                    std::isfinite(tk.leadNDoF) && tk.leadNDoF >= 9.0 &&
+                    std::isfinite(tk.leadChi2NDF) && tk.leadChi2NDF < 15.0;
+                if (passLowPzTrk) {
+                    if (!isMC && !(tk.leadPz0GeV < 90.0)) {
+                        throw std::logic_error("TimingBlinding violation in T4 CR-LowPz!");
+                    }
+                    const double rMaxLp = tk.leadRMax;
+                    const double rIFTLp = tk.validPos[2] ? std::hypot(tk.x[2], tk.y[2]) : kNaN;
+                    const double rVNLp = tk.validPos[0] ? std::hypot(tk.x[0], tk.y[0]) : kNaN;
+                    const double thetaLp = tk.leadThetaMrad;
+                    if (std::isfinite(rMaxLp) && std::isfinite(rIFTLp) && std::isfinite(rVNLp) && std::isfinite(thetaLp) &&
+                        rMaxLp < 95.0 && rIFTLp < 95.0 && rVNLp < 120.0 && thetaLp < 25.0) {
+                        const int pBin = (tk.leadPz0GeV < 45.0) ? 0 : ((tk.leadPz0GeV < 68.0) ? 1 : 2);
+                        ++rs.nLowPzAll[pBin];
+                        accumulateT4StationStatusCounts(rs.stationStatusCountsLowPz, raw, aux.timingStatus);
+                        const auto diagLp = computeDownstreamDiagnostics(
+                            evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask(), covModel);
+                        const double c2ndLp = down.valid ? (down.chi2 / static_cast<double>(std::max(1, down.ndof))) : kNaN;
+                        const bool downOkLp = down.valid && down.nUsed >= 2 &&
+                            (diagLp.passes_station_guard != 0) && (diagLp.unwrap_anomaly == 0) &&
+                            std::isfinite(down.t0Ns) && (std::abs(down.t0Ns) < 2.5) &&
+                            (down.ndof <= 0 || c2ndLp < 5.0);
+                        if (downOkLp) {
+                            ++rs.nLowPzDownOk[pBin];
+                            const std::string perLp = isMC
+                                ? TimingCalibrator::targetDataPeriodForMC(run, eventID)
+                                : canonicalPeriodForDataRun(run);
+                            auto& phLp = slotPers[slot][perLp];
+                            if (!phLp.initialized) phLp.init(perLp);
+                            const bool q0Lp = raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 30.0;
+                            const bool q1Lp = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
+                            const bool w0Lp = evt.channels[iVN0].valid && std::isfinite(dt0) &&
+                                std::isfinite(raw[iVN0].width) && raw[iVN0].width > 1.5 && raw[iVN0].width < 19.5 && q0Lp;
+                            const bool w1Lp = evt.channels[iVN1].valid && std::isfinite(dt1) &&
+                                std::isfinite(raw[iVN1].width) && raw[iVN1].width > 1.5 && raw[iVN1].width < 19.5 && q1Lp;
+                            if (w0Lp) phLp.hLowPzDt0[pBin].fill(dt0);
+                            if (w1Lp) phLp.hLowPzDt1[pBin].fill(dt1);
+                            if (w0Lp && w1Lp) {
+                                const double dt10Lp = dt1 - dt0;
+                                phLp.hLowPzDt10[pBin].fill(dt10Lp);
+                                const bool passDt10 = std::abs(dt10Lp) < 2.5;
+                                if (passDt10) {
+                                    phLp.hLowPzDt0Dt10Cut[pBin].fill(dt0);
+                                    phLp.hLowPzDt1Dt10Cut[pBin].fill(dt1);
+                                }
+                                if (std::abs(dt0) < 1.0 && std::abs(dt1) < 1.0) ++rs.nLowPz2HitPrompt[pBin];
+                                if (dt0 > 1.5 && dt1 > 1.5) ++rs.nLowPzTailGt1p5[pBin];
+                                if (dt0 > 3.5 && dt1 > 3.5) {
+                                    ++rs.nLowPzTailGt3p5[pBin];
+                                    if (passDt10) ++rs.nLowPzTailGt3p5Dt10Cut[pBin];
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 const bool passRelaxedCosmic =
                     isCosmic && passDownScint && longTracks > 0 &&
                     std::isfinite(tk.leadPz0GeV) && tk.leadPz0GeV > 20.0 &&
@@ -2105,7 +2393,8 @@ int main(int argc, char* argv[]) {
                 const bool zoneARed = za0Red && za1Red;
                 const bool zoneARaw = za0Raw && za1Raw;
 
-                const auto diag = computeDownstreamDiagnostics(evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask());
+                const auto diag = computeDownstreamDiagnostics(
+                    evt, down, leadYTrig, raw, TimingCalibrator::defaultDownstreamMask(), covModel);
                 const bool downGuardOk = (diag.passes_station_guard != 0) && (diag.unwrap_anomaly == 0) &&
                     std::isfinite(down.t0Ns) && (std::abs(down.t0Ns) < 2.5);
                 const double c2nd = down.valid ? (down.chi2 / static_cast<double>(std::max(1, down.ndof))) : kNaN;
@@ -2114,6 +2403,16 @@ int main(int argc, char* argv[]) {
                 const double c2ndB = downB.valid ? (downB.chi2 / static_cast<double>(std::max(1, downB.ndof))) : kNaN;
                 const bool downAOk = downA.valid && downA.nUsed >= 1 && (downA.ndof <= 0 || c2ndA < 5.0);
                 const bool downBOk = downB.valid && downB.nUsed >= 1 && (downB.ndof <= 0 || c2ndB < 5.0);
+
+                // Stage 220 (BUG-6): Phase-decoupled non-colliding cosmic guard — STRICTLY non-colliding triggers ONLY!
+                bool passPhaseFreeGuard = false;
+                bool downOkPhaseFree = false;
+                if (!isMC && (isCosmic || isNonColl) && (isCosmic || distColl != 0)) {
+                    const auto phaseFreeCfg = TimingCalib::DownstreamRefGuardConfig::nonCollidingPhaseFree();
+                    passPhaseFreeGuard = TimingCalibrator::passesDownstreamRefGuard(down, &evt, phaseFreeCfg);
+                    downOkPhaseFree = down.valid && down.nUsed >= 2 && passPhaseFreeGuard &&
+                        !down.postTrimUnwrapAnomalyPhaseFree && (down.ndof <= 0 || c2nd < 5.0);
+                }
 
                 const bool w0Ok = evt.channels[iVN0].valid && std::isfinite(dt0) &&
                     std::isfinite(raw[iVN0].width) && raw[iVN0].width > 1.5 && raw[iVN0].width < 19.5;
@@ -2146,6 +2445,9 @@ int main(int argc, char* argv[]) {
                 const bool v20St512 = (aux.v20Status >= 0) && ((aux.v20Status & 512) != 0);
 
                 if (region == REG_KIN_SR) {
+                    accumulateT4StationStatusCounts(rs.stationStatusCountsSr, raw, aux.timingStatus);
+                    if (diag.pretrim_unwrap_anomaly != 0) ++rs.nSrPreTrimUnwrapAnom;
+                    if (diag.unwrap_anomaly != 0) ++rs.nSrPostTrimUnwrapAnom;
                     if (zoneARed) ++rs.nSrZoneARed30;
                     if (zoneARaw) ++rs.nSrZoneARaw40;
 
@@ -2200,6 +2502,9 @@ int main(int argc, char* argv[]) {
 
                     if (downOk && w0Ok && q0Mip && (isMC || dt0 <= 1.5)) ph.hSrDt0Prompt.fill(dt0);
                     if (downOk && w1Ok && q1Mip && (isMC || dt1 <= 1.5)) ph.hSrDt1Prompt.fill(dt1);
+                    if (downOk && w0Ok && w1Ok && q0Mip && q1Mip && (isMC || (dt0 <= 1.5 && dt1 <= 1.5))) {
+                        ph.hSrDt10Prompt.fill(dt1 - dt0);
+                    }
                     if (downAOk && w0uOk && q0Mip && (isMC || dt0 <= 1.5)) ph.hSrU0Prompt.fill(u0);
                     if (downBOk && w1uOk && q1Mip && (isMC || dt1 <= 1.5)) ph.hSrU1Prompt.fill(u1);
                 } else if (region == REG_CR_GEOM_OUTER || region == REG_CR_GEOM_HITHETA) {
@@ -2210,6 +2515,14 @@ int main(int argc, char* argv[]) {
                     const bool q1Mip = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
                     if (downOk && w0Ok && q0Mip) ph.hGeomDt0.fill(dt0);
                     if (downOk && w1Ok && q1Mip) ph.hGeomDt1.fill(dt1);
+                    if (downOk && w0Ok && w1Ok && q0Mip && q1Mip) {
+                        const double dt10G = dt1 - dt0;
+                        ph.hGeomDt10.fill(dt10G);
+                        if (std::abs(dt10G) < 2.5) {
+                            ph.hGeomDt0Dt10Cut.fill(dt0);
+                            ph.hGeomDt1Dt10Cut.fill(dt1);
+                        }
+                    }
                     if (downAOk && w0uOk && q0Mip) ph.hGeomU0.fill(u0);
                     if (downBOk && w1uOk && q1Mip) ph.hGeomU1.fill(u1);
                     if (downOk && w0Ok && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge > 200.0) ph.hGeomDt0HiQ.fill(dt0);
@@ -2257,13 +2570,45 @@ int main(int argc, char* argv[]) {
                     ++rs.nEdgeVnAll;
                     if (zoneARed) ++rs.nEdgeVnZoneARed30;
                     else ++rs.nEdgeVnZoneBRed30;
+                } else if (!isMC && (region == REG_NONCOLL_B1 || region == REG_NONCOLL_UNPAIRED ||
+                                     region == REG_NONCOLL_EMPTY || region == REG_COSMIC)) {
+                    // BUG-6: Nominal vs phase-decoupled non-colliding cosmic B5 diagnostics
+                    if (region == REG_NONCOLL_B1) {
+                        if (downOk) ++rs.nNonCollB1DownOkNom;
+                        if (downOkPhaseFree) ++rs.nNonCollB1DownOkPhaseFree;
+                    } else if (region == REG_NONCOLL_UNPAIRED) {
+                        if (downOk) ++rs.nNonCollUnpDownOkNom;
+                        if (downOkPhaseFree) ++rs.nNonCollUnpDownOkPhaseFree;
+                    } else if (region == REG_NONCOLL_EMPTY) {
+                        if (downOk) ++rs.nNonCollEmptyDownOkNom;
+                        if (downOkPhaseFree) ++rs.nNonCollEmptyDownOkPhaseFree;
+                    } else if (region == REG_COSMIC) {
+                        if (downOk) ++rs.nCosmicDownOkNom;
+                        if (downOkPhaseFree) ++rs.nCosmicDownOkPhaseFree;
+                    }
+                    const bool hasDelayedZb = !zoneARed &&
+                        ((!za0Red && w0Ok && dt0 > 3.5 && dt0 < 18.0) ||
+                         (!za1Red && w1Ok && dt1 > 3.5 && dt1 < 18.0));
+                    if (region == REG_NONCOLL_EMPTY && hasDelayedZb) {
+                        if (downOk) ++rs.nNonCollEmptyZoneBDelayedNom;
+                        if (downOkPhaseFree) ++rs.nNonCollEmptyZoneBDelayedPhaseFree;
+                    }
+                    if (region == REG_COSMIC && hasDelayedZb) {
+                        if (downOk) ++rs.nCosmicZoneBDelayedNom;
+                        if (downOkPhaseFree) ++rs.nCosmicZoneBDelayedPhaseFree;
+                    }
+                    if (downOkPhaseFree) {
+                        ph.hNonCollT0DownPhaseFree.fill(down.t0Ns);
+                        if (w0Ok) ph.hNonCollDt0PhaseFree.fill(dt0);
+                        if (w1Ok) ph.hNonCollDt1PhaseFree.fill(dt1);
+                    }
                 }
 
                 // Decide whether to persist compact POD record into t4_tail_events (strictly lean: no prompt 2-hit bulk!)
-                const double sig0 = computeDeltaTSigmaUnified(evt, down, iVN0);
-                const double sig1 = computeDeltaTSigmaUnified(evt, down, iVN1);
-                const double sigA0 = computeDeltaTSigmaUnified(evt, downA, iVN0);
-                const double sigB1 = computeDeltaTSigmaUnified(evt, downB, iVN1);
+                const double sig0 = computeDeltaTSigmaUnified(evt, down, iVN0, covModel);
+                const double sig1 = computeDeltaTSigmaUnified(evt, down, iVN1, covModel);
+                const double sigA0 = computeDeltaTSigmaUnified(evt, downA, iVN0, covModel);
+                const double sigB1 = computeDeltaTSigmaUnified(evt, downB, iVN1, covModel);
                 const double pull0Val = (std::isfinite(sig0) && sig0 > 0.0) ? (dt0 / sig0) : kNaN;
                 const double pull1Val = (std::isfinite(sig1) && sig1 > 0.0) ? (dt1 / sig1) : kNaN;
                 const double zu0Val = (std::isfinite(sigA0) && sigA0 > 0.0) ? (u0 / sigA0) : kNaN;
@@ -2291,7 +2636,12 @@ int main(int argc, char* argv[]) {
 
                 if (!keepRec) return;
 
-                const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0Red, !za1Red);
+                const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0Red, !za1Red, covModel);
+                const auto backCone = calib->evaluateBackwardHypothesisCone(
+                    evt, down, covPeriod,
+                    raw[iVN0].rawCharge, raw[iVN0].xMm, raw[iVN0].yMm,
+                    raw[iVN1].rawCharge, raw[iVN1].xMm, raw[iVN1].yMm,
+                    30.0, !za0Red, !za1Red, covModel);
                 const bool v2SatFlag = ((aux.v20Status >= 0) && ((static_cast<uint32_t>(aux.v20Status) & 4u) != 0u)) ||
                                        ((aux.v21Status >= 0) && ((static_cast<uint32_t>(aux.v21Status) & 4u) != 0u));
 
@@ -2342,6 +2692,8 @@ int main(int argc, char* argv[]) {
                 rec.sig_t0_down = down.valid ? static_cast<float>(down.sigmaT0Ns) : kNaNF;
                 rec.chi2_ndof_down = static_cast<float>(c2nd);
                 rec.dchi2_back = back.valid ? static_cast<float>(back.deltaChi2Back) : kNaNF;
+                rec.dchi2_back_cone = backCone.valid ? static_cast<float>(backCone.deltaChi2Back) : kNaNF;
+                rec.z_comb_cone = backCone.valid ? static_cast<float>(backCone.zComb) : kNaNF;
                 rec.vgm_max_q = aux.vetoGmMaxCharge;
                 rec.n_down_used = diag.n_down_used;
                 rec.n_down_stations = diag.n_down_stations;
@@ -2354,6 +2706,7 @@ int main(int argc, char* argv[]) {
                 rec.split_station_dt = diag.split_station_dt;
                 rec.split_station_pull = diag.split_station_pull;
                 rec.passes_station_guard = diag.passes_station_guard;
+                rec.passes_phase_free_guard = passPhaseFreeGuard ? 1 : 0;
                 rec.vn0_status = aux.vn0Status;
                 rec.vn1_status = aux.vn1Status;
                 rec.vn0_sat = eval0.saturated ? 1 : 0;

@@ -29,7 +29,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import curve_fit
-from scipy.special import erf
+from scipy.special import erf, erfcx, erfinv
 import uproot
 
 import sys
@@ -40,9 +40,14 @@ from calibrate_scint_timing import (
     CHANNELS,
     CH_TO_IDX,
     CHANNEL_PLANE_IDX,
+    DEFAULT_COVARIANCE_MODEL,
     MIP_THRESHOLDS,
+    PERIOD_ORDER,
+    _empty_timing_pair_entry,
     _gauss,
     _weighted_core_gauss,
+    fit_timing_pair_calib,
+    is_good_timing_status,
 )
 
 REPO_DIR = SCRIPT_DIR.parent.parent
@@ -95,32 +100,391 @@ DEFAULT_PERIOD_COMMON_MODE: dict[str, dict[str, Any]] = {
     "2026": {"mu_common_ns": -0.1620, "sigma_common_ns": 0.3152, "rho_station_smear": 0.0, "source": "t2_data_vs_fluka_closure_cr_prompt_2022_2024_bridge"},
 }
 
+COVARIANCE_MODEL_KEYS = (
+    "rho_same_plate",
+    "rho_same_station",
+    "sigma_shared_board_ns",
+    "sigma_track_extrap_ns",
+    "track_corr_length_m",
+    "sigma_global_common_ns",
+)
+
+
+def default_vetonu_tail_model() -> dict[str, Any]:
+    """Default disabled VetoNuTailModel matching WP1 TimingCalibration.cxx loadMcCalibJson keys."""
+    return {
+        "enabled": False,
+        "tail_frac_0": 0.0,
+        "tail_scale_ns_0": 1.5,
+        "tail_shift_ns_0": 0.5,
+        "tail_frac_1": 0.0,
+        "tail_scale_ns_1": 1.5,
+        "tail_shift_ns_1": 0.5,
+        "copula_rho": 0.35,
+    }
+
+
+def load_covariance_models_from_tof(tof_maps_path: Path | str | None) -> dict[str, dict[str, float]]:
+    """
+    Propagate per-period Data covariance_model blocks from tof_maps_run3.json
+    using exact WP1 parseCovarianceModelJson keys.
+    """
+    out: dict[str, dict[str, float]] = {p: dict(DEFAULT_COVARIANCE_MODEL) for p in PERIOD_ORDER}
+    if not tof_maps_path:
+        return out
+    p_tof = Path(tof_maps_path)
+    if not p_tof.exists():
+        return out
+    try:
+        tof_cfg = json.loads(p_tof.read_text())
+    except Exception:
+        return out
+    periods = tof_cfg.get("periods", {})
+    if not isinstance(periods, dict):
+        return out
+    for per, pobj in periods.items():
+        if not isinstance(pobj, dict):
+            continue
+        cm = pobj.get("covariance_model")
+        if not isinstance(cm, dict):
+            continue
+        cleaned = dict(DEFAULT_COVARIANCE_MODEL)
+        for k in COVARIANCE_MODEL_KEYS:
+            val = cm.get(k)
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                cleaned[k] = float(val)
+        # Ensure physical SPD ordering rho_same_plate >= rho_same_station
+        cleaned["rho_same_station"] = float(np.clip(cleaned["rho_same_station"], 0.0, 0.95))
+        cleaned["rho_same_plate"] = float(np.clip(cleaned["rho_same_plate"], cleaned["rho_same_station"], 0.98))
+        cleaned["sigma_shared_board_ns"] = max(0.0, cleaned["sigma_shared_board_ns"])
+        cleaned["sigma_track_extrap_ns"] = max(0.0, cleaned["sigma_track_extrap_ns"])
+        cleaned["track_corr_length_m"] = max(0.05, cleaned["track_corr_length_m"])
+        cleaned["sigma_global_common_ns"] = max(0.0, cleaned["sigma_global_common_ns"])
+        out[str(per)] = cleaned
+    return out
+
+
+def _norm_sf(x: np.ndarray | float) -> np.ndarray | float:
+    return 0.5 * (1.0 - erf(np.asarray(x, dtype=np.float64) / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    p_c = min(max(float(p), 1e-12), 1.0 - 1e-12)
+    return float(math.sqrt(2.0) * erfinv(2.0 * p_c - 1.0))
+
+
+def _bivariate_normal_upper_tail(z0: float, z1: float, rho: float) -> float:
+    """Exact P(Z0 > z0, Z1 > z1) for standard bivariate normal with correlation rho."""
+    rho_c = min(max(float(rho), -0.99), 0.99)
+    if abs(rho_c) < 1e-9:
+        return float(_norm_sf(z0) * _norm_sf(z1))
+    # 64-point Gauss-Legendre integration over z in [z0, z0 + 12.0]
+    nodes, weights = np.polynomial.legendre.leggauss(64)
+    a = float(z0)
+    b = float(z0) + 12.0
+    z = 0.5 * (b - a) * nodes + 0.5 * (b + a)
+    w = 0.5 * (b - a) * weights
+    phi_z = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+    cond_arg = (z1 - rho_c * z) / math.sqrt(max(1e-12, 1.0 - rho_c * rho_c))
+    cond_sf = _norm_sf(cond_arg)
+    return float(np.sum(w * phi_z * cond_sf))
+
+
+def _invert_copula_rho(p0: float, p1: float, p01: float, default_rho: float = 0.35) -> float:
+    """Invert P(U0 > 1-p0, U1 > 1-p1; rho) = p01 for bivariate Gaussian copula rho in [0, 0.95]."""
+    if not (0.0 < p0 < 0.99 and 0.0 < p1 < 0.99 and math.isfinite(p01)):
+        return default_rho
+    z0 = _norm_ppf(1.0 - p0)
+    z1 = _norm_ppf(1.0 - p1)
+    p_lo = _bivariate_normal_upper_tail(z0, z1, 0.0)
+    p_hi = _bivariate_normal_upper_tail(z0, z1, 0.95)
+    if p01 <= p_lo:
+        return 0.0
+    if p01 >= p_hi:
+        return 0.95
+    lo, hi = 0.0, 0.95
+    for _ in range(36):
+        mid = 0.5 * (lo + hi)
+        if _bivariate_normal_upper_tail(z0, z1, mid) < p01:
+            lo = mid
+        else:
+            hi = mid
+    return round(0.5 * (lo + hi), 4)
+
+
+def emg_survival(t: float, sigma_core: float, shift: float, scale: float) -> float:
+    """
+    Exact overflow-safe Exponentially-Modified-Gaussian (EMG) survival probability:
+      P(X + shift + E > t),  where X ~ N(0, sigma_core^2), E ~ Exp(scale) >= 0.
+
+    Derivation (z = (t - shift) / sigma_core, a = sigma_core / scale, w = (a - z) / sqrt(2)):
+      P(X + shift + E > t) = Phi(-z) + exp(-a*z + 0.5*a^2) * Phi(z - a)
+      - When w >= 0 (a >= z): uses erfc(w) = exp(-w^2) * erfcx(w), giving
+        exp(-a*z + 0.5*a^2) * Phi(z - a) = 0.5 * exp(-0.5*z^2) * erfcx(w)  (no overflow for large a).
+      - When w < 0 (z > a > 0): -a*z + 0.5*a^2 < -0.5*a^2 < 0 and Phi(z - a) = 1 - 0.5*erfc(-w)
+        (strictly negative exponent, no overflow).
+    """
+    sig = max(float(sigma_core), 1e-9)
+    z = (float(t) - float(shift)) / sig
+    phi_neg_z = 0.5 * math.erfc(z / math.sqrt(2.0))
+    sc = float(scale)
+    if sc <= 0.0:
+        return float(min(1.0, max(0.0, phi_neg_z)))
+    a = sig / sc
+    w = (a - z) / math.sqrt(2.0)
+    if w >= 0.0:
+        exp_term = 0.5 * math.exp(-0.5 * z * z) * float(erfcx(w))
+    else:
+        exp_arg = -a * z + 0.5 * a * a
+        exp_term = math.exp(exp_arg) * (1.0 - 0.5 * math.erfc(-w))
+    return float(min(1.0, max(0.0, phi_neg_z + exp_term)))
+
+
+def fit_vetonu_tail_model_from_lowpz(
+    h_data_vn0: tuple[np.ndarray, np.ndarray] | None,
+    h_mc_vn0: tuple[np.ndarray, np.ndarray] | None,
+    h_data_vn1: tuple[np.ndarray, np.ndarray] | None,
+    h_mc_vn1: tuple[np.ndarray, np.ndarray] | None,
+    joint_counts_data: np.ndarray | None = None,
+    joint_counts_mc: np.ndarray | None = None,
+    pz_data_check: np.ndarray | None = None,
+    dt_thr_ns: float = 1.5,
+    dt_max_ns: float = 18.0,
+    tail_shift_ns: float = 1.55,
+    min_data_events: int = 500,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Fit optional per-period VetoNuTailModel from strictly unblinded CR-LowPz
+    (pz < 90 GeV) Data-vs-MC VetoNu{0,1}_dt positive excess (dt > +1.5 ns)
+    using exact Gaussian-convolved EMG survival deconvolution matching
+    TimingCalibration.cxx (X + shift + Exp(scale)).
+
+    Defaults safely to {"enabled": False, ...} if CR-LowPz histograms are absent
+    or show no statistically significant positive excess.
+    """
+    # Hard blinding invariant (AUD-08): if caller supplies per-event Data pz array, assert pz < 90 GeV
+    if pz_data_check is not None:
+        pz_arr = np.asarray(pz_data_check, dtype=np.float64)
+        if np.any(~np.isfinite(pz_arr)) or np.any(pz_arr >= 90.0):
+            raise ValueError("Blinding violation: fit_vetonu_tail_model_from_lowpz received Data event with pz >= 90.0 GeV or non-finite pz!")
+
+    if h_data_vn0 is None or h_mc_vn0 is None or h_data_vn1 is None or h_mc_vn1 is None:
+        return default_vetonu_tail_model(), {"reason": "missing_lowpz_histograms", "fitted": False}
+
+    dt_hi_ns = max(3.5, float(dt_thr_ns) + 2.0)
+
+    def _fit_one_layer(
+        hd: tuple[np.ndarray, np.ndarray],
+        hm: tuple[np.ndarray, np.ndarray],
+    ) -> tuple[float, float, float, bool, float, float, dict[str, float]]:
+        vd, ed = np.asarray(hd[0], dtype=np.float64), np.asarray(hd[1], dtype=np.float64)
+        vm, em = np.asarray(hm[0], dtype=np.float64), np.asarray(hm[1], dtype=np.float64)
+        if len(vd) != len(vm) or len(ed) != len(em):
+            return 0.0, 1.5, float(max(0.0, tail_shift_ns)), False, 0.55, 0.0, {
+                "n_data": 0.0, "n_mc": 0.0, "excess_gt_thr": 0.0,
+            }
+        nd = float(np.sum(vd))
+        nm = float(np.sum(vm))
+        if nd < min_data_events or nm < 200.0:
+            return 0.0, 1.5, float(max(0.0, tail_shift_ns)), False, 0.55, 0.0, {
+                "n_data": nd, "n_mc": nm, "excess_gt_thr": 0.0,
+            }
+
+        centers = 0.5 * (ed[:-1] + ed[1:])
+        m_tail = (centers > dt_thr_ns) & (centers <= dt_max_ns)
+        m_hi = (centers > dt_hi_ns) & (centers <= dt_max_ns)
+        if not np.any(m_tail):
+            return 0.0, 1.5, float(max(0.0, tail_shift_ns)), False, 0.55, 0.0, {
+                "n_data": nd, "n_mc": nm, "excess_gt_thr": 0.0,
+            }
+
+        # Estimate Gaussian core width sigma_core from bare MC histogram on [-1.45, +1.45] ns
+        _, sg_mc, _, _ = _fit_trunc_gauss_hist(em, vm, -1.45, 1.45)
+        if not math.isfinite(sg_mc) or sg_mc <= 0.0:
+            m_core = (centers >= -1.45) & (centers <= 1.45)
+            w_core = np.maximum(vm[m_core], 0.0)
+            if np.sum(w_core) > 0.0:
+                mu_fb = float(np.average(centers[m_core], weights=w_core))
+                sg_mc = math.sqrt(float(np.average((centers[m_core] - mu_fb) ** 2, weights=w_core)))
+            else:
+                sg_mc = 0.55
+        sigma_core = max(float(sg_mc), 0.15)
+
+        p_d = vd / nd
+        p_m = vm / nm
+        p_tail_d = float(np.sum(p_d[m_tail]))
+        p_tail_m = float(np.sum(p_m[m_tail]))
+        p_hi_d = float(np.sum(p_d[m_hi])) if np.any(m_hi) else 0.0
+        p_hi_m = float(np.sum(p_m[m_hi])) if np.any(m_hi) else 0.0
+        n_tail_d = float(np.sum(vd[m_tail]))
+        n_tail_m_exp = nd * p_tail_m
+        net_excess_15 = max(0.0, p_tail_d - p_tail_m)
+        net_excess_35 = max(0.0, p_hi_d - p_hi_m)
+
+        # Require >= 2-sigma statistical excess above MC baseline
+        sig_ok = (
+            net_excess_15 >= 1e-4
+            and (n_tail_d - n_tail_m_exp) > 2.0 * math.sqrt(max(n_tail_m_exp, 1.0))
+        )
+        if not sig_ok:
+            return 0.0, 1.5, float(max(0.0, tail_shift_ns)), False, sigma_core, 0.0, {
+                "n_data": nd,
+                "n_mc": nm,
+                "sigma_core_ns": round(sigma_core, 4),
+                "p_tail_data": round(p_tail_d, 6),
+                "p_tail_mc": round(p_tail_m, 6),
+                "excess_gt_thr": round(net_excess_15, 6),
+                "p_hi_data": round(p_hi_d, 6),
+                "p_hi_mc": round(p_hi_m, 6),
+                "excess_gt_hi": round(net_excess_35, 6),
+            }
+
+        shift_est = float(max(0.0, tail_shift_ns))
+
+        def _delta_s(t_val: float, sc: float) -> float:
+            s_emg_win = emg_survival(t_val, sigma_core, shift_est, sc) - emg_survival(dt_max_ns, sigma_core, shift_est, sc)
+            inv_s2 = 1.0 / (sigma_core * math.sqrt(2.0))
+            s_bare_win = 0.5 * math.erfc(t_val * inv_s2) - 0.5 * math.erfc(dt_max_ns * inv_s2)
+            return max(0.0, s_emg_win - s_bare_win)
+
+        def _ratio_hi_to_thr(sc: float) -> float:
+            ds_thr = _delta_s(dt_thr_ns, sc)
+            if ds_thr <= 1e-12:
+                return 0.0
+            return _delta_s(dt_hi_ns, sc) / ds_thr
+
+        # Fit exponential scale_est in [0.12, 3.0] ns via monotone bisection matching the
+        # two-threshold excess EMG survival ratio DeltaS_EMG(3.5) / DeltaS_EMG(1.5).
+        scale_lo, scale_hi = 0.12, 3.0
+        r_obs = net_excess_35 / net_excess_15
+        r_lo = _ratio_hi_to_thr(scale_lo)
+        r_hi = _ratio_hi_to_thr(scale_hi)
+        if r_obs <= r_lo:
+            scale_est = scale_lo
+        elif r_obs >= r_hi:
+            scale_est = scale_hi
+        else:
+            lo_s, hi_s = scale_lo, scale_hi
+            for _ in range(40):
+                mid_s = 0.5 * (lo_s + hi_s)
+                if _ratio_hi_to_thr(mid_s) < r_obs:
+                    lo_s = mid_s
+                else:
+                    hi_s = mid_s
+            scale_est = 0.5 * (lo_s + hi_s)
+
+        ds_15 = _delta_s(dt_thr_ns, scale_est)
+        tail_frac = float(np.clip(net_excess_15 / max(ds_15, 1e-6), 0.0, 0.5))
+        return round(tail_frac, 6), round(scale_est, 4), round(shift_est, 4), True, sigma_core, ds_15, {
+            "n_data": nd,
+            "n_mc": nm,
+            "sigma_core_ns": round(sigma_core, 4),
+            "delta_s_thr": round(ds_15, 6),
+            "p_tail_data": round(p_tail_d, 6),
+            "p_tail_mc": round(p_tail_m, 6),
+            "excess_gt_thr": round(net_excess_15, 6),
+            "p_hi_data": round(p_hi_d, 6),
+            "p_hi_mc": round(p_hi_m, 6),
+            "excess_gt_hi": round(net_excess_35, 6),
+        }
+
+    f0, sc0, sh0, ok0, sig0, ds0, d0 = _fit_one_layer(h_data_vn0, h_mc_vn0)
+    f1, sc1, sh1, ok1, sig1, ds1, d1 = _fit_one_layer(h_data_vn1, h_mc_vn1)
+
+    if not (ok0 or ok1):
+        return default_vetonu_tail_model(), {
+            "reason": "no_significant_positive_excess",
+            "fitted": False,
+            "layer0": d0,
+            "layer1": d1,
+        }
+
+    # Estimate bivariate Gaussian copula correlation from joint VetoNu0/1 > +1.5 ns counts.
+    # Deconvolve observed joint excess p01_ex = f0*ds0*p1_m + f1*ds1*p0_m + C_rho(f0, f1)*ds0*ds1
+    # for the copula exceedance probability p01_cop = C_rho(f0, f1), only when BOTH layers
+    # show significant excess (ok0 and ok1).
+    # WP3 h_lowpz_vn_joint_counts bin indices: [0]=n_both_valid, [1]=n_vn0_gt1p5, [2]=n_vn1_gt1p5, [3]=n_both_gt1p5
+    copula_rho = 0.35
+    copula_src = "default"
+    if ok0 and ok1 and joint_counts_data is not None and len(joint_counts_data) >= 4:
+        jd = np.asarray(joint_counts_data, dtype=np.float64)
+        n_both_d = float(jd[0])
+        if n_both_d >= min_data_events and jd[3] >= 5.0:
+            p01_d = float(jd[3]) / n_both_d
+            if joint_counts_mc is not None and len(joint_counts_mc) >= 4 and float(joint_counts_mc[0]) >= 200.0:
+                jm = np.asarray(joint_counts_mc, dtype=np.float64)
+                n_both_m = float(jm[0])
+                p0_m = float(jm[1]) / n_both_m
+                p1_m = float(jm[2]) / n_both_m
+                p01_m = float(jm[3]) / n_both_m
+                p01_ex = max(0.0, p01_d - p01_m)
+                p01_cop = max(0.0, p01_ex - f0 * ds0 * p1_m - f1 * ds1 * p0_m) / max(ds0 * ds1, 1e-6)
+                copula_rho = _invert_copula_rho(f0, f1, p01_cop, default_rho=0.35)
+                copula_src = "lowpz_excess_joint_gt1p5_emg"
+            else:
+                p0_m = 0.5 * math.erfc(dt_thr_ns / (sig0 * math.sqrt(2.0)))
+                p1_m = 0.5 * math.erfc(dt_thr_ns / (sig1 * math.sqrt(2.0)))
+                p01_ex = max(0.0, p01_d - p0_m * p1_m)
+                p01_cop = max(0.0, p01_ex - f0 * ds0 * p1_m - f1 * ds1 * p0_m) / max(ds0 * ds1, 1e-6)
+                copula_rho = _invert_copula_rho(f0, f1, p01_cop, default_rho=0.35)
+                copula_src = "lowpz_data_joint_gt1p5_emg"
+
+    model = {
+        "enabled": True,
+        "tail_frac_0": float(f0),
+        "tail_scale_ns_0": float(sc0),
+        "tail_shift_ns_0": float(sh0),
+        "tail_frac_1": float(f1),
+        "tail_scale_ns_1": float(sc1),
+        "tail_shift_ns_1": float(sh1),
+        "copula_rho": float(np.clip(copula_rho, -0.95, 0.95)),
+    }
+    return model, {
+        "reason": "ok",
+        "fitted": True,
+        "copula_source": copula_src,
+        "layer0": d0,
+        "layer1": d1,
+    }
+
 
 def fit_common_mode_from_t0_closure(
     mu_data: float,
     sigma_data: float,
     mu_fluka_indep: float,
     sigma_fluka_indep: float,
+    mu_prior: float = 0.0,
+    sigma_prior: float = 0.0,
 ) -> dict[str, float]:
     """
     Diagnose and extract event-level common-mode jitter (LHC bunch length + common
-    clock phase) explaining why Data sigma(t0_down) (~0.336 ns) exceeds independent-
-    channel smeared FLUKA sigma(t0_down) (~0.116 ns) while VetoNu dt = t_VN - t0_down
-    cancels common-mode shifts identically:
-      sigma_common = sqrt(max(0, sigma_data(t0_down)^2 - sigma_fluka_indep(t0_down)^2))
-      mu_common    = mu_data(t0_down) - mu_fluka_indep(t0_down).
+    clock phase) from Data-vs-FLUKA t0_down closure, supporting incremental updates
+    when MC shards were already scanned with a non-zero prior common-mode model:
+      mu_common    = mu_prior + (mu_data - mu_fluka)
+      sigma_common = sqrt(max(0, sigma_prior^2 + sigma_data^2 - sigma_fluka^2)).
+    With default (mu_prior=0.0, sigma_prior=0.0), reduces identically to the bare-MC formula.
     """
-    var_diff = max(0.0, float(sigma_data) ** 2 - float(sigma_fluka_indep) ** 2)
-    sigma_common = math.sqrt(var_diff)
-    mu_common = float(mu_data) - float(mu_fluka_indep)
-    pred_sigma = math.hypot(float(sigma_fluka_indep), sigma_common)
-    rel_diff_before = (float(sigma_fluka_indep) - float(sigma_data)) / max(1e-9, float(sigma_data))
-    rel_diff_after = (pred_sigma - float(sigma_data)) / max(1e-9, float(sigma_data))
+    mu_d = float(mu_data)
+    sg_d = float(sigma_data)
+    mu_f = float(mu_fluka_indep)
+    sg_f = float(sigma_fluka_indep)
+    mu_p = float(mu_prior)
+    sg_p = max(0.0, float(sigma_prior))
+
+    var_indep = max(0.0, sg_f ** 2 - sg_p ** 2)
+    var_new = max(0.0, sg_p ** 2 + sg_d ** 2 - sg_f ** 2)
+    sigma_common = math.sqrt(var_new)
+    mu_common = mu_p + (mu_d - mu_f)
+    pred_sigma = math.sqrt(var_indep + sigma_common ** 2)
+    rel_diff_before = (sg_f - sg_d) / max(1e-9, sg_d)
+    rel_diff_after = (pred_sigma - sg_d) / max(1e-9, sg_d)
     return {
         "mu_common_ns": round(mu_common, 5),
         "sigma_common_ns": round(sigma_common, 5),
-        "sigma_data_ns": round(float(sigma_data), 5),
-        "sigma_fluka_indep_ns": round(float(sigma_fluka_indep), 5),
+        "mu_prior_ns": round(mu_p, 5),
+        "sigma_prior_ns": round(sg_p, 5),
+        "sigma_data_ns": round(sg_d, 5),
+        "sigma_fluka_indep_ns": round(math.sqrt(var_indep), 5),
         "predicted_sigma_t0_ns": round(pred_sigma, 5),
         "rel_diff_before_pct": round(rel_diff_before * 100.0, 2),
         "rel_diff_after_pct": round(rel_diff_after * 100.0, 2),
@@ -254,9 +618,24 @@ def _read_closure_shard(fpath: str) -> dict[str, Any]:
             pdir, hname = kclean.split("/", 1)
             if not pdir.startswith("period_"):
                 continue
+            # Only merge additive 1D TH1 histograms (safely skip TProfile, TH2D, etc.)
+            if not hname.startswith("h_"):
+                continue
+            hobj = f[key]
+            if "Profile" in str(getattr(hobj, "classname", "")):
+                continue
+            try:
+                np_out = hobj.to_numpy()
+            except Exception:
+                continue
+            if not isinstance(np_out, tuple) or len(np_out) != 2:
+                continue
+            vals, edges = np_out
+            vals_arr = np.asarray(vals, dtype=np.float64)
+            if vals_arr.ndim != 1:
+                continue
             per = pdir[len("period_"):]
-            vals, edges = f[key].to_numpy()
-            out["hists"].setdefault(per, {})[hname] = (vals.astype(np.float64), edges)
+            out["hists"].setdefault(per, {})[hname] = (vals_arr, edges)
     return out
 
 
@@ -457,46 +836,76 @@ def step_fit(args: argparse.Namespace) -> None:
                 fam_tref[cname] = vn_hits_tref[fam][cname]
 
         fam_ch_cfg: dict[str, Any] = {}
+        fam_timing_pair: dict[str, Any] = {
+            "Timing01": _empty_timing_pair_entry(),
+            "Timing23": _empty_timing_pair_entry(),
+        }
         if len(idxs) > 0:
             loc = recs["loc"][idxs]
             q_raw = recs["q_raw"][idxs]
             good_st = recs["good_st"][idxs] == 1
             trk_x = recs["trk_x"][idxs]
             trk_y = recs["trk_y"][idxs]
-            tpmt_loc = recs["tpmt_loc"][idxs]
-            tpmt_q = recs["tpmt_q"][idxs]
-            tpmt_good = recs["tpmt_good"][idxs] == 1
+            tpmt_loc = recs["tpmt_loc"][idxs] if "tpmt_loc" in recs else None
+            tpmt_q = recs["tpmt_q"][idxs] if "tpmt_q" in recs else None
+            tpmt_good = (recs["tpmt_good"][idxs] == 1) if "tpmt_good" in recs else None
+            tpmt_status = recs["tpmt_status"][idxs] if "tpmt_status" in recs else None
 
             # Downstream clean MIP reference per event in mc_muons (Preshower0/1 slope-removed + Veto10/20/21 + Timing01/23)
             # First fit initial linear slopes relative to Veto20 (zero slope!)
             v20_ref = fam_tref.get("Veto20", fam_tref.get("Veto10"))
-            v20_ok = good_st[:, 4] & (q_raw[:, 4] > MIP_THRESHOLDS["Veto20"]) & (loc[:, 4] > 100.0) & np.isfinite(trk_x[:, 2])
+            v20_ok = good_st[:, 4] & (q_raw[:, 4] > MIP_THRESHOLDS["Veto20"]) & (loc[:, 4] > 20.0) & np.isfinite(trk_x[:, 2])
             t_anchor_ev = np.where(v20_ok, loc[:, 4] - v20_ref, np.nan) if v20_ref is not None else np.full(len(idxs), np.nan)
 
-            # Audit single-PMT Timing0..3 slopes in representative high-stat families
-            for p in range(4):
-                hn = f"h_loc_Timing{p}"
-                pmu, _, _ = _fit_peak_hist1d(centers, fam_loc_hists[fam].get(hn, np.zeros_like(centers)), 20)
-                if pmu is not None and v20_ref is not None:
-                    pok = tpmt_good[:, p] & (tpmt_q[:, p] > 20.0) & (tpmt_loc[:, p] > 100.0) & np.isfinite(t_anchor_ev) & (np.abs(trk_x[:, 3]) < 120.0)
-                    if p < 2:
-                        pok &= (trk_y[:, 3] < -5.0)
-                    else:
-                        pok &= (trk_y[:, 3] > 5.0)
-                    res_p = (tpmt_loc[:, p] - pmu) - t_anchor_ev
-                    sx_p, sx_pe, mx_p = _fit_linear_slope(trk_x[pok, 3], res_p[pok])
-                    sy_p, sy_pe, my_p = _fit_linear_slope(trk_y[pok, 3], res_p[pok])
-                    slope_rows.append([fam, f"Timing{p}", int(np.count_nonzero(pok)), round(pmu, 5),
-                                       round(sx_p, 6), round(sx_pe, 6), round(sy_p, 6), round(mx_p, 4)])
-                    if fam in ("fluka_mc24", "genie_2024_noCaloNu") and p in (0, 1):
-                        plot_slope_data[f"{fam}_Timing{p}"] = (trk_x[pok, 3], res_p[pok], sx_p, sx_pe)
+            # Audit single-PMT Timing0..3 slopes and fit P1-4 MC differential timing_pair_calib
+            if tpmt_loc is not None and tpmt_q is not None and tpmt_good is not None:
+                for p in range(4):
+                    hn = f"h_loc_Timing{p}"
+                    pmu, _, _ = _fit_peak_hist1d(centers, fam_loc_hists[fam].get(hn, np.zeros_like(centers)), 20)
+                    if pmu is not None and v20_ref is not None:
+                        pok = tpmt_good[:, p] & (tpmt_q[:, p] > 20.0) & (tpmt_loc[:, p] > 20.0) & np.isfinite(t_anchor_ev) & (np.abs(trk_x[:, 3]) < 120.0)
+                        if p < 2:
+                            pok &= (trk_y[:, 3] < -5.0)
+                        else:
+                            pok &= (trk_y[:, 3] > 5.0)
+                        res_p = (tpmt_loc[:, p] - pmu) - t_anchor_ev
+                        sx_p, sx_pe, mx_p = _fit_linear_slope(trk_x[pok, 3], res_p[pok])
+                        sy_p, sy_pe, my_p = _fit_linear_slope(trk_y[pok, 3], res_p[pok])
+                        slope_rows.append([fam, f"Timing{p}", int(np.count_nonzero(pok)), round(pmu, 5),
+                                           round(sx_p, 6), round(sx_pe, 6), round(sy_p, 6), round(mx_p, 4)])
+                        if fam in ("fluka_mc24", "genie_2024_noCaloNu") and p in (0, 1):
+                            plot_slope_data[f"{fam}_Timing{p}"] = (trk_x[pok, 3], res_p[pok], sx_p, sx_pe)
+
+                for pair_name, p0, p1 in (("Timing01", 0, 1), ("Timing23", 2, 3)):
+                    vm_p = (
+                        tpmt_good[:, p0]
+                        & tpmt_good[:, p1]
+                        & (tpmt_loc[:, p0] > 20.0)
+                        & (tpmt_loc[:, p1] > 20.0)
+                        & (tpmt_q[:, p0] > 15.0)
+                        & (tpmt_q[:, p1] > 15.0)
+                    )
+                    if tpmt_status is not None:
+                        st0 = tpmt_status[:, p0].astype(np.int64)
+                        st1 = tpmt_status[:, p1].astype(np.int64)
+                        vm_p &= is_good_timing_status(st0) & is_good_timing_status(st1) & ((st0 & 512) == (st1 & 512))
+                    tp_entry, _ = fit_timing_pair_calib(
+                        tpmt_loc[:, p0],
+                        tpmt_loc[:, p1],
+                        trk_x[:, 3],
+                        trk_y[:, 3],
+                        vm_p,
+                        pair_name=pair_name,
+                        circular=False,
+                    )
+                    fam_timing_pair[pair_name] = tp_entry
 
             for c_idx, cname in enumerate(CHANNELS):
                 if cname not in fam_tref:
                     continue
                 tref = fam_tref[cname]
                 p_idx = CHANNEL_PLANE_IDX[c_idx]
-                ok_c = good_st[:, c_idx] & (q_raw[:, c_idx] > MIP_THRESHOLDS[cname]) & (loc[:, c_idx] > 100.0)
+                ok_c = good_st[:, c_idx] & (q_raw[:, c_idx] > MIP_THRESHOLDS[cname]) & (loc[:, c_idx] > 20.0)
                 ok_c &= np.isfinite(trk_x[:, p_idx]) & np.isfinite(trk_y[:, p_idx]) & (np.abs(trk_x[:, p_idx]) < 120.0) & (np.abs(trk_y[:, p_idx]) < 120.0)
                 if cname == "Timing01":
                     ok_c &= (trk_y[:, p_idx] < -5.0)
@@ -508,7 +917,7 @@ def step_fit(args: argparse.Namespace) -> None:
                 if cname == "Veto20":
                     v10_ref = fam_tref.get("Veto10")
                     if v10_ref is not None:
-                        v10_ok = good_st[:, 2] & (q_raw[:, 2] > MIP_THRESHOLDS["Veto10"]) & (loc[:, 2] > 100.0)
+                        v10_ok = good_st[:, 2] & (q_raw[:, 2] > MIP_THRESHOLDS["Veto10"]) & (loc[:, 2] > 20.0)
                         t_ref_use = np.where(v10_ok, loc[:, 2] - v10_ref, np.nan)
                         ref_ok = v10_ok
                     else:
@@ -538,7 +947,10 @@ def step_fit(args: argparse.Namespace) -> None:
                 slope_rows.append([fam, cname, int(np.count_nonzero(m_slope)), round(tref, 5),
                                    round(sx, 6), round(sx_e, 6), round(sy, 6), round(max_flat, 4)])
 
-                # Use theoretical/measured physical slope in mc_timing_calib (exact Calypso slopes on Preshower, 0 on Veto/VetoNu/Timing-pair if <5e-4)
+                # Architect decision P0-Ref: Keep empirical Preshower slope (~-0.00406 ns/mm vs Calypso
+                # -1/230 = -0.004348 ns/mm). The ~6.5% attenuation is errors-in-variables regression
+                # dilution from Track_Y_atPreshower extrapolation through the tungsten converter;
+                # the empirical regression slope is Bayes-optimal for reco-track lookup (< 0.03 ns flatness).
                 use_sx = sx if abs(sx) >= 5.0e-4 else 0.0
                 use_sy = sy if abs(sy) >= 5.0e-4 else 0.0
 
@@ -554,8 +966,8 @@ def step_fit(args: argparse.Namespace) -> None:
                     is_ps = cname.startswith("Preshower")
                     q_edges = [1.5, 3.0, 5.0, 8.0, 15.0] if is_ps else [20.0, 45.0, 70.0, 95.0, 130.0, 200.0, 400.0]
                     # Estimate sigma_ref baseline from Veto10 - Veto20 difference / sqrt(2)
-                    v10_ok = good_st[:, 2] & (q_raw[:, 2] > MIP_THRESHOLDS["Veto10"]) & (loc[:, 2] > 100.0)
-                    v20_ok2 = good_st[:, 4] & (q_raw[:, 4] > MIP_THRESHOLDS["Veto20"]) & (loc[:, 4] > 100.0)
+                    v10_ok = good_st[:, 2] & (q_raw[:, 2] > MIP_THRESHOLDS["Veto10"]) & (loc[:, 2] > 20.0)
+                    v20_ok2 = good_st[:, 4] & (q_raw[:, 4] > MIP_THRESHOLDS["Veto20"]) & (loc[:, 4] > 20.0)
                     both_v = v10_ok & v20_ok2
                     sig_ref_est = 0.025
                     if "Veto10" in fam_tref and "Veto20" in fam_tref and np.count_nonzero(both_v) >= 50:
@@ -563,7 +975,7 @@ def step_fit(args: argparse.Namespace) -> None:
                         _, sig_pair, _ = _weighted_core_gauss(dv, np.ones(len(dv)))
                         sig_ref_est = max(0.015, sig_pair / math.sqrt(2.0))
 
-                    ok_allq = good_st[:, c_idx] & (loc[:, c_idx] > 100.0) & ref_ok & np.isfinite(trk_x[:, p_idx]) & (np.abs(trk_x[:, p_idx]) < 120.0) & (np.abs(trk_y[:, p_idx]) < 120.0)
+                    ok_allq = good_st[:, c_idx] & (loc[:, c_idx] > 20.0) & ref_ok & np.isfinite(trk_x[:, p_idx]) & (np.abs(trk_x[:, p_idx]) < 120.0) & (np.abs(trk_y[:, p_idx]) < 120.0)
                     res_q = (loc[:, c_idx] - tref - use_sx * trk_x[:, p_idx] - use_sy * trk_y[:, p_idx]) - t_ref_use
                     ok_allq &= np.abs(res_q) < 1.0
                     pl_qs, pl_sigs, pl_cnts = [], [], []
@@ -596,12 +1008,16 @@ def step_fit(args: argparse.Namespace) -> None:
                     "time_walk_q": tw_q,
                     "time_walk_dt": tw_dt,
                 }
-        families_out[fam] = {"channels": fam_ch_cfg}
+        families_out[fam] = {
+            "channels": fam_ch_cfg,
+            "timing_pair_calib": fam_timing_pair,
+        }
 
     # For GENIE MC, downstream channels share exact Calypso mc24 3-ADC digitization electronics with fluka_mc24;
     # inherit pure single-muon fluka_mc24 noise curves & time-walk so GENIE neutrino showers do not inflate sigma_MC(Q).
     if "fluka_mc24" in families_out:
         fluka24_chs = families_out["fluka_mc24"]["channels"]
+        fluka24_tp = families_out["fluka_mc24"].get("timing_pair_calib", {})
         for fam in ("genie_2022_2023", "genie_2024_noCaloNu", "genie_2024_CaloNu"):
             for cname in CHANNELS:
                 if cname.startswith("VetoNu") or cname not in fluka24_chs:
@@ -609,6 +1025,10 @@ def step_fit(args: argparse.Namespace) -> None:
                 if cname in families_out[fam]["channels"]:
                     for key_copy in ("amp_a", "power_a", "floor_c", "has_power_law", "time_walk_q", "time_walk_dt"):
                         families_out[fam]["channels"][cname][key_copy] = fluka24_chs[cname][key_copy]
+            for p_name in ("Timing01", "Timing23"):
+                cur_tp = families_out[fam]["timing_pair_calib"].get(p_name, {})
+                if not cur_tp.get("valid", False) and fluka24_tp.get(p_name, {}).get("valid", False):
+                    families_out[fam]["timing_pair_calib"][p_name] = dict(fluka24_tp[p_name])
 
     # Ensure every GENIE/FLUKA VetoNu0/1 has calibrated entries
     for fam in ("genie_2022_2023", "genie_2024_noCaloNu", "genie_2024_CaloNu"):
@@ -639,25 +1059,37 @@ def step_fit(args: argparse.Namespace) -> None:
                     chs[cname] = {"t_mc_ref": families_out[fam]["channels"][cname]["t_mc_ref"]}
         runs_out[str(r)] = {"family": fam, "channels": chs}
 
-    mc_calib_path = CALIB_DIR / "mc_timing_calib.json"
+    mc_calib_path = Path(args.mc_calib_out) if getattr(args, "mc_calib_out", "") else (CALIB_DIR / "mc_timing_calib.json")
     existing_cm = dict(DEFAULT_PERIOD_COMMON_MODE)
+    existing_tail: dict[str, dict[str, Any]] = {p: default_vetonu_tail_model() for p in PERIOD_ORDER}
     if mc_calib_path.exists():
         try:
             old_cfg = json.loads(mc_calib_path.read_text())
             if isinstance(old_cfg.get("period_common_mode"), dict):
                 existing_cm.update(old_cfg["period_common_mode"])
+            if isinstance(old_cfg.get("vetonu_tail_model"), dict):
+                for p, tm in old_cfg["vetonu_tail_model"].items():
+                    if isinstance(tm, dict):
+                        existing_tail[str(p)] = tm
         except Exception:
             pass
 
+    # Propagate Data per-period covariance_model from tof_maps_run3.json (exact WP1 keys)
+    tof_maps_arg = getattr(args, "tof_maps", str(CALIB_DIR / "tof_maps_run3.json"))
+    cov_models = load_covariance_models_from_tof(tof_maps_arg)
+
     mc_calib = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "notes": "MC localtime references, built-in Timing/Preshower linear slopes, low-Q time-walk, 3-ADC intrinsic width, and period common-mode jitter for deterministic Stage T2 smearing.",
+        "notes": "MC localtime references, built-in Timing/Preshower linear slopes, low-Q time-walk, 3-ADC intrinsic width, Timing pair r_LR, period common-mode jitter, empirical SPD covariance_model, and optional CR-LowPz vetonu_tail_model for deterministic Stage T2 smearing.",
         "period_common_mode": existing_cm,
+        "covariance_model": cov_models,
+        "vetonu_tail_model": existing_tail,
         "families": families_out,
         "runs": runs_out,
     }
-    mc_calib_path.write_text(json.dumps(mc_calib, separators=(",", ":")))
+    mc_calib_path.parent.mkdir(parents=True, exist_ok=True)
+    mc_calib_path.write_text(json.dumps(mc_calib, separators=(",", ":"), allow_nan=False))
     print(f"[T2 fit] Wrote {mc_calib_path} ({mc_calib_path.stat().st_size / 1024.0:.1f} KB)")
 
     # Write TSV tables
@@ -830,6 +1262,47 @@ def step_closure(args: argparse.Namespace) -> None:
             sumw2 = (v * (w * w)) if sumw2 is None else (sumw2 + v * (w * w))
         return (acc, edges_ref, sumw2) if acc is not None else None
 
+    cm_prior_json_arg = str(getattr(args, "common_mode_prior_json", "") or "").strip()
+    prior_cm_map: dict[str, dict[str, Any]] | None = None
+    if cm_prior_json_arg:
+        prior_p = Path(cm_prior_json_arg)
+        if not prior_p.exists():
+            raise FileNotFoundError(f"--common-mode-prior-json not found: {prior_p}")
+        prior_cm_map = json.loads(prior_p.read_text()).get("period_common_mode", {})
+        print(f"[T2 closure] Loaded prior period_common_mode from {prior_p} ({len(prior_cm_map)} periods)")
+
+    def era_common_mode_prior(periods: list[str], match_data_weights: bool, hname: str = "h_t0_down_prompt") -> tuple[float, float]:
+        if not prior_cm_map:
+            return 0.0, 0.0
+        per_d = {p: float(np.sum(data_hists[p][hname][0])) for p in periods if p in data_hists and hname in data_hists[p]}
+        per_f = {p: float(np.sum(fluka_hists[p][hname][0])) for p in periods if p in fluka_hists and hname in fluka_hists[p]}
+        if match_data_weights:
+            common = [p for p in periods if per_d.get(p, 0.0) > 0.0 and per_f.get(p, 0.0) > 0.0]
+            raw_w = {p: per_d[p] for p in common} if common else {p: per_f[p] for p in periods if per_f.get(p, 0.0) > 0.0}
+        else:
+            raw_w = {p: per_f[p] for p in periods if per_f.get(p, 0.0) > 0.0}
+        w_tot = sum(raw_w.values())
+        if w_tot <= 0.0:
+            raw_w = {p: 1.0 for p in periods if p in prior_cm_map}
+            w_tot = sum(raw_w.values())
+        if w_tot <= 0.0:
+            return 0.0, 0.0
+        mu_mix = 0.0
+        entries: list[tuple[float, float, float]] = []
+        for p, rw in raw_w.items():
+            wp = rw / w_tot
+            e = prior_cm_map.get(p, {}) if isinstance(prior_cm_map.get(p), dict) else {}
+            mp = float(e.get("mu_common_ns", 0.0))
+            sp = max(0.0, float(e.get("sigma_common_ns", 0.0)))
+            if not math.isfinite(mp):
+                mp = 0.0
+            if not math.isfinite(sp):
+                sp = 0.0
+            mu_mix += wp * mp
+            entries.append((wp, mp, sp))
+        var_mix = sum(wp * (sp * sp + (mp - mu_mix) ** 2) for wp, mp, sp in entries)
+        return mu_mix, math.sqrt(max(0.0, var_mix))
+
     era_groups = [
         ("Run3_2022_2023", ["2022", "2023"], True),
         ("Run3_2024", ["2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu"], True),
@@ -874,18 +1347,27 @@ def step_closure(args: argparse.Namespace) -> None:
         if htd and htf:
             mu_d, sg_d, _, nd = _fit_trunc_gauss_hist(htd[1], htd[0], -2.0, 2.0)
             mu_f, sg_f, _, nf = _fit_trunc_gauss_hist(htf[1], htf[0], -2.0, 2.0, htf[2])
-            rdiff = (sg_f - sg_d) / sg_d if sg_d > 0 else float("nan")
+            rdiff = (sg_f - sg_d) / sg_d if (math.isfinite(sg_d) and math.isfinite(sg_f) and sg_d > 0) else float("nan")
             closure_rows.append([label, "t0_down", "CR_Prompt", int(round(nd)), int(round(nf)),
                                  round(mu_d, 4), round(sg_d, 4), round(mu_f, 4), round(sg_f, 4), round(rdiff * 100.0, 2)])
-            cm_diag = fit_common_mode_from_t0_closure(mu_d, sg_d, mu_f, sg_f)
-            cm_diag_rows.append([
-                label, int(round(nd)), int(round(nf)),
-                round(mu_d, 4), round(sg_d, 4), round(mu_f, 4), round(sg_f, 4),
-                cm_diag["mu_common_ns"], cm_diag["sigma_common_ns"],
-                cm_diag["rel_diff_before_pct"], cm_diag["rel_diff_after_pct"],
-            ])
-            if label == "Run3_2022_2024_all" and np.isfinite(rdiff):
-                t0_down_rel_diff_all = abs(rdiff)
+            if all(math.isfinite(x) for x in (mu_d, sg_d, mu_f, sg_f)):
+                if prior_cm_map is None and sg_f > 0.20:
+                    print(
+                        f"[T2 closure] WARNING: era={label} has sigma_fluka(t0_down)={sg_f:.4f} ns > 0.20 ns "
+                        f"without --common-mode-prior-json; MC shards may already include common-mode smearing!"
+                    )
+                mu_pr, sg_pr = era_common_mode_prior(p_list, match_wt, "h_t0_down_prompt")
+                cm_diag = fit_common_mode_from_t0_closure(
+                    mu_d, sg_d, mu_f, sg_f, mu_prior=mu_pr, sigma_prior=sg_pr
+                )
+                cm_diag_rows.append([
+                    label, int(round(nd)), int(round(nf)),
+                    round(mu_d, 4), round(sg_d, 4), round(mu_f, 4), round(sg_f, 4),
+                    cm_diag["mu_common_ns"], cm_diag["sigma_common_ns"],
+                    cm_diag["rel_diff_before_pct"], cm_diag["rel_diff_after_pct"],
+                ])
+                if label == "Run3_2022_2024_all" and math.isfinite(rdiff):
+                    t0_down_rel_diff_all = abs(rdiff)
 
         # SF_chi2_down extraction at thresholds [2.0, 3.0, 4.0, 5.0] across regions
         for region_name, hname in [("CR_Prompt", "h_chi2_ndof_prompt"), ("CR_All1Trk", "h_chi2_ndof_all"), ("CR_ShowerSB", "h_chi2_ndof_shower_sb")]:
@@ -913,6 +1395,69 @@ def step_closure(args: argparse.Namespace) -> None:
                 sf_rows.append([label, region_name, thr, int(round(tot_d)), int(round(tot_f)),
                                 round(eff_d, 5), round(eff_f, 5), round(sf, 5), round(sf_err, 5)])
 
+    # Optional CR-LowPz (strictly unblinded 25 <= pz < 90 GeV) VetoNu positive tail & copula fit
+    lowpz_rows: list[list[Any]] = []
+    fitted_tail_by_era: dict[str, dict[str, Any]] = {}
+    fitted_tail_diag_by_era: dict[str, dict[str, Any]] = {}
+    for label, p_list, match_wt in era_groups:
+        for pz_bin in ("25_45", "45_68", "68_90", "all"):
+            for layer_lbl, hname in (("VetoNu0_dt", f"h_lowpz_vn0_dt_{pz_bin}"), ("VetoNu1_dt", f"h_lowpz_vn1_dt_{pz_bin}")):
+                hd = sum_hists(data_hists, p_list, hname)
+                hf = sum_fluka_matched(p_list, hname, match_wt)
+                if not hd or not hf:
+                    continue
+                vd, ed = hd
+                vf, ef, _ = hf
+                cens = 0.5 * (ed[:-1] + ed[1:])
+                nd = float(np.sum(vd))
+                nf = float(np.sum(vf))
+                if nd < 50.0 or nf < 50.0:
+                    continue
+                m15 = (cens > 1.5) & (cens <= 18.0)
+                m35 = (cens > 3.5) & (cens <= 18.0)
+                lowpz_rows.append([
+                    label, pz_bin, layer_lbl, int(round(nd)), int(round(nf)),
+                    round(float(np.sum(vd[m15])) / nd, 6),
+                    round(float(np.sum(vf[m15])) / nf, 6),
+                    round(float(np.sum(vd[m35])) / nd, 6),
+                    round(float(np.sum(vf[m35])) / nf, 6),
+                ])
+
+        hd0 = sum_hists(data_hists, p_list, "h_lowpz_vn0_dt_all")
+        hf0 = sum_fluka_matched(p_list, "h_lowpz_vn0_dt_all", match_wt)
+        hd1 = sum_hists(data_hists, p_list, "h_lowpz_vn1_dt_all")
+        hf1 = sum_fluka_matched(p_list, "h_lowpz_vn1_dt_all", match_wt)
+        jd = sum_hists(data_hists, p_list, "h_lowpz_vn_joint_counts")
+        jf = sum_fluka_matched(p_list, "h_lowpz_vn_joint_counts", match_wt)
+        tm_era, tm_diag = fit_vetonu_tail_model_from_lowpz(
+            hd0,
+            (hf0[0], hf0[1]) if hf0 is not None else None,
+            hd1,
+            (hf1[0], hf1[1]) if hf1 is not None else None,
+            joint_counts_data=jd[0] if jd is not None else None,
+            joint_counts_mc=jf[0] if jf is not None else None,
+            tail_shift_ns=float(getattr(args, "tail_shift_ns", 1.55)),
+        )
+        fitted_tail_by_era[label] = tm_era
+        fitted_tail_diag_by_era[label] = tm_diag
+
+    if lowpz_rows:
+        with open(OUT_DIR / "t2_lowpz_tail_summary.tsv", "w", newline="") as f:
+            w = csv.writer(f, delimiter="\t")
+            w.writerow([
+                "era", "pz_bin_gev", "observable", "n_data", "n_fluka",
+                "frac_data_gt1p5ns", "frac_fluka_gt1p5ns", "frac_data_gt3p5ns", "frac_fluka_gt3p5ns",
+            ])
+            w.writerows(lowpz_rows)
+
+    vetonu_tail_by_period: dict[str, dict[str, Any]] = {}
+    for p in ("2022", "2023"):
+        vetonu_tail_by_period[p] = dict(fitted_tail_by_era.get("Run3_2022_2023", default_vetonu_tail_model()))
+    for p in ("2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu"):
+        vetonu_tail_by_period[p] = dict(fitted_tail_by_era.get("Run3_2024", default_vetonu_tail_model()))
+    for p in ("2025", "2026"):
+        vetonu_tail_by_period[p] = dict(fitted_tail_by_era.get("Run3_2022_2024_all", default_vetonu_tail_model()))
+
     with open(OUT_DIR / "t2_data_vs_fluka_closure.tsv", "w", newline="") as f:
         w = csv.writer(f, delimiter="\t")
         w.writerow(["era", "observable", "region", "n_data", "n_fluka", "mu_data_ns", "sigma_data_ns", "mu_fluka_ns", "sigma_fluka_ns", "rel_width_diff_pct"])
@@ -924,10 +1469,14 @@ def step_closure(args: argparse.Namespace) -> None:
             w.writerow(["era", "n_data", "n_fluka", "mu_data_ns", "sigma_data_ns", "mu_fluka_ns", "sigma_fluka_ns",
                         "mu_common_ns", "sigma_common_ns", "rel_diff_before_pct", "rel_diff_after_pct"])
             w.writerows(cm_diag_rows)
-        if getattr(args, "update_common_mode_json", False):
-            mc_calib_path = CALIB_DIR / "mc_timing_calib.json"
-            if mc_calib_path.exists():
-                cfg = json.loads(mc_calib_path.read_text())
+
+    update_cm = bool(getattr(args, "update_common_mode_json", False))
+    update_tail = bool(getattr(args, "update_tail_model_json", False))
+    if update_cm or update_tail:
+        mc_calib_path = Path(args.mc_calib_out) if getattr(args, "mc_calib_out", "") else (CALIB_DIR / "mc_timing_calib.json")
+        if mc_calib_path.exists():
+            cfg = json.loads(mc_calib_path.read_text())
+            if update_cm and cm_diag_rows:
                 cm_map = dict(cfg.get("period_common_mode", DEFAULT_PERIOD_COMMON_MODE))
                 by_era = {row[0]: row for row in cm_diag_rows}
                 if "Run3_2022_2023" in by_era:
@@ -943,8 +1492,15 @@ def step_closure(args: argparse.Namespace) -> None:
                     for p in ("2025", "2026"):
                         cm_map[p] = {"mu_common_ns": rall[7], "sigma_common_ns": rall[8], "rho_station_smear": 0.0, "source": "t2_closure_fit_bridge"}
                 cfg["period_common_mode"] = cm_map
-                mc_calib_path.write_text(json.dumps(cfg, separators=(",", ":")))
-                print(f"[T2 closure] Updated period_common_mode in {mc_calib_path}")
+            # Propagate Data covariance_model into mc_timing_calib.json
+            tof_maps_arg = getattr(args, "tof_maps", str(CALIB_DIR / "tof_maps_run3.json"))
+            cfg["covariance_model"] = load_covariance_models_from_tof(tof_maps_arg)
+            if update_tail:
+                cfg["vetonu_tail_model"] = vetonu_tail_by_period
+            elif "vetonu_tail_model" not in cfg:
+                cfg["vetonu_tail_model"] = {p: default_vetonu_tail_model() for p in PERIOD_ORDER}
+            mc_calib_path.write_text(json.dumps(cfg, separators=(",", ":"), allow_nan=False))
+            print(f"[T2 closure] Updated {mc_calib_path} (common_mode={update_cm}, tail_model={update_tail})")
 
     with open(OUT_DIR / "t2_chi2_sf_summary.tsv", "w", newline="") as f:
         w = csv.writer(f, delimiter="\t")
@@ -985,6 +1541,8 @@ def step_closure(args: argparse.Namespace) -> None:
         "sf_chi2_down_3p0_prompt": sf_prompt[7] if sf_prompt else None,
         "sf_chi2_down_3p0_shower_sb": sf_shower[7] if sf_shower else None,
         "sf_chi2_down_3p0_all1trk": sf_all[7] if sf_all else None,
+        "vetonu_tail_model_fit": vetonu_tail_by_period,
+        "vetonu_tail_model_diagnostics": fitted_tail_diag_by_era,
         "genie_nu_mu_cc_coverage": genie_cov,
     }
     (OUT_DIR / "t2_acceptance_summary.json").write_text(json.dumps(summary_json, indent=2))
@@ -1076,8 +1634,18 @@ def main() -> None:
     parser.add_argument("--fluka-closure-glob", default="ntuples/timing_stage213/fluka-closure/*.root")
     parser.add_argument("--genie-cov-json", default="ntuples/timing_stage213/genie_coverage_check.json")
     parser.add_argument("--out-dir", default=str(OUT_DIR))
+    parser.add_argument("--tof-maps", default=str(CALIB_DIR / "tof_maps_run3.json"),
+                        help="Path to Data tof_maps_run3.json to propagate per-period covariance_model")
+    parser.add_argument("--mc-calib-out", default="",
+                        help="Optional output path for mc_timing_calib.json (defaults to config/timing_calib/mc_timing_calib.json)")
     parser.add_argument("--update-common-mode-json", action="store_true",
-                        help="Write fitted period_common_mode back into mc_timing_calib.json during closure step")
+                        help="Write fitted period_common_mode and covariance_model back into mc_timing_calib.json during closure step")
+    parser.add_argument("--common-mode-prior-json", default="",
+                        help="Optional mc_timing_calib.json used when scanning FLUKA closure shards (supplies prior mu_common_ns, sigma_common_ns for incremental update)")
+    parser.add_argument("--update-tail-model-json", action="store_true",
+                        help="Write fitted CR-LowPz vetonu_tail_model back into mc_timing_calib.json during closure step")
+    parser.add_argument("--tail-shift-ns", type=float, default=1.55,
+                        help="Shift [ns] for VetoNuTailModel shifted-exponential EMG deconvolution (default 1.55 ns, outside [-1.45,+1.45] core)")
     parser.add_argument("--workers", type=int, default=28)
     args = parser.parse_args()
     OUT_DIR = Path(args.out_dir)

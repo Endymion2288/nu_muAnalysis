@@ -34,6 +34,7 @@ Mirrors and expands Stage 218 `blind_fixture.py` across ALL outputs:
 
 from __future__ import annotations
 
+import argparse
 import array
 import json
 import math
@@ -51,14 +52,20 @@ REPO_DIR = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_DIR / "AnalysisZipFramework" / "config"
 BUILD_DIR = REPO_DIR / "build"
 ANALYSIS_BIN = BUILD_DIR / "analysis"
+LHC_CLOCK_PERIOD_NS = 1000.0 / 40.07897  # Calypso WaveformClock_v1.cxx:35 (24.95074100... ns)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from timing_blinding_guard import GUARD_VERSION
 
 
+def _resolve_build_dir(build_dir: str | Path) -> Path:
+    p = Path(build_dir)
+    return p if p.is_absolute() else (REPO_DIR / p)
+
+
 def verify_yaml_contracts() -> None:
-    """Static verification of AUDIT-001, AUDIT-006, and P2 YAML contracts."""
+    """Static verification of AUDIT-001, AUDIT-006, P2, and Stage 220 YAML contracts."""
     for fname in ("cuts_timing.yaml", "cuts_timing_s1.yaml", "cuts_timing_strict.yaml", "cuts_timing_zero_muon.yaml"):
         cfg = yaml.safe_load((CONFIG_DIR / fname).read_text())
         hists = cfg["Cuts"]["Sanity cut to remove events with missing aux data"]["histograms"]
@@ -78,11 +85,21 @@ def verify_yaml_contracts() -> None:
         )
         assert "std::isfinite" in ps_expr, f"{fname}: Preshower cut must guard std::isfinite"
 
+    defs_base = yaml.safe_load((CONFIG_DIR / "definitions.yaml").read_text())["Definitions"]
+    assert "<= 20.0" in defs_base["hitsTiming"]["expression"], (
+        "definitions.yaml hitsTiming must use <= 20.0 matching TimingBlindingGuard.h"
+    )
+    assert "std::isfinite" in defs_base["hitsTiming"]["expression"], (
+        "definitions.yaml hitsTiming must guard std::isfinite"
+    )
+
     defs = yaml.safe_load((CONFIG_DIR / "definitions_timing.yaml").read_text())["Definitions"]
-    assert "<= 20" in defs["hitsTiming"]["expression"], "definitions_timing.yaml hitsTiming must use <= 20"
+    assert "<= 20.0" in defs["hitsTiming"]["expression"], "definitions_timing.yaml hitsTiming must use <= 20.0"
     assert "quiet_NaN" in defs["VetoNu_qraw_max"]["expression"], "VetoNu_qraw_max must fail-closed to NaN"
     assert "n_down_stations >= 2" in defs["Timing_down_ok"]["expression"], "Timing_down_ok must enforce n_down_stations >= 2"
-    print("PASS static YAML contracts (AUDIT-001, AUDIT-006, P2)")
+    for opt_col in ("Timing_pretrim_ok", "t0_down_smear_shift", "VetoNu_dt10_consistent", "VetoNu_cone_back_ok"):
+        assert opt_col in defs, f"definitions_timing.yaml missing Stage 220 diagnostic column '{opt_col}'"
+    print("PASS static YAML contracts (AUDIT-001, AUDIT-006, P2, Stage 220)")
 
 
 def _make_event_dict(**overrides) -> dict:
@@ -135,6 +152,7 @@ def _make_event_dict(**overrides) -> dict:
         vn1_w=5.0,
         vn0_dt=0.0,
         vn1_dt=0.0,
+        v10_dt=0.0,
         v10_q=80.0,
         v11_q=80.0,
         v20_q=80.0,
@@ -280,15 +298,15 @@ def _write_synthetic_root(
             ch_f[f"{name}_raw_charge"][0] = float(qraw)
             ch_f[f"{name}_width"][0] = float(w)
             # Synthetic ref_offsets_run3.json has t_ref_bcid=10.0, t_trig_rel_ref=0.0
-            # and mc_timing_calib.json has t_mc_ref=800.0 (> 100 ns threshold), zero slopes/smearing
-            ch_f[f"{name}_bcidtime"][0] = float((10.0 + dt) % 25.0)
+            # and mc_timing_calib.json has t_mc_ref=800.0, zero slopes
+            ch_f[f"{name}_bcidtime"][0] = float((10.0 + dt) % LHC_CLOCK_PERIOD_NS)
             ch_f[f"{name}_triggertime"][0] = float(dt)
             ch_f[f"{name}_localtime"][0] = float(800.0 + dt)
             ch_i[f"{name}_status"][0] = int(st)
 
         _set_ch("VetoNu0", ev["vn0_q"], ev["vn0_raw"], ev["vn0_w"], ev["vn0_st"], ev["vn0_dt"])
         _set_ch("VetoNu1", ev["vn1_q"], ev["vn1_raw"], ev["vn1_w"], ev["vn1_st"], ev["vn1_dt"])
-        _set_ch("Veto10", ev["v10_q"], ev["v10_q"], 5.0, 0, 0.0)
+        _set_ch("Veto10", ev["v10_q"], ev["v10_q"], 5.0, 0, ev["v10_dt"])
         _set_ch("Veto11", ev["v11_q"], ev["v11_q"], 5.0, 0, 0.0)
         _set_ch("Veto20", ev["v20_q"], ev["v20_q"], 5.0, ev["v20_st"], 0.0)
         _set_ch("Veto21", ev["v21_q"], ev["v21_q"], 5.0, ev["v21_st"], 0.0)
@@ -405,6 +423,20 @@ def _write_synthetic_env(tmp: Path) -> tuple[Path, Path, Path]:
             "19415": {"period": "2025", "channels": ch_map},
         },
     }))
+    tof_periods = {}
+    for per in ("2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025"):
+        per_chs = {}
+        for c in ch_names:
+            sig_val = 0.30 if c.startswith("VetoNu") else 0.26
+            per_chs[c] = {
+                "t_bar": [0.0] * 144,
+                "sigma_2d": [sig_val] * 144,
+            }
+        tof_periods[per] = {"channels": per_chs}
+    (calib_dir / "tof_maps_run3.json").write_text(json.dumps({
+        "schema_version": 1,
+        "periods": tof_periods,
+    }))
     mc_ch = {
         c: {
             "t_mc_ref": 800.0,
@@ -418,6 +450,10 @@ def _write_synthetic_env(tmp: Path) -> tuple[Path, Path, Path]:
         for c in ch_names
     }
     mc_run_ch = {c: {"t_mc_ref": 800.0} for c in ch_names}
+    cm_periods = {
+        per: {"mu_common_ns": 0.0, "sigma_common_ns": 0.10, "rho_station_smear": 0.0}
+        for per in ("2022", "2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025")
+    }
     (calib_dir / "mc_timing_calib.json").write_text(json.dumps({
         "schema_version": 1,
         "families": {
@@ -428,6 +464,7 @@ def _write_synthetic_env(tmp: Path) -> tuple[Path, Path, Path]:
         "runs": {
             "200094": {"family": "genie_2024_noCaloNu", "channels": mc_run_ch},
         },
+        "period_common_mode": cm_periods,
     }))
     return grl_yaml, out_yaml, calib_dir
 
@@ -443,9 +480,10 @@ def _run_analysis(
     grl_yaml: Path,
     calib_dir: Path | None,
     extra_args: list[str] | None = None,
+    analysis_bin: Path = ANALYSIS_BIN,
 ) -> subprocess.CompletedProcess:
     cmd = [
-        str(ANALYSIS_BIN),
+        str(analysis_bin),
         "--input-dir", str(input_dir),
         "--cuts-config", str(cuts_yaml),
         "--definitions-config", str(defs_yaml),
@@ -533,8 +571,10 @@ def _assert_exact_zero_diff(root_a: Path, root_b: Path, label: str, forbid_hists
         fb.Close()
 
 
-def run_e2e_tests() -> None:
-    assert ANALYSIS_BIN.exists(), f"Build analysis first: {ANALYSIS_BIN} not found"
+def run_e2e_tests(build_dir: Path | None = None) -> None:
+    resolved_build_dir = _resolve_build_dir(build_dir) if build_dir is not None else BUILD_DIR
+    analysis_bin = resolved_build_dir / "analysis"
+    assert analysis_bin.exists(), f"Build analysis first: {analysis_bin} not found"
     verify_yaml_contracts()
 
     with tempfile.TemporaryDirectory(prefix="test_blinding_e2e_") as td:
@@ -600,6 +640,7 @@ def run_e2e_tests() -> None:
                 out_yaml=out_yaml,
                 grl_yaml=grl_yaml,
                 calib_dir=calib_dir,
+                analysis_bin=analysis_bin,
             )
             p_aug = _run_analysis(
                 aug_in, aug_aux, out_aug,
@@ -608,6 +649,7 @@ def run_e2e_tests() -> None:
                 out_yaml=out_yaml,
                 grl_yaml=grl_yaml,
                 calib_dir=calib_dir,
+                analysis_bin=analysis_bin,
             )
             _assert_exact_zero_diff(
                 out_base, out_aug, f"DATA/{cuts_name}",
@@ -623,15 +665,30 @@ def run_e2e_tests() -> None:
             assert "Number of VetoNu0 reduced charge fallbacks: 0" in p_aug.stdout
             assert "missing VetoNu0 auxiliary data" not in p_aug.stdout and "missing VetoNu0 auxiliary data" not in p_aug.stderr
 
-            # Verify open Zone A event 101 passed nt and all 5 open events are in eventID_pass
+            # Verify open Zone A event 101 passed nt, Timing_Allow_SR_ZoneB == False, no internal _timing_* columns,
+            # and all 5 open events are in eventID_pass
             fa = ROOT.TFile.Open(str(out_aug), "READ")
-            _, nt_rows = _read_tree_rows(fa, "nt")
+            nt_brs, nt_rows = _read_tree_rows(fa, "nt")
             _, ep_rows = _read_tree_rows(fa, "eventID_pass")
             _, meta_rows = _read_tree_rows(fa, "meta")
             fa.Close()
             assert len(nt_rows) == 1, f"Expected 1 Zone-A event in nt, got {len(nt_rows)}"
             assert len(ep_rows) == len(open_16023), f"Expected {len(open_16023)} open rows in eventID_pass, got {len(ep_rows)}"
             assert GUARD_VERSION in str(meta_rows[0])
+            assert not any(b.startswith("_timing_") for b in nt_brs), (
+                f"Internal _timing_* columns leaked into DATA nt: {[b for b in nt_brs if b.startswith('_timing_')]}"
+            )
+            allow_idx = nt_brs.index("Timing_Allow_SR_ZoneB")
+            assert nt_rows[0][allow_idx] is False, "DATA MUST lock Timing_Allow_SR_ZoneB == False"
+            t0_idx = nt_brs.index("t0_down")
+            t0_ns_idx = nt_brs.index("t0_down_noSmear")
+            assert isinstance(nt_rows[0][t0_ns_idx], (int, float)) and abs(float(nt_rows[0][t0_ns_idx]) - float(nt_rows[0][t0_idx])) < 1e-9, (
+                f"DATA t0_down_noSmear must match t0_down: {nt_rows[0][t0_ns_idx]} vs {nt_rows[0][t0_idx]}"
+            )
+            v20_smear_idx = nt_brs.index("Veto20_mc_sigma_smear")
+            v20_t1_idx = nt_brs.index("Veto20_t1")
+            assert nt_rows[0][v20_smear_idx] == 0.0, f"DATA Veto20_mc_sigma_smear must be 0.0, got {nt_rows[0][v20_smear_idx]}"
+            assert nt_rows[0][v20_t1_idx] != "NaN", "DATA Veto20_t1 must be finite on valid hit"
             print(f"PASS DATA zero-diff across meta/cutflow/histograms/eventID_pass/nt/logs for {cuts_name}")
 
         # ── Suite 2: Uncalibrated DATA mode (cuts.yaml without --timing-calib) ──
@@ -653,6 +710,7 @@ def run_e2e_tests() -> None:
             out_yaml=out_yaml,
             grl_yaml=grl_yaml,
             calib_dir=None,
+            analysis_bin=analysis_bin,
         )
         _run_analysis(
             aug_in, aug_aux, out_nc_aug,
@@ -661,6 +719,7 @@ def run_e2e_tests() -> None:
             out_yaml=out_yaml,
             grl_yaml=grl_yaml,
             calib_dir=None,
+            analysis_bin=analysis_bin,
         )
         _assert_exact_zero_diff(out_nc_base, out_nc_aug, "DATA/cuts.yaml(no-timing-calib)", set())
         print("PASS DATA uncalibrated conservative guard zero-diff for cuts.yaml (no --timing-calib)")
@@ -692,6 +751,7 @@ def run_e2e_tests() -> None:
             out_yaml=out_yaml,
             grl_yaml=grl_yaml,
             calib_dir=calib_dir,
+            analysis_bin=analysis_bin,
         )
         _run_analysis(
             p13_aug_in, p13_aug_aux, out_p13_aug,
@@ -700,6 +760,7 @@ def run_e2e_tests() -> None:
             out_yaml=out_yaml,
             grl_yaml=grl_yaml,
             calib_dir=calib_dir,
+            analysis_bin=analysis_bin,
         )
         _assert_exact_zero_diff(
             out_p13_base, out_p13_aug, "DATA/p0013-run19415",
@@ -711,7 +772,7 @@ def run_e2e_tests() -> None:
         assert len(p13_nt) == 1, f"Open p0013 Zone-A event (eff=3.712>2.5) must pass cuts_timing.yaml! got {len(p13_nt)}"
         print("PASS p0013 run 19415: open eff=3.712 passes cuts_timing.yaml & SR-ZoneB eff=3.712 zero-diff blinded")
 
-        # ── Suite 4: MC & ASIMOV modes preserve delayed SR-ZoneB AND book t0_down_preVetoNu ──
+        # ── Suite 4: MC & ASIMOV modes preserve delayed SR-ZoneB, book t0_down_preVetoNu, & verify Stage 220 columns ──
         mc_in = tmp / "mc_in"
         mc_in.mkdir()
         mc_events = [
@@ -732,6 +793,10 @@ def run_e2e_tests() -> None:
         ]
         _write_synthetic_root(mc_in / "mc.root", mc_events, include_native_redq=True)
 
+        mc_check_channels = (
+            "VetoNu0", "VetoNu1", "Veto10", "Veto11", "Veto20", "Veto21",
+            "Timing01", "Timing23", "Preshower0", "Preshower1",
+        )
         for mode_flag in ("--isMC", "--isAsimov"):
             out_mc = tmp / f"out_{mode_flag.strip('-')}.root"
             _run_analysis(
@@ -742,17 +807,67 @@ def run_e2e_tests() -> None:
                 grl_yaml=grl_yaml,
                 calib_dir=calib_dir,
                 extra_args=[mode_flag],
+                analysis_bin=analysis_bin,
             )
             fmc = ROOT.TFile.Open(str(out_mc), "READ")
             brs, rows = _read_tree_rows(fmc, "nt")
             hists = _read_histograms(fmc)
             fmc.Close()
+            assert not any(b.startswith("_timing_") for b in brs), (
+                f"[{mode_flag}] Internal _timing_* columns leaked into MC nt: {[b for b in brs if b.startswith('_timing_')]}"
+            )
+            for req_col in (
+                "t0_down_noSmear", "VetoNu0_dt_noSmear", "VetoNu1_dt_noSmear",
+                "VetoNu_z_comb_cone", "delta_chi2_back_cone",
+                "Timing_pretrim_unwrap_anomaly", "Timing_pretrim_suspect_16ns",
+            ):
+                assert req_col in brs, f"[{mode_flag}] Missing Stage 220 column '{req_col}' in nt"
             eid_idx = brs.index("eventID")
             kept_ids = sorted(int(r[eid_idx]) for r in rows)
             assert kept_ids == [1, 2, 3, 6], f"[{mode_flag}] Expected kept MC eventIDs [1,2,3,6], got {kept_ids}"
             assert "t0_down_preVetoNu" in hists, f"[{mode_flag}] Expected t0_down_preVetoNu to be booked in MC/Asimov"
             assert hists["t0_down_preVetoNu"][0] == len(mc_events), f"[{mode_flag}] Expected all {len(mc_events)} MC events in pre-VetoNu hist"
-            print(f"PASS {mode_flag}: unblinded delayed SR-ZoneB rescued ({kept_ids}), GFIT_FAILED/NaN/ZeroBug rejected, t0_down_preVetoNu booked")
+
+            row_by_eid = {int(r[eid_idx]): dict(zip(brs, r)) for r in rows}
+            for eid, rmap in row_by_eid.items():
+                assert isinstance(rmap["t0_down_noSmear"], (int, float)) and abs(float(rmap["t0_down_noSmear"])) < 1e-6, (
+                    f"[{mode_flag}] eid={eid}: expected finite t0_down_noSmear ~ 0, got {rmap['t0_down_noSmear']}"
+                )
+                for ch in mc_check_channels:
+                    assert rmap[f"{ch}_t1"] == "NaN", (
+                        f"[{mode_flag}] eid={eid}: {ch}_t1 MUST be NaN in MC (P0-4), got {rmap[f'{ch}_t1']}"
+                    )
+                    if rmap[f"{ch}_timing_valid"]:
+                        sm = rmap[f"{ch}_mc_sigma_smear"]
+                        assert isinstance(sm, (int, float)) and float(sm) >= 0.0, (
+                            f"[{mode_flag}] eid={eid}: valid {ch}_mc_sigma_smear must be finite >= 0, got {sm}"
+                        )
+            # Active 2-hit Zone B event 2: verify noSmear & cone columns
+            r2 = row_by_eid[2]
+            assert isinstance(r2["VetoNu0_dt_noSmear"], (int, float)) and abs(float(r2["VetoNu0_dt_noSmear"]) - 5.5) < 1e-6, (
+                f"[{mode_flag}] eid=2 VetoNu0_dt_noSmear mismatch: {r2['VetoNu0_dt_noSmear']}"
+            )
+            assert isinstance(r2["VetoNu1_dt_noSmear"], (int, float)) and abs(float(r2["VetoNu1_dt_noSmear"]) - 5.5) < 1e-6, (
+                f"[{mode_flag}] eid=2 VetoNu1_dt_noSmear mismatch: {r2['VetoNu1_dt_noSmear']}"
+            )
+            assert isinstance(r2["VetoNu_z_comb_cone"], (int, float)) and float(r2["VetoNu_z_comb_cone"]) > 0.0, (
+                f"[{mode_flag}] eid=2 VetoNu_z_comb_cone must be finite > 0, got {r2['VetoNu_z_comb_cone']}"
+            )
+            assert isinstance(r2["delta_chi2_back_cone"], (int, float)) and float(r2["delta_chi2_back_cone"]) > 0.0, (
+                f"[{mode_flag}] eid=2 delta_chi2_back_cone must be finite > 0, got {r2['delta_chi2_back_cone']}"
+            )
+            # Active 1-hit Zone B event 3 (VN1 active): verify noSmear & cone columns
+            r3 = row_by_eid[3]
+            assert isinstance(r3["VetoNu1_dt_noSmear"], (int, float)) and abs(float(r3["VetoNu1_dt_noSmear"]) - 5.5) < 1e-6, (
+                f"[{mode_flag}] eid=3 VetoNu1_dt_noSmear mismatch: {r3['VetoNu1_dt_noSmear']}"
+            )
+            assert isinstance(r3["delta_chi2_back_cone"], (int, float)) and float(r3["delta_chi2_back_cone"]) > 0.0, (
+                f"[{mode_flag}] eid=3 delta_chi2_back_cone must be finite > 0, got {r3['delta_chi2_back_cone']}"
+            )
+            print(
+                f"PASS {mode_flag}: unblinded delayed SR-ZoneB rescued ({kept_ids}), "
+                f"<Ch>_t1==NaN, <Ch>_mc_sigma_smear>=0, noSmear & cone columns verified"
+            )
 
         # ── Suite 5: Unified 2023/2024 period boundary at run 14000 (P2 / AUDIT-006) ──
         p14k_in, p14k_aux = tmp / "p14k_in", tmp / "p14k_aux"
@@ -772,6 +887,7 @@ def run_e2e_tests() -> None:
             out_yaml=out_yaml,
             grl_yaml=grl_yaml,
             calib_dir=calib_dir,
+            analysis_bin=analysis_bin,
         )
         f14k = ROOT.TFile.Open(str(out_14k), "READ")
         nt14k = f14k.Get("nt")
@@ -785,8 +901,62 @@ def run_e2e_tests() -> None:
         )
         print("PASS unified 14000 period boundary (run 13999 -> 2023, run 14000 -> 2024)")
 
+        # ── Suite 6: Stage 220 BUG-1 post-trim unwrap semantics on open Zone-A DATA ──
+        # Single redundant downstream channel (Veto10) shifted by +16.0 ns while 6 other
+        # downstream channels across 4 stations sit at dt=0.0 -> Trimmed3Sigma trims Veto10,
+        # pre-trim anomaly flags are True, post-trim Timing_unwrap_anomaly/Timing_suspect_16ns are False!
+        bug1_in, bug1_aux = tmp / "bug1_in", tmp / "bug1_aux"
+        bug1_in.mkdir()
+        bug1_aux.mkdir()
+        bug1_events = [
+            _make_event_dict(
+                run=16023, eventID=401,
+                vn0_raw=5.0, vn1_raw=5.0, vn0_red=5.0, vn1_red=5.0, vn0_st=1, vn1_st=1,
+                v10_dt=16.0,
+            ),
+        ]
+        _write_synthetic_root(bug1_in / "data_bug1.root", bug1_events)
+        _write_synthetic_aux(bug1_aux / "aux_bug1.root", bug1_events)
+        out_bug1 = tmp / "out_bug1.root"
+        _run_analysis(
+            bug1_in, bug1_aux, out_bug1,
+            cuts_yaml=CONFIG_DIR / "cuts_timing.yaml",
+            defs_yaml=CONFIG_DIR / "definitions_timing.yaml",
+            out_yaml=out_yaml,
+            grl_yaml=grl_yaml,
+            calib_dir=calib_dir,
+            analysis_bin=analysis_bin,
+        )
+        fbug1 = ROOT.TFile.Open(str(out_bug1), "READ")
+        b1_brs, b1_rows = _read_tree_rows(fbug1, "nt")
+        fbug1.Close()
+        assert len(b1_rows) == 1, f"BUG-1 open Zone-A event must pass nt, got {len(b1_rows)}"
+        b1 = dict(zip(b1_brs, b1_rows[0]))
+        assert b1["n_down_trimmed"] == 1, f"Expected 1 trimmed channel (Veto10), got {b1['n_down_trimmed']}"
+        assert b1["Timing_pretrim_unwrap_anomaly"] is True, "Expected Timing_pretrim_unwrap_anomaly == True"
+        assert b1["Timing_pretrim_suspect_16ns"] is True, "Expected Timing_pretrim_suspect_16ns == True"
+        assert b1["Timing_unwrap_anomaly"] is False, "Expected post-trim Timing_unwrap_anomaly == False"
+        assert b1["Timing_suspect_16ns"] is False, "Expected post-trim Timing_suspect_16ns == False"
+        assert b1["down_passes_station_guard"] is True, "Expected down_passes_station_guard == True after trimming"
+        assert b1["Timing_down_ok"] is True, "Expected Timing_down_ok == True after trimming"
+        assert isinstance(b1["t0_down"], (int, float)) and abs(float(b1["t0_down"])) < 1e-6, (
+            f"Expected t0_down ~ 0 after trimming +16ns Veto10, got {b1['t0_down']}"
+        )
+        print("PASS Stage 220 BUG-1 post-trim unwrap semantics (pretrim=True, posttrim=False, Timing_down_ok=True)")
+
     print("ALL end-to-end Analysis blinding & selection tests PASSED.")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="End-to-end adversarial blinding & Stage 220 verification on ./analysis")
+    parser.add_argument(
+        "--build-dir",
+        default="build",
+        help="Build directory containing the compiled 'analysis' binary (relative to repo root or absolute; default: build)",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    run_e2e_tests()
+    args = parse_args()
+    run_e2e_tests(build_dir=_resolve_build_dir(args.build_dir))

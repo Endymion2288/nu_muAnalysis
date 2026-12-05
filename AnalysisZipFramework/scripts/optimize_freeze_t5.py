@@ -1653,21 +1653,32 @@ class BackgroundEngine:
         idx = max(0, min(len(keys) - 1, idx))
         return self.c_t0_curve[keys[idx]]
 
-    def evaluate(self, wp: dict[str, Any], strict_edges: bool = True, run_zero_genie: bool = True) -> dict[str, Any]:
+    def build_wp_counts_kwargs(
+        self,
+        wp: dict[str, Any],
+        strict_edges: bool = True,
+        run_zero_genie: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, float]]:
+        """Extract exact `evaluate_wp_from_counts` kwargs and summary count metadata for `wp`."""
         if wp["strategy"] == "S0":
-            s0_res = evaluate_wp_from_counts(
-                allow_2hit=False, allow_1hit=False,
-                n_edge_denom=max(self.edge_vn_tot, 1.0), grazing_sr_za_bound=0.0,
-                n_acc_denom_beam1=max(self.acc_denom_b1, 1.0),
-                n_acc_denom_emp_unp=max(self.acc_denom_eu, 1.0),
-                run_zero_genie=run_zero_genie,
-            )
-            s0_res.update({
-                "B1": 0.0, "B2": 0.0, "B3": 0.0, "B3_err": 0.0,
-                "B4": 0.0, "B5": 0.0, "N_CR_obs": 0.0,
-                "N_CR_genie": 0.0, "N_CR_excess": 0.0, "n_nc_b1_zb": 0.0,
-            })
-            return s0_res
+            kw_s0 = {
+                "allow_2hit": False,
+                "allow_1hit": False,
+                "n_edge_denom": max(self.edge_vn_tot, 1.0),
+                "grazing_sr_za_bound": 0.0,
+                "n_acc_denom_beam1": max(self.acc_denom_b1, 1.0),
+                "n_acc_denom_emp_unp": max(self.acc_denom_eu, 1.0),
+                "run_zero_genie": run_zero_genie,
+            }
+            meta_s0 = {
+                "is_s0": 1.0,
+                "n_cr_2h": 0.0,
+                "n_cr_1h": 0.0,
+                "g_cr_2h": 0.0,
+                "g_cr_1h": 0.0,
+                "n_nc_b1_zb": 0.0,
+            }
+            return kw_s0, meta_s0
 
         wn = W_CAP_MAP.get(float(wp.get("wmax", 12.0)), "w12p0")
         first_hm = next(iter(self.data_agg["hists"].values()), {})
@@ -1798,53 +1809,78 @@ class BackgroundEngine:
 
         n_nc_b1_zb = int(np.count_nonzero(self.m_d_ncb1 & dm["zb"]))
 
-        res = evaluate_wp_from_counts(
-            allow_2hit=allow_2h,
-            allow_1hit=allow_1h,
-            b1_strata=b1_strata,
-            b1_c_t0=b1_c_t0,
-            b1_sigma_ln_c_t0=b1_sig_ln_ct0,
-            n_sr_1hit_prompt_0=self.sr_1hit0_tot,
-            n_sr_1hit_prompt_1=self.sr_1hit1_tot,
-            n_cr_1hit_prompt_0=n_cr_1h0_prompt,
-            n_cr_1hit_prompt_1=n_cr_1h1_prompt,
-            n_tail0_single=n_tail0_single,
-            n_tail1_single=n_tail1_single,
-            n_tail_denom=n_cr_1h_all,
-            n_cr_obs_2h=float(n_cr_2h),
-            mu_cr_genie_2h=g_cr_2h,
-            mu_cr_genie_2h_sumw2=g_cr_2h_sumw2,
-            n_cr_obs_1h=float(n_cr_1h),
-            mu_cr_genie_1h=g_cr_1h,
-            mu_cr_genie_1h_sumw2=g_cr_1h_sumw2,
-            transfer_sr_cr=t_sr_cr,
-            sigma_ln_transfer=sig_ln_t,
-            n_edge_obs=float(n_edge_pass),
-            mu_edge_genie=g_edge_pass,
-            mu_edge_genie_sumw2=g_edge_sumw2,
-            n_edge_denom=max(self.edge_vn_tot, 1.0),
-            grazing_sr_za_bound=25.0,
-            n_sr_za_obs=self.sr_za_era_tot,
-            mu_sr_za_genie=self.genie_sr_za,
-            mu_sr_za_genie_sumw2=self.genie_sr_za_err ** 2,
-            n_acc_hits_beam1=acc_b1_hits,
-            n_acc_denom_beam1=max(self.acc_denom_b1, 1.0),
-            n_acc_hits_emp_unp=acc_eu_hits,
-            n_acc_denom_emp_unp=max(self.acc_denom_eu, 1.0),
-            n_nc_direct_sr_zb=float(n_nc_b1_zb),
-            run_zero_genie=run_zero_genie,
-        )
+        kw = {
+            "allow_2hit": allow_2h,
+            "allow_1hit": allow_1h,
+            "b1_strata": b1_strata,
+            "b1_c_t0": b1_c_t0,
+            "b1_sigma_ln_c_t0": b1_sig_ln_ct0,
+            "n_sr_1hit_prompt_0": self.sr_1hit0_tot,
+            "n_sr_1hit_prompt_1": self.sr_1hit1_tot,
+            "n_cr_1hit_prompt_0": n_cr_1h0_prompt,
+            "n_cr_1hit_prompt_1": n_cr_1h1_prompt,
+            "n_tail0_single": n_tail0_single,
+            "n_tail1_single": n_tail1_single,
+            "n_tail_denom": n_cr_1h_all,
+            "n_cr_obs_2h": float(n_cr_2h),
+            "mu_cr_genie_2h": g_cr_2h,
+            "mu_cr_genie_2h_sumw2": g_cr_2h_sumw2,
+            "n_cr_obs_1h": float(n_cr_1h),
+            "mu_cr_genie_1h": g_cr_1h,
+            "mu_cr_genie_1h_sumw2": g_cr_1h_sumw2,
+            "transfer_sr_cr": t_sr_cr,
+            "sigma_ln_transfer": sig_ln_t,
+            "n_edge_obs": float(n_edge_pass),
+            "mu_edge_genie": g_edge_pass,
+            "mu_edge_genie_sumw2": g_edge_sumw2,
+            "n_edge_denom": max(self.edge_vn_tot, 1.0),
+            "grazing_sr_za_bound": 25.0,
+            "n_sr_za_obs": self.sr_za_era_tot,
+            "mu_sr_za_genie": self.genie_sr_za,
+            "mu_sr_za_genie_sumw2": self.genie_sr_za_err ** 2,
+            "n_acc_hits_beam1": acc_b1_hits,
+            "n_acc_denom_beam1": max(self.acc_denom_b1, 1.0),
+            "n_acc_hits_emp_unp": acc_eu_hits,
+            "n_acc_denom_emp_unp": max(self.acc_denom_eu, 1.0),
+            "n_nc_direct_sr_zb": float(n_nc_b1_zb),
+            "run_zero_genie": run_zero_genie,
+        }
+        meta = {
+            "is_s0": 0.0,
+            "n_cr_2h": float(n_cr_2h),
+            "n_cr_1h": float(n_cr_1h),
+            "g_cr_2h": g_cr_2h,
+            "g_cr_1h": g_cr_1h,
+            "n_nc_b1_zb": float(n_nc_b1_zb),
+        }
+        return kw, meta
+
+    @staticmethod
+    def finalize_eval_result(res: dict[str, Any], meta: dict[str, float]) -> dict[str, Any]:
+        """Attach legacy summary keys to a likelihood output dictionary."""
+        if meta.get("is_s0", 0.0) > 0.5:
+            res.update({
+                "B1": 0.0, "B2": 0.0, "B3": 0.0, "B3_err": 0.0,
+                "B4": 0.0, "B5": 0.0, "N_CR_obs": 0.0,
+                "N_CR_genie": 0.0, "N_CR_excess": 0.0, "n_nc_b1_zb": 0.0,
+            })
+            return res
         res["B1"] = res["B1_central"]
         res["B2"] = res["B2_central"]
         res["B3"] = res["B3_2hit_central"] + res["B3_1hit_central"]
         res["B3_err"] = math.hypot(res["B3_2hit_err"], res["B3_1hit_err"])
         res["B4"] = res["B4_central"]
         res["B5"] = res["B5_central"]
-        res["N_CR_obs"] = float(n_cr_2h + n_cr_1h)
-        res["N_CR_genie"] = g_cr_2h + g_cr_1h
-        res["N_CR_excess"] = max(0.0, float(n_cr_2h) - g_cr_2h - res["B1_CR"])
-        res["n_nc_b1_zb"] = float(n_nc_b1_zb)
+        res["N_CR_obs"] = float(meta["n_cr_2h"] + meta["n_cr_1h"])
+        res["N_CR_genie"] = float(meta["g_cr_2h"] + meta["g_cr_1h"])
+        res["N_CR_excess"] = max(0.0, float(meta["n_cr_2h"]) - float(meta["g_cr_2h"]) - res["B1_CR"])
+        res["n_nc_b1_zb"] = float(meta["n_nc_b1_zb"])
         return res
+
+    def evaluate(self, wp: dict[str, Any], strict_edges: bool = True, run_zero_genie: bool = True) -> dict[str, Any]:
+        kw, meta = self.build_wp_counts_kwargs(wp, strict_edges=strict_edges, run_zero_genie=run_zero_genie)
+        res = evaluate_wp_from_counts(**kw)
+        return self.finalize_eval_result(res, meta)
 
 
 # ---------------------------------------------------------------------------
@@ -2436,6 +2472,51 @@ def _s3_lr_features(x_in: np.ndarray) -> np.ndarray:
     return np.column_stack([xc, min_dt, max_dt, max_q, dt_fin])
 
 
+def resolve_compute_device(requested: str = "auto", *, probe_xgb_cuda: bool = False) -> tuple[str, str]:
+    """Resolve (xgb_device, torch_device) for --device auto|cpu|cuda with clean CPU fallback.
+
+    Checks `torch.cuda.is_available()` first (does not initialize a CUDA context,
+    keeping any prior POSIX fork pools safe). Falls back cleanly to CPU when CUDA
+    is unavailable.
+    """
+    req = str(requested).strip().lower()
+    if req == "cpu":
+        return "cpu", "cpu"
+    if req not in ("auto", "cuda"):
+        raise ValueError(f"Unsupported --device {requested!r}; expected 'auto', 'cpu', or 'cuda'.")
+
+    torch_cuda = False
+    try:
+        import torch  # type: ignore
+        torch_cuda = bool(torch.cuda.is_available())
+    except ImportError:
+        torch_cuda = False
+
+    if torch_cuda:
+        return "cuda", "cuda"
+
+    if probe_xgb_cuda:
+        try:
+            x_probe = np.array([[0.0, 1.0], [1.0, 0.0], [0.2, 0.8], [0.8, 0.2]], dtype=np.float32)
+            y_probe = np.array([0, 1, 0, 1], dtype=np.int32)
+            clf_probe = xgb.XGBClassifier(
+                n_estimators=1, max_depth=1, tree_method="hist", device="cuda", random_state=0,
+            )
+            clf_probe.fit(x_probe, y_probe)
+            return "cuda", "cpu"
+        except Exception:
+            pass
+
+    if req == "cuda":
+        print(
+            "[Device] WARNING: --device cuda requested, but no CUDA GPU is available; "
+            "falling back cleanly to CPU.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return "cpu", "cpu"
+
+
 def _fit_s3_gbdt_and_lr(
     X_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -2444,6 +2525,7 @@ def _fit_s3_gbdt_and_lr(
     n_threads: int = 8,
     seed: int = 20261119,
     num_boost_round: int = 200,
+    device: str = "cpu",
 ) -> tuple[xgb.Booster, StandardScaler, LogisticRegression, np.ndarray, np.ndarray]:
     # Balance total signal vs background class weight strictly by a single global scalar
     # (preserves all relative inverse-prescale weights within class!)
@@ -2453,23 +2535,26 @@ def _fit_s3_gbdt_and_lr(
     if sum_pos > 0.0 and sum_neg > 0.0:
         w_fit[y_tr == 1] *= (sum_neg / sum_pos)
 
-    dtr = xgb.DMatrix(X_tr, label=y_tr, weight=w_fit, feature_names=S3_FEATURES)
-    dva = xgb.DMatrix(X_va, feature_names=S3_FEATURES)
-    booster = xgb.train({
-        "objective": "binary:logistic",
-        "eval_metric": "logloss",
-        "tree_method": "hist",
-        "device": "cpu",
-        "nthread": int(n_threads),
-        "max_depth": 3,
-        "eta": 0.05,
-        "subsample": 0.8,
-        "colsample_bytree": 0.8,
-        "min_child_weight": 25.0,
-        "reg_lambda": 10.0,
-        "seed": int(seed),
-    }, dtr, num_boost_round=int(num_boost_round))
-    p_gbdt = booster.predict(dva)
+    xgb_dev = "cuda" if str(device).strip().lower() == "cuda" else "cpu"
+    clf = xgb.XGBClassifier(
+        objective="binary:logistic",
+        eval_metric="logloss",
+        tree_method="hist",
+        device=xgb_dev,
+        n_jobs=int(n_threads),
+        n_estimators=int(num_boost_round),
+        max_depth=3,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        min_child_weight=25.0,
+        reg_lambda=10.0,
+        random_state=int(seed),
+    )
+    clf.fit(X_tr, y_tr, sample_weight=w_fit)
+    p_gbdt = clf.predict_proba(X_va)[:, 1].astype(np.float64)
+    booster = clf.get_booster()
+    booster.feature_names = list(S3_FEATURES)
 
     scaler = StandardScaler()
     x_tr_lr = scaler.fit_transform(_s3_lr_features(X_tr))
@@ -2498,6 +2583,10 @@ def run_s3_nested_cv_evaluation(
     q2hit_max: float = 180.0,
     ul90_budget: float = 0.50,
     b1_b5_base_kwargs: dict[str, Any] | None = None,
+    device: str = "cpu",
+    use_gpu_likelihood: bool = False,
+    gpu_likelihood_device: str = "auto",
+    gpu_batch_size: int = 64,
 ) -> dict[str, Any]:
     """
     Train & evaluate S3 on the IDENTICAL delayed timing support domain (max_active(dt) > 1.5 ns & < tmax)
@@ -2583,9 +2672,22 @@ def run_s3_nested_cv_evaluation(
     outer_fold_of_idx = np.full(len(y_s3), -1, dtype=np.int32)
     parent_to_outer_fold: dict[int, int] = {}
     feat_imps = np.zeros(len(S3_FEATURES), dtype=np.float64)
+    tbl_gpu_mod = None
+    if use_gpu_likelihood:
+        try:
+            import timing_bkg_likelihood_gpu as tbl_gpu_mod  # type: ignore
+        except ImportError:
+            print(
+                "[S3] WARNING: --gpu-likelihood requested but timing_bkg_likelihood_gpu/torch unavailable; "
+                "using CPU timing_bkg_likelihood.",
+                file=sys.stderr,
+                flush=True,
+            )
+            tbl_gpu_mod = None
+
     s3_scan_pool = (
         multiprocessing.get_context("forkserver").Pool(processes=max(1, min(int(n_threads), len(thr_grid))))
-        if int(n_threads) > 1 and len(thr_grid) >= 8
+        if (tbl_gpu_mod is None) and int(n_threads) > 1 and len(thr_grid) >= 8
         else None
     )
 
@@ -2652,7 +2754,39 @@ def run_s3_nested_cv_evaluation(
                 "n_prompt_leak": n_prompt_leak,
                 "kw": kw,
             })
-        if s3_scan_pool is not None:
+        if tbl_gpu_mod is not None:
+            jb_list = tbl_gpu_mod.evaluate_wp_batch_from_counts(
+                [it["kw"] for it in scan_items],
+                device=gpu_likelihood_device,
+                batch_size=gpu_batch_size,
+                run_zero_genie=True,
+            )
+            rows = []
+            for it, jb_res in zip(scan_items, jb_list):
+                s_pass = it["s_pass"]
+                b_over_srec = (jb_res["B_tot_central"] / s_pass * 100.0) if s_pass > 0 else 999.0
+                rows.append({
+                    "threshold": round(float(it["thr"]), 6),
+                    "S_rec_336fb": round(s_pass, 3),
+                    "B_CR_data_weighted": round(it["n_2h"] + it["n_1h"], 3),
+                    "B_SR_proj": round(jb_res["B_tot_central"], 4),
+                    "B_SR_err": round(jb_res["B_tot_err_sym"], 4),
+                    "B_tot_err_sym": round(jb_res["B_tot_err_sym"], 4),
+                    "B_tot_central": round(jb_res["B_tot_central"], 4),
+                    "B_tot_UL90": round(jb_res["B_tot_UL90"], 4),
+                    "B_tot_UL95": round(jb_res["B_tot_UL95"], 4),
+                    "B_tot_zero_genie_UL90": round(jb_res["B_tot_zero_genie_UL90"], 4),
+                    "dominant_ul90_component": jb_res["dominant_ul90_component"],
+                    "n_prompt_leak": it["n_prompt_leak"],
+                    "B_over_Srec_pct": round(b_over_srec, 4),
+                    "B1_central": float(jb_res.get("B1_central", 0.0)),
+                    "B2_central": float(jb_res.get("B2_central", 0.0)),
+                    "B3_2hit_central": float(jb_res.get("B3_2hit_central", 0.0)),
+                    "B3_1hit_central": float(jb_res.get("B3_1hit_central", 0.0)),
+                    "B4_central": float(jb_res.get("B4_central", 0.0)),
+                    "B5_central": float(jb_res.get("B5_central", 0.0)),
+                })
+        elif s3_scan_pool is not None:
             rows = s3_scan_pool.map(_t5_eval_s3_thr_worker, scan_items, chunksize=3)
         else:
             rows = [_t5_eval_s3_thr_worker(it) for it in scan_items]
@@ -2680,6 +2814,7 @@ def run_s3_nested_cv_evaluation(
             bst_in, _, _, p_in, _ = _fit_s3_gbdt_and_lr(
                 X_s3[gi_tr], y_s3[gi_tr], w_s3_true[gi_tr], X_s3[gi_va],
                 n_threads=n_threads, seed=20261200 + fold * 10 + in_f, num_boost_round=num_boost_round,
+                device=device,
             )
             inner_oof[in_va] = p_in
             inner_boosters.append(bst_in)
@@ -2761,6 +2896,7 @@ def run_s3_nested_cv_evaluation(
         bst_k, _, _, p_gbdt_te, p_lr_te = _fit_s3_gbdt_and_lr(
             X_s3[tr_val_idx], y_s3[tr_val_idx], w_s3_true[tr_val_idx], X_s3[test_idx],
             n_threads=n_threads, seed=20261119 + fold, num_boost_round=num_boost_round,
+            device=device,
         )
         oof_gbdt[test_idx] = p_gbdt_te
         oof_lr[test_idx] = p_lr_te
@@ -3745,8 +3881,37 @@ def main() -> None:
     parser.add_argument("--eos-base", default=EOS_BASE)
     parser.add_argument("--out-dir", default=str(OUT_DIR))
     parser.add_argument("--ul90-budget", type=float, default=0.50)
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
+                        help="XGBoost / GPU likelihood compute device (auto detects CUDA, falls back cleanly to CPU).")
+    parser.add_argument("--gpu-likelihood", action="store_true",
+                        help="Delegate heavy WP grid and S3 threshold profile-likelihood sweeps to timing_bkg_likelihood_gpu.py.")
+    parser.add_argument("--gpu-batch-size", type=int, default=64,
+                        help="Chunk size for timing_bkg_likelihood_gpu.py (default: 64, VRAM < 1.5 GB).")
     args = parser.parse_args()
     EOS_BASE = args.eos_base
+
+    use_gpu_likelihood = False
+    tbl_gpu_mod = None
+    if args.gpu_likelihood:
+        try:
+            import timing_bkg_likelihood_gpu as tbl_gpu_mod  # type: ignore
+            use_gpu_likelihood = True
+        except ImportError as exc:
+            print(
+                f"[Device] WARNING: --gpu-likelihood requested but timing_bkg_likelihood_gpu unavailable ({exc}); "
+                "falling back to CPU timing_bkg_likelihood.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    # Defer torch/CUDA probing until AFTER Task 5.1's POSIX fork pool unless --gpu-likelihood is active
+    # (when use_gpu_likelihood is True, Task 5.1 runs batched on GPU and never calls POSIX fork()).
+    device_resolved = False
+    if use_gpu_likelihood:
+        xgb_device, torch_device = resolve_compute_device(args.device, probe_xgb_cuda=True)
+        device_resolved = True
+    else:
+        xgb_device, torch_device = "cpu", "cpu"
 
     t_start = time.perf_counter()
     out_dir = Path(args.out_dir)
@@ -3754,6 +3919,12 @@ def main() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text())
 
     print("=== Stage T5 (Post-Audit) Zero-Muon-Bkg Optimization, Systematics & ML Coupling ===", flush=True)
+    print(
+        f"[Device] requested={args.device}, xgb_device={xgb_device}, torch_device={torch_device}, "
+        f"gpu_likelihood={use_gpu_likelihood} (batch_size={args.gpu_batch_size}, "
+        f"deferred_post_fork={not device_resolved})",
+        flush=True,
+    )
     data_agg, fluka_agg, genie_agg, load_s = load_all_t5_shards(args.workers)
     mc = genie_agg["events"]
     dev = data_agg["events"]
@@ -3896,10 +4067,7 @@ def main() -> None:
                                 "t2_floor": 1.5, "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
                             })
 
-    def _eval_one_candidate(wp: dict[str, Any]) -> dict[str, Any]:
-        sig_m = _quick_signal_and_matched_g4(wp)
-        bkg_m = bkg_eng.evaluate(wp, strict_edges=True)
-        s_tot = sig_m["S_tot_336fb"]
+    def _pack_candidate_row(wp: dict[str, Any], sig_m: dict[str, float], bkg_m: dict[str, Any]) -> dict[str, Any]:
         s_rec = sig_m["S_rec_336fb"]
         b_c = bkg_m["B_tot_central"]
         b_ul90 = bkg_m["B_tot_UL90"]
@@ -3929,8 +4097,26 @@ def main() -> None:
             "B_UL90_over_Srec_pct": round(b_ul90_over_srec, 3),
         }
 
+    def _eval_one_candidate(wp: dict[str, Any]) -> dict[str, Any]:
+        sig_m = _quick_signal_and_matched_g4(wp)
+        bkg_m = bkg_eng.evaluate(wp, strict_edges=True)
+        return _pack_candidate_row(wp, sig_m, bkg_m)
+
     t_51_0 = time.perf_counter()
-    if args.workers > 1 and len(candidates) > 1:
+    if use_gpu_likelihood and tbl_gpu_mod is not None:
+        sig_list = [_quick_signal_and_matched_g4(wp) for wp in candidates]
+        kw_meta_list = [bkg_eng.build_wp_counts_kwargs(wp, strict_edges=True, run_zero_genie=True) for wp in candidates]
+        raw_bkg_list = tbl_gpu_mod.evaluate_wp_batch_from_counts(
+            [km[0] for km in kw_meta_list],
+            device=torch_device,
+            batch_size=args.gpu_batch_size,
+            run_zero_genie=True,
+        )
+        grid_rows = [
+            _pack_candidate_row(wp, sig_m, bkg_eng.finalize_eval_result(res, meta))
+            for wp, sig_m, res, (_, meta) in zip(candidates, sig_list, raw_bkg_list, kw_meta_list)
+        ]
+    elif args.workers > 1 and len(candidates) > 1:
         _T5_FORK_CTX["eval_one_candidate"] = _eval_one_candidate
         try:
             with multiprocessing.get_context("fork").Pool(processes=max(1, min(args.workers, len(candidates)))) as pool:
@@ -3940,8 +4126,14 @@ def main() -> None:
     else:
         grid_rows = [_eval_one_candidate(wp) for wp in candidates]
 
+    # Now that Task 5.1's POSIX fork pool has exited, safely resolve XGBoost/CUDA device ONCE
+    if not device_resolved:
+        xgb_device, torch_device = resolve_compute_device(args.device, probe_xgb_cuda=True)
+        device_resolved = True
+        print(f"[Device] Post-fork resolved: xgb_device={xgb_device}, torch_device={torch_device}", flush=True)
+
     write_tsv(out_dir / "s0_s1_s2_grid_scan.tsv", grid_rows)
-    print(f"[Task 5.1] Evaluated {len(grid_rows)} candidate working points in {time.perf_counter() - t_51_0:.2f}s (workers={args.workers}).", flush=True)
+    print(f"[Task 5.1] Evaluated {len(grid_rows)} candidate working points in {time.perf_counter() - t_51_0:.2f}s (workers={args.workers}, gpu_likelihood={use_gpu_likelihood}).", flush=True)
 
     # Gate strictly on B_tot_UL90 via select_zero_muon_frontier (NEVER clipped B_tot point estimate!)
     s1_pool = [r for r in grid_rows if r["strategy"] == "S1" and r["drop_2526_2hit"] == 0]
@@ -3996,6 +4188,10 @@ def main() -> None:
         t_sr_cr_tot=t_sr_cr_tot, t_sr_cr_rel_err=t_sr_cr_rel_err,
         edge_vn_tot=bkg_eng.edge_vn_tot, n_outer=5, n_inner=4, n_threads=args.workers,
         num_boost_round=250, wmax=16.0, tmax=18.0, q2hit_max=180.0, ul90_budget=args.ul90_budget,
+        device=xgb_device,
+        use_gpu_likelihood=use_gpu_likelihood,
+        gpu_likelihood_device=torch_device,
+        gpu_batch_size=args.gpu_batch_size,
         b1_b5_base_kwargs={
             "n_sr_1hit_prompt_0": bkg_eng.sr_1hit0_tot,
             "n_sr_1hit_prompt_1": bkg_eng.sr_1hit1_tot,
@@ -4613,7 +4809,7 @@ def main() -> None:
         "objective": "reg:squarederror",
         "max_depth": 5, "eta": 0.04, "subsample": 0.8,
         "colsample_bytree": 1.0, "min_child_weight": 20, "reg_lambda": 10,
-        "tree_method": "hist", "device": "cpu", "nthread": args.workers,
+        "tree_method": "hist", "device": xgb_device, "nthread": args.workers,
     }
 
     def _fit_predict_f7(X_mat: np.ndarray, f_names: list[str], train_mask: np.ndarray, cal_mask: np.ndarray) -> tuple[np.ndarray, float, list[xgb.Booster], float, float]:
@@ -4797,6 +4993,10 @@ def main() -> None:
     summary = {
         "stage": "T5_post_audit",
         "using_external_timing_bkg_likelihood": USING_EXTERNAL_BKG_LIKELIHOOD,
+        "device_requested": args.device,
+        "xgb_device": xgb_device,
+        "torch_device": torch_device,
+        "using_gpu_likelihood": use_gpu_likelihood,
         "load_wall_s": round(load_s, 3),
         "total_wall_s": round(time.perf_counter() - t_start, 3),
         "n_data_runs_active": n_data_runs_active,

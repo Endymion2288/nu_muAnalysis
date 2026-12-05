@@ -121,12 +121,12 @@ inline bool isGoodChargeStatusUnified(int st, bool allowOverflow = true) noexcep
 }
 
 template <typename Slot>
-inline void setOptionalRawStatus(Slot& slot, int st, bool isPs23 = false) noexcept {
+inline void setOptionalRawStatus(Slot& slot, int st) noexcept {
     if constexpr (HasRawStatusField<Slot>::value) {
         slot.rawStatus = st;
     }
     if constexpr (HasDigitizer2Field<Slot>::value) {
-        slot.isDigitizer2 = isPs23 || ((st >= 0) && ((static_cast<uint32_t>(st) & 512u) != 0u));
+        slot.isDigitizer2 = slot.present && (st >= 0) && ((static_cast<uint32_t>(st) & 512u) != 0u);
     }
 }
 
@@ -362,7 +362,8 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
     const DownT& down,
     double leadYTrig,
     const RawInputArray& raw,
-    uint32_t allowedMask) {
+    uint32_t allowedMask,
+    const TimingCalib::TimingCovarianceModel& cov = TimingCalib::TimingCovarianceModel::defaultGls()) {
     DownstreamDiagnostics d;
     if constexpr (HasNStationsUsedField<DownT>::value &&
                   HasPassesDownstreamGuardFn<Cal>::value &&
@@ -378,8 +379,7 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
         d.split_station_dt = down.splitValid ? static_cast<float>(down.splitDiffNs) : kNaNF;
         d.split_station_pull = down.splitValid ? static_cast<float>(down.splitPull) : kNaNF;
         d.passes_station_guard = Cal::passesDownstreamRefGuard(down, &evt) ? 1 : 0;
-        d.unwrap_anomaly = (evt.unwrapInterStationAnomaly || evt.hasSuspect16NsShift ||
-                            evt.dig2ShiftAnomaly || evt.anchorBcidPhaseAnomaly) ? 1 : 0;
+        d.unwrap_anomaly = (down.postTrimUnwrapAnomaly || down.postTrimSuspect16Ns) ? 1 : 0;
     } else {
         auto solveSimple = [&](uint32_t mask, double& tOut, double& sigOut, int& nOut) -> bool {
             double wsum = 0.0, wt = 0.0;
@@ -437,7 +437,7 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
         }
 
         const auto untrim = TimingCalibrator::fitDownstreamReferenceMode(
-            evt, DownstreamMode::TimingGeom, leadYTrig, &raw, allowedMask, 0u);
+            evt, DownstreamMode::TimingGeom, leadYTrig, &raw, allowedMask, 0u, cov);
         d.t0_down_untrimmed = untrim.valid ? static_cast<float>(untrim.t0Ns) : kNaNF;
         d.chi2_down_untrimmed = untrim.valid ? static_cast<float>(untrim.chi2) : kNaNF;
         d.n_down_trimmed = (down.valid && untrim.valid) ? std::max(0, untrim.nUsed - down.nUsed) : 0;
@@ -455,13 +455,13 @@ inline DownstreamDiagnostics computeDownstreamDiagnostics(
 
         bool unwrapAnom = false;
         if (evt.anchorChannel >= 0 && evt.anchorChannel < kNumChannels &&
-            std::abs(evt.channels[evt.anchorChannel].t1Ns) > 6.25) {
+            std::abs(evt.channels[evt.anchorChannel].t1Ns) > TimingCalib::kQuarterClockPeriodNs) {
             unwrapAnom = true;
         }
         for (int c = 2; c < kNumChannels; ++c) {
             if (evt.channels[c].unwrapFailed) unwrapAnom = true;
             if (down.valid && evt.channels[c].valid &&
-                std::abs(evt.channels[c].tCalNs - down.t0Ns) > 6.25) {
+                std::abs(evt.channels[c].tCalNs - down.t0Ns) > TimingCalib::kQuarterClockPeriodNs) {
                 unwrapAnom = true;
             }
         }
@@ -2054,8 +2054,7 @@ int main(int argc, char* argv[]) {
 
         auto fillSlot = [](TimingCalib::RawChannelInput& slotIn,
                            bool present, int planeIdx, const ScannerTrackData& tk,
-                           Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w,
-                           bool isPs23 = false) {
+                           Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t w) {
             slotIn.present = present;
             slotIn.goodStatus = present && isGoodTimingStatusUnified(st);
             slotIn.bcidTime = bcid;
@@ -2066,7 +2065,7 @@ int main(int argc, char* argv[]) {
             slotIn.xMm = tk.x[planeIdx];
             slotIn.yMm = tk.y[planeIdx];
             slotIn.validPos = tk.validPos[planeIdx];
-            setOptionalRawStatus(slotIn, st, isPs23);
+            setOptionalRawStatus(slotIn, st);
         };
 
         df = df.Define("_raw_a",
@@ -2114,8 +2113,8 @@ int main(int argc, char* argv[]) {
                             Int_t m0_st, Float_t m0_b, Float_t m0_t, Float_t m0_l, Float_t m0_q, Float_t m0_w,
                             Int_t m1_st, Float_t m1_b, Float_t m1_t, Float_t m1_l, Float_t m1_q, Float_t m1_w) -> RawInputArray {
                 RawInputArray arr = prev;
-                fillSlot(arr[10], sig.hasPreshower23, 4, tk, p2_st, p2_b, p2_t, p2_l, p2_q, p2_w, true);
-                fillSlot(arr[11], sig.hasPreshower23, 5, tk, p3_st, p3_b, p3_t, p3_l, p3_q, p3_w, true);
+                fillSlot(arr[10], sig.hasPreshower23, 4, tk, p2_st, p2_b, p2_t, p2_l, p2_q, p2_w);
+                fillSlot(arr[11], sig.hasPreshower23, 5, tk, p3_st, p3_b, p3_t, p3_l, p3_q, p3_w);
                 fillSlot(arr[12], sig.hasMuon,        6, tk, m0_st, m0_b, m0_t, m0_l, m0_q, m0_w);
                 fillSlot(arr[13], sig.hasMuon,        7, tk, m1_st, m1_b, m1_t, m1_l, m1_q, m1_w);
                 return arr;
@@ -2127,42 +2126,43 @@ int main(int argc, char* argv[]) {
              "Muon1_status",      "Muon1_bcidtime",      "Muon1_triggertime",      "Muon1_localtime",      "Muon1_raw_charge",      "Muon1_width"});
 
         df = df.Define("_raw",
-            [isMC](const RawInputArray& prev, const ScannerTrackData& tk,
-                   Int_t t0_st, Float_t t0_b, Float_t t0_t, Float_t t0_l, Float_t t0_q, Float_t t0_w,
-                   Int_t t1_st, Float_t t1_b, Float_t t1_t, Float_t t1_l, Float_t t1_q, Float_t t1_w,
-                   Int_t t2_st, Float_t t2_b, Float_t t2_t, Float_t t2_l, Float_t t2_q, Float_t t2_w,
-                   Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
+            [isMC, calib](Int_t run, const RawInputArray& prev, const ScannerTrackData& tk,
+                          Int_t t0_st, Float_t t0_b, Float_t t0_t, Float_t t0_l, Float_t t0_q, Float_t t0_w,
+                          Int_t t1_st, Float_t t1_b, Float_t t1_t, Float_t t1_l, Float_t t1_q, Float_t t1_w,
+                          Int_t t2_st, Float_t t2_b, Float_t t2_t, Float_t t2_l, Float_t t2_q, Float_t t2_w,
+                          Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
                 RawInputArray arr = prev;
-                const bool g0 = isGoodTimingStatusUnified(t0_st);
-                const bool g1 = isGoodTimingStatusUnified(t1_st);
-                const bool g2 = isGoodTimingStatusUnified(t2_st);
-                const bool g3 = isGoodTimingStatusUnified(t3_st);
                 if (!isMC) {
-                    arr[6] = TimingCalibrator::combineTimingPair(
-                        g0, t0_b, t0_t, t0_l, t0_q, t0_w,
-                        g1, t1_b, t1_t, t1_l, t1_q, t1_w,
-                        tk.x[3], tk.y[3], tk.validPos[3]);
-                    arr[7] = TimingCalibrator::combineTimingPair(
-                        g2, t2_b, t2_t, t2_l, t2_q, t2_w,
-                        g3, t3_b, t3_t, t3_l, t3_q, t3_w,
-                        tk.x[3], tk.y[3], tk.validPos[3]);
+                    const TimingCalib::TimingPairCalib* pair01 = nullptr;
+                    const TimingCalib::TimingPairCalib* pair23 = nullptr;
+                    if (calib) {
+                        const std::string per = canonicalPeriodForDataRun(run);
+                        pair01 = calib->getDataTimingPairCalib(per, 0);
+                        pair23 = calib->getDataTimingPairCalib(per, 1);
+                    }
+                    arr[6] = TimingCalibrator::combineTimingPairWithStatus(
+                        t0_st, t0_b, t0_t, t0_l, t0_q, t0_w,
+                        t1_st, t1_b, t1_t, t1_l, t1_q, t1_w,
+                        tk.x[3], tk.y[3], tk.validPos[3], pair01);
+                    arr[7] = TimingCalibrator::combineTimingPairWithStatus(
+                        t2_st, t2_b, t2_t, t2_l, t2_q, t2_w,
+                        t3_st, t3_b, t3_t, t3_l, t3_q, t3_w,
+                        tk.x[3], tk.y[3], tk.validPos[3], pair23);
                 } else {
-                    arr[6] = TimingCalibrator::combineTimingPairMC(
-                        g0, t0_l, t0_q, t0_w,
-                        g1, t1_l, t1_q, t1_w,
-                        tk.x[3], tk.y[3], tk.validPos[3]);
-                    arr[7] = TimingCalibrator::combineTimingPairMC(
-                        g2, t2_l, t2_q, t2_w,
-                        g3, t3_l, t3_q, t3_w,
-                        tk.x[3], tk.y[3], tk.validPos[3]);
+                    const TimingCalib::TimingPairCalib* pair01 = calib ? calib->getMcTimingPairCalib(run, 0) : nullptr;
+                    const TimingCalib::TimingPairCalib* pair23 = calib ? calib->getMcTimingPairCalib(run, 1) : nullptr;
+                    arr[6] = TimingCalibrator::combineTimingPairMCWithStatus(
+                        t0_st, t0_l, t0_q, t0_w,
+                        t1_st, t1_l, t1_q, t1_w,
+                        tk.x[3], tk.y[3], tk.validPos[3], pair01);
+                    arr[7] = TimingCalibrator::combineTimingPairMCWithStatus(
+                        t2_st, t2_l, t2_q, t2_w,
+                        t3_st, t3_l, t3_q, t3_w,
+                        tk.x[3], tk.y[3], tk.validPos[3], pair23);
                 }
-                const int st01 = !g0 ? t0_st : (!g1 ? t1_st : (((t0_st >= 0 && (t0_st & 512) != 0) || (t1_st >= 0 && (t1_st & 512) != 0)) ? 512 : 0));
-                const int st23 = !g2 ? t2_st : (!g3 ? t3_st : (((t2_st >= 0 && (t2_st & 512) != 0) || (t3_st >= 0 && (t3_st & 512) != 0)) ? 512 : 0));
-                setOptionalRawStatus(arr[6], st01, false);
-                setOptionalRawStatus(arr[7], st23, false);
                 return arr;
             },
-            {"_raw_c", "_tk",
+            {"run", "_raw_c", "_tk",
              "Timing0_status", "Timing0_bcidtime", "Timing0_triggertime", "Timing0_localtime", "Timing0_raw_charge", "Timing0_width",
              "Timing1_status", "Timing1_bcidtime", "Timing1_triggertime", "Timing1_localtime", "Timing1_raw_charge", "Timing1_width",
              "Timing2_status", "Timing2_bcidtime", "Timing2_triggertime", "Timing2_localtime", "Timing2_raw_charge", "Timing2_width",
@@ -2384,11 +2384,16 @@ int main(int argc, char* argv[]) {
                     : (hasRunOffsets
                         ? calib->calibrateDataEvent(run, raw, calib->hasTofMaps(), true)
                         : TimingCalib::EventTimingOutput{});
+                const std::string covPer = !evt.resolvedTargetPeriod.empty()
+                    ? evt.resolvedTargetPeriod
+                    : (isMC ? TimingCalibrator::targetDataPeriodForMC(run, eventID)
+                            : canonicalPeriodForDataRun(run));
+                const auto covModel = calib->periodCovarianceModel(covPer);
                 const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
                 const auto downW = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownWithPS23, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownWithPS23, 0u, covModel);
                 const auto downN = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownNoPS23, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownNoPS23, 0u, covModel);
 
                 const bool c0V = evt.channels[iVN0].valid;
                 const bool c1V = evt.channels[iVN1].valid;
@@ -2469,8 +2474,8 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Downstream reference quality + station/unwrap guard + WP_Primary evaluator helper
-                const auto diagW = computeDownstreamDiagnostics(evt, downW, leadYTrig, raw, kMaskDownWithPS23);
-                const auto diagN = computeDownstreamDiagnostics(evt, downN, leadYTrig, raw, kMaskDownNoPS23);
+                const auto diagW = computeDownstreamDiagnostics(evt, downW, leadYTrig, raw, kMaskDownWithPS23, covModel);
+                const auto diagN = computeDownstreamDiagnostics(evt, downN, leadYTrig, raw, kMaskDownNoPS23, covModel);
                 auto evalDownOk = [](const TimingCalib::DownstreamRefResult& d, const DownstreamDiagnostics& dg) -> bool {
                     const double c2nd = d.valid ? (d.chi2 / static_cast<double>(std::max(1, d.ndof))) : kNaN;
                     return d.valid && d.nUsed >= 2 &&
@@ -2508,11 +2513,11 @@ int main(int argc, char* argv[]) {
                 const bool wpPrimNo = passWpPrimary(downOkN, dt0N, dt1N);
 
                 const auto downA = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u, covModel);
                 const auto downBn = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBNoPS23, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBNoPS23, 0u, covModel);
                 const auto downBw = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBWithPS23, 0u);
+                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBWithPS23, 0u, covModel);
                 const bool downAOk = downA.valid && downA.nUsed >= 1 && (downA.ndof <= 0 || (downA.chi2 / std::max(1, downA.ndof)) < 5.0);
                 const bool downBnOk = downBn.valid && downBn.nUsed >= 1 && (downBn.ndof <= 0 || (downBn.chi2 / std::max(1, downBn.ndof)) < 5.0);
                 const bool downBwOk = downBw.valid && downBw.nUsed >= 1 && (downBw.ndof <= 0 || (downBw.chi2 / std::max(1, downBw.ndof)) < 5.0);
@@ -2687,10 +2692,10 @@ int main(int argc, char* argv[]) {
 
                         const auto downLooTim01No = TimingCalibrator::fitDownstreamReferenceMode(
                             evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
-                            kMaskDownNoPS23, (1u << iTim01));
+                            kMaskDownNoPS23, (1u << iTim01), covModel);
                         const auto downLooTim01With = TimingCalibrator::fitDownstreamReferenceMode(
                             evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
-                            kMaskDownWithPS23, (1u << iTim01));
+                            kMaskDownWithPS23, (1u << iTim01), covModel);
                         const bool tim01V = evt.channels[iTim01].valid;
 
                         auto fillStratum = [&](int si) {
@@ -2802,13 +2807,13 @@ int main(int argc, char* argv[]) {
                             if (!isGoodTimingStatusUnified(st) || !std::isfinite(qr) || qr <= 10.0f) return kNaNF;
                             if (!std::isfinite(bc) || !std::isfinite(tr)) return kNaNF;
                             const double shift2 = ((st & 512) != 0) ? 16.0 : 0.0;
-                            const double t1Gm = TimingCalibrator::wrap25(static_cast<double>(bc) + shift2);
+                            const double t1Gm = TimingCalibrator::wrapLhcClock(static_cast<double>(bc) + shift2);
                             const double dTrig = (static_cast<double>(tr) + shift2) - tTrigRawAnc;
-                            const double dMod25 = TimingCalibrator::wrap25(t1Gm - t1Anc);
-                            const long long nShift = std::llround((dTrig - dMod25) / 25.0);
-                            const double rUnw = std::abs(dTrig - (dMod25 + 25.0 * static_cast<double>(nShift)));
-                            if (rUnw > 6.0) return kNaNF;
-                            const double t2Gm = t1Anc + dMod25 + 25.0 * static_cast<double>(nShift);
+                            const double dMod = TimingCalibrator::wrapLhcClock(t1Gm - t1Anc);
+                            const long long nShift = std::llround((dTrig - dMod) / TimingCalib::kLhcClockPeriodNs);
+                            const double rUnw = std::abs(dTrig - (dMod + TimingCalib::kLhcClockPeriodNs * static_cast<double>(nShift)));
+                            if (rUnw > TimingCalib::kQuarterClockPeriodNs) return kNaNF;
+                            const double t2Gm = t1Anc + dMod + TimingCalib::kLhcClockPeriodNs * static_cast<double>(nShift);
                             return static_cast<float>(t2Gm - downW.t0Ns);
                         };
                         gm0DtDown = computeGmDt(gm.status0, gm.bcid0, gm.trig0, gm.qRaw0);

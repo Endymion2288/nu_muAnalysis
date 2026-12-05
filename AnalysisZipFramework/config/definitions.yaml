@@ -114,10 +114,12 @@ Definitions:
   Lead_Track_Y_atTrig:
     expression: "SafeAt(Track_Y_atTrig, LeadTrack_Idx)"
 
+  # Aligned with TimingBlindingGuard.h at Y_Trig == +/-20.0 and fail-closed on NaN/Inf
   hitsTiming:     # timing station hit consistent with the lead track's y position at the trigger station
-    expression: "((Lead_Track_Y_atTrig > 20 && Timing_charge_top > 20) ||
-                  (Lead_Track_Y_atTrig < -20 && Timing_charge_bottom > 20) ||
-                  (fabs(Lead_Track_Y_atTrig) < 20 && Timing_charge_total > 20))"
+    expression: "(std::isfinite(Lead_Track_Y_atTrig) &&
+                  ((Lead_Track_Y_atTrig > 20.0 && std::isfinite(Timing_charge_top) && Timing_charge_top > 20.0) ||
+                   (Lead_Track_Y_atTrig < -20.0 && std::isfinite(Timing_charge_bottom) && Timing_charge_bottom > 20.0) ||
+                   (fabs(Lead_Track_Y_atTrig) <= 20.0 && std::isfinite(Timing_charge_top) && std::isfinite(Timing_charge_bottom) && Timing_charge_total > 20.0)))"
 
   Track_rVetoStation1:
     expression: "Radius(SafeAt(Track_X_atVetoStation1, LeadTrack_Idx), SafeAt(Track_Y_atVetoStation1, LeadTrack_Idx))"

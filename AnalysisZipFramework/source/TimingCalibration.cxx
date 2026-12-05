@@ -352,6 +352,203 @@ PeriodCommonModeModel defaultPeriodCommonMode(const std::string& period) {
     return PeriodCommonModeModel{-0.1620, 0.3152, 0.0};
 }
 
+double wrapPositiveLhcClock(double tNs) {
+    double w = std::fmod(tNs, kLhcClockPeriodNs);
+    if (w < 0.0) w += kLhcClockPeriodNs;
+    if (w >= kLhcClockPeriodNs) w -= kLhcClockPeriodNs;
+    return w;
+}
+
+double jsonNumberOr(const json& obj, const char* key, double fallback) {
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return fallback;
+    const double val = it->get<double>();
+    return std::isfinite(val) ? val : fallback;
+}
+
+bool jsonBoolOr(const json& obj, const char* key, bool fallback) {
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_boolean()) return fallback;
+    return it->get<bool>();
+}
+
+TimingCovarianceModel parseCovarianceModelJson(const json& cmObj) {
+    TimingCovarianceModel cov = TimingCovarianceModel::defaultGls();
+    cov.rhoSamePlate = std::clamp(jsonNumberOr(cmObj, "rho_same_plate", cov.rhoSamePlate), 0.0, 0.98);
+    cov.rhoSameStation = std::clamp(jsonNumberOr(cmObj, "rho_same_station", cov.rhoSameStation), 0.0, 0.95);
+    cov.sigmaSharedBoardNs = std::max(0.0, jsonNumberOr(cmObj, "sigma_shared_board_ns", cov.sigmaSharedBoardNs));
+    cov.sigmaTrackExtrapNs = std::max(0.0, jsonNumberOr(cmObj, "sigma_track_extrap_ns", cov.sigmaTrackExtrapNs));
+    cov.trackCorrLengthM = std::max(0.05, jsonNumberOr(cmObj, "track_corr_length_m", cov.trackCorrLengthM));
+    cov.sigmaGlobalCommonNs = std::max(0.0, jsonNumberOr(cmObj, "sigma_global_common_ns", 0.0));
+    return cov;
+}
+
+void parseTimingPairCalibJson(const json& parentObj, std::array<TimingPairCalib, 2>& outPairs) {
+    if (!parentObj.contains("timing_pair_calib") || !parentObj.at("timing_pair_calib").is_object()) {
+        return;
+    }
+    const json& tpNode = parentObj.at("timing_pair_calib");
+    const std::array<const char*, 2> pairNames = {{"Timing01", "Timing23"}};
+    for (int idx = 0; idx < 2; ++idx) {
+        if (!tpNode.contains(pairNames[idx]) || !tpNode.at(pairNames[idx]).is_object()) continue;
+        const json& pObj = tpNode.at(pairNames[idx]);
+        TimingPairCalib tc;
+        const auto itRef = pObj.find("dt_ref_ns");
+        const bool refIsNull = (itRef != pObj.end() && itRef->is_null());
+        const bool hasFiniteRef = (itRef != pObj.end() && itRef->is_number() && std::isfinite(itRef->get<double>()));
+        const auto itSlope = pObj.find("slope_lr_ns_per_mm");
+        const bool slopeIsNull = (itSlope != pObj.end() && itSlope->is_null());
+        tc.valid = jsonBoolOr(pObj, "valid", hasFiniteRef);
+        if (refIsNull || slopeIsNull) {
+            tc.valid = false;
+        }
+        tc.dtRefNs = jsonNumberOr(pObj, "dt_ref_ns", 0.0);
+        tc.slopeLRNsPerMm = jsonNumberOr(pObj, "slope_lr_ns_per_mm", 0.0);
+        tc.maxAbsResidNs = jsonNumberOr(pObj, "max_abs_resid_ns", 3.5);
+        tc.enableSinglePmtRescue = jsonBoolOr(pObj, "enable_single_pmt_rescue", true);
+        if (!std::isfinite(tc.dtRefNs) || !std::isfinite(tc.slopeLRNsPerMm) ||
+            !std::isfinite(tc.maxAbsResidNs) || tc.maxAbsResidNs <= 0.0) {
+            tc.valid = false;
+        }
+        outPairs[static_cast<std::size_t>(idx)] = tc;
+    }
+}
+
+double circleHalfStripPrimitive(double u, double r) {
+    const double r2 = r * r;
+    const double arg = std::clamp(u / r, -1.0, 1.0);
+    return 0.5 * (u * std::sqrt(std::max(0.0, r2 - u * u)) + r2 * std::asin(arg));
+}
+
+double circleCapIntegral(double u0, double u1, double h, double r) {
+    if (!(r > 0.0) || !(h > 0.0)) return 0.0;
+    const double p = std::max(u0, -r);
+    const double q = std::min(u1, r);
+    if (!(p < q)) return 0.0;
+    if (h >= r) {
+        return circleHalfStripPrimitive(q, r) - circleHalfStripPrimitive(p, r);
+    }
+    const double c = std::sqrt(std::max(0.0, r * r - h * h));
+    double area = 0.0;
+    const double qLeft = std::min(q, -c);
+    if (p < qLeft) {
+        area += circleHalfStripPrimitive(qLeft, r) - circleHalfStripPrimitive(p, r);
+    }
+    const double pMid = std::max(p, -c);
+    const double qMid = std::min(q, c);
+    if (pMid < qMid) {
+        area += h * (qMid - pMid);
+    }
+    const double pRight = std::max(p, c);
+    if (pRight < q) {
+        area += circleHalfStripPrimitive(q, r) - circleHalfStripPrimitive(pRight, r);
+    }
+    return area;
+}
+
+double circleRectIntersectionArea(double u0, double u1, double v0, double v1, double r) {
+    if (!(r > 0.0) || !(u0 < u1) || !(v0 < v1)) return 0.0;
+    double total = 0.0;
+    // Upper half-plane (v >= 0)
+    if (v1 > 0.0) {
+        const double a = std::max(0.0, v0);
+        const double b = v1;
+        if (b > a) {
+            total += std::max(0.0, circleCapIntegral(u0, u1, b, r) - circleCapIntegral(u0, u1, a, r));
+        }
+    }
+    // Lower half-plane (v <= 0), reflected to [-v1, -v0] >= 0
+    if (v0 < 0.0) {
+        const double a = std::max(0.0, -v1);
+        const double b = -v0;
+        if (b > a) {
+            total += std::max(0.0, circleCapIntegral(u0, u1, b, r) - circleCapIntegral(u0, u1, a, r));
+        }
+    }
+    return std::max(0.0, total);
+}
+
+struct PostTrimUnwrapFlags {
+    bool coherentBoard16Ns{false};
+    bool survAnom{false};
+    bool surv16{false};
+    double survTrigSpreadNs{0.0};
+    bool postTrimSuspect16Ns{false};
+    bool postTrimUnwrapAnomaly{false};
+    bool postTrimUnwrapAnomalyPhaseFree{false};
+};
+
+PostTrimUnwrapFlags computePostTrimUnwrapFlags(const EventTimingOutput& evt, uint32_t usedMask) {
+    PostTrimUnwrapFlags flags;
+    int nDig1Pos16 = 0;
+    int nDig1Neg16 = 0;
+    int nDig2Pos16 = 0;
+    int nDig2Neg16 = 0;
+    for (int c = 2; c < kNumChannels; ++c) {
+        const auto& cr = evt.channels[c];
+        if (!cr.valid || !cr.near16NsShift) continue;
+        const bool pos = (cr.dTrigAnchorNs >= 0.0);
+        if (cr.isDigitizer2) {
+            if (pos) ++nDig2Pos16;
+            else     ++nDig2Neg16;
+        } else {
+            if (pos) ++nDig1Pos16;
+            else     ++nDig1Neg16;
+        }
+    }
+    flags.coherentBoard16Ns =
+        (nDig1Pos16 >= 2 || nDig1Neg16 >= 2 || nDig2Pos16 >= 2 || nDig2Neg16 >= 2);
+
+    const auto& meta = TimingCalibrator::channelMetadata();
+    double minStTrig = std::numeric_limits<double>::infinity();
+    double maxStTrig = -std::numeric_limits<double>::infinity();
+    int nSurvStationsWithTrig = 0;
+
+    for (int s = 1; s < kNumStations; ++s) {
+        std::vector<double> stTrigs;
+        for (int c = 2; c < kNumChannels; ++c) {
+            if ((usedMask & (1u << c)) == 0u) continue;
+            if (static_cast<int>(meta[c].station) != s) continue;
+            const auto& cr = evt.channels[c];
+            if (!cr.valid) continue;
+            if (cr.stationUnwrapAnomaly) flags.survAnom = true;
+            if (cr.near16NsShift) flags.surv16 = true;
+            if (std::isfinite(cr.dTrigAnchorNs)) {
+                stTrigs.push_back(cr.dTrigAnchorNs);
+            }
+        }
+        if (!stTrigs.empty()) {
+            const double med = computeMedian(stTrigs);
+            minStTrig = std::min(minStTrig, med);
+            maxStTrig = std::max(maxStTrig, med);
+            ++nSurvStationsWithTrig;
+        }
+    }
+    for (int c = 0; c < 2; ++c) {
+        if ((usedMask & (1u << c)) == 0u) continue;
+        const auto& cr = evt.channels[c];
+        if (!cr.valid) continue;
+        if (cr.stationUnwrapAnomaly) flags.survAnom = true;
+        if (cr.near16NsShift) flags.surv16 = true;
+    }
+
+    if (nSurvStationsWithTrig >= 2 && std::isfinite(minStTrig) && std::isfinite(maxStTrig)) {
+        flags.survTrigSpreadNs = maxStTrig - minStTrig;
+    }
+
+    const bool phaseFreeUnwrap =
+        evt.dig2ShiftAnomaly || flags.coherentBoard16Ns ||
+        flags.survAnom || flags.surv16 ||
+        (flags.survTrigSpreadNs > kMaxAnchorStationMismatchNs);
+
+    flags.postTrimSuspect16Ns =
+        evt.anchorBcidPhaseAnomaly || evt.dig2ShiftAnomaly ||
+        flags.coherentBoard16Ns || flags.surv16;
+    flags.postTrimUnwrapAnomaly = evt.anchorBcidPhaseAnomaly || phaseFreeUnwrap;
+    flags.postTrimUnwrapAnomalyPhaseFree = phaseFreeUnwrap;
+    return flags;
+}
+
 } // namespace
 
 const std::array<ChannelMeta, kNumChannels>& TimingCalibrator::channelMetadata() {
@@ -540,8 +737,187 @@ std::string TimingCalibrator::targetDataPeriodForMC(int run, int64_t eventID) {
     return targetDataPeriodInfoForMC(run, eventID, McTargetEraPolicy::MatchedGeometryOnly).period;
 }
 
-double TimingCalibrator::wrap25(double dtNs) {
-    return dtNs - kBunchSpacingNs * std::round(dtNs / kBunchSpacingNs);
+double TimingCalibrator::wrapLhcClock(double dtNs) {
+    if (!std::isfinite(dtNs)) return kNaN;
+    return dtNs - kLhcClockPeriodNs * std::round(dtNs / kLhcClockPeriodNs);
+}
+
+RawChannelInput TimingCalibrator::combineTimingPairWithStatus(
+    int st0, double bcid0, double trig0, double loc0, double qRaw0, double width0,
+    int st1, double bcid1, double trig1, double loc1, double qRaw1, double width1,
+    double xMm, double yMm, bool validPos,
+    const TimingPairCalib* pairCal) {
+
+    RawChannelInput out;
+    out.xMm = xMm;
+    out.yMm = yMm;
+    out.validPos = validPos;
+
+    const bool g0 = isGoodTimingWaveformStatus(st0);
+    const bool g1 = isGoodTimingWaveformStatus(st1);
+    const bool d0 = isDigitizer2Status(st0);
+    const bool d1 = isDigitizer2Status(st1);
+
+    if (g0 && g1) {
+        if (d0 != d1) return out;
+        out.isDigitizer2 = d0;
+        out.rawStatus = d0 ? static_cast<int>(WaveformStatusBit::TimingShifted) : 0;
+        out.present = true;
+        if (!std::isfinite(bcid0) || !std::isfinite(bcid1) ||
+            !std::isfinite(trig0) || !std::isfinite(trig1) ||
+            !std::isfinite(qRaw0) || !std::isfinite(qRaw1)) {
+            return out;
+        }
+
+        const double deltaBA = wrapLhcClock(bcid1 - bcid0);
+        if (!std::isfinite(deltaBA)) return out;
+        if (pairCal != nullptr && pairCal->valid && validPos && std::isfinite(xMm)) {
+            const double rLR = wrapLhcClock(deltaBA - pairCal->dtRefNs - pairCal->slopeLRNsPerMm * xMm);
+            out.pairDiffResidNs = rLR;
+            if (!std::isfinite(rLR) || std::abs(rLR) > pairCal->maxAbsResidNs ||
+                std::abs(trig1 - trig0) > 10.0) {
+                return out;
+            }
+        } else {
+            if (std::abs(deltaBA) > 8.5 || std::abs(trig1 - trig0) > 10.0) {
+                return out;
+            }
+        }
+
+        out.goodStatus = true;
+        out.bcidTime = wrapPositiveLhcClock(bcid0 + 0.5 * deltaBA);
+        out.triggerTime = 0.5 * (trig0 + trig1);
+        out.localTime = 0.5 * (loc0 + loc1);
+        out.rawCharge = qRaw0 + qRaw1;
+        out.width = 0.5 * (width0 + width1);
+        return out;
+    }
+
+    // Single-PMT saturation rescue (strictly WaveOverflow on the bad end only, same digitizer board)
+    if (g0 != g1) {
+        if (pairCal == nullptr || !pairCal->valid || !pairCal->enableSinglePmtRescue ||
+            !validPos || !std::isfinite(xMm) || d0 != d1) {
+            return out;
+        }
+        const int stBad = g0 ? st1 : st0;
+        if (stBad < 0) return out;
+        const uint32_t uBad = static_cast<uint32_t>(stBad);
+        constexpr uint32_t kOvBit = static_cast<uint32_t>(WaveformStatusBit::WaveOverflow);
+        if ((uBad & kOvBit) == 0u) return out;
+        if ((uBad & ~(kOvBit | kTimingAllowedStatusMask)) != 0u) return out;
+
+        const double bcidGood = g0 ? bcid0 : bcid1;
+        const double trigGood = g0 ? trig0 : trig1;
+        const double locGood = g0 ? loc0 : loc1;
+        const double qGood = g0 ? qRaw0 : qRaw1;
+        const double wGood = g0 ? width0 : width1;
+        if (!std::isfinite(bcidGood) || !std::isfinite(trigGood) || !std::isfinite(qGood)) {
+            return out;
+        }
+
+        const double dExp = pairCal->dtRefNs + pairCal->slopeLRNsPerMm * xMm;
+        const double halfShift = g0 ? (+0.5 * dExp) : (-0.5 * dExp);
+
+        out.present = true;
+        out.goodStatus = true;
+        out.singlePmtRescued = true;
+        out.sigmaScale = std::sqrt(2.0);
+        out.bcidTime = wrapPositiveLhcClock(bcidGood + halfShift);
+        out.triggerTime = trigGood + halfShift;
+        out.localTime = std::isfinite(locGood) ? (locGood + halfShift) : locGood;
+        out.rawCharge = 2.0 * qGood;
+        out.width = wGood;
+        out.isDigitizer2 = d0;
+        out.rawStatus = d0 ? static_cast<int>(WaveformStatusBit::TimingShifted) : 0;
+        return out;
+    }
+
+    return out;
+}
+
+RawChannelInput TimingCalibrator::combineTimingPairMCWithStatus(
+    int st0, double loc0, double qRaw0, double width0,
+    int st1, double loc1, double qRaw1, double width1,
+    double xMm, double yMm, bool validPos,
+    const TimingPairCalib* pairCal) {
+
+    RawChannelInput out;
+    out.xMm = xMm;
+    out.yMm = yMm;
+    out.validPos = validPos;
+
+    const bool g0 = isGoodTimingWaveformStatus(st0);
+    const bool g1 = isGoodTimingWaveformStatus(st1);
+    const bool d0 = isDigitizer2Status(st0);
+    const bool d1 = isDigitizer2Status(st1);
+
+    if (g0 && g1) {
+        if (d0 != d1) return out;
+        out.isDigitizer2 = d0;
+        out.rawStatus = d0 ? static_cast<int>(WaveformStatusBit::TimingShifted) : 0;
+        out.present = true;
+        if (!std::isfinite(loc0) || !std::isfinite(loc1) ||
+            loc0 <= 20.0 || loc1 <= 20.0 ||
+            !std::isfinite(qRaw0) || !std::isfinite(qRaw1)) {
+            return out;
+        }
+
+        const double diff10 = loc1 - loc0;
+        if (pairCal != nullptr && pairCal->valid && validPos && std::isfinite(xMm)) {
+            const double rLR = diff10 - pairCal->dtRefNs - pairCal->slopeLRNsPerMm * xMm;
+            out.pairDiffResidNs = rLR;
+            if (!std::isfinite(rLR) || std::abs(rLR) > pairCal->maxAbsResidNs) {
+                return out;
+            }
+        } else {
+            if (std::abs(diff10) > 10.0) {
+                return out;
+            }
+        }
+
+        out.goodStatus = true;
+        out.localTime = 0.5 * (loc0 + loc1);
+        out.rawCharge = qRaw0 + qRaw1;
+        out.width = 0.5 * (width0 + width1);
+        return out;
+    }
+
+    // Single-PMT saturation rescue for MC
+    if (g0 != g1) {
+        if (pairCal == nullptr || !pairCal->valid || !pairCal->enableSinglePmtRescue ||
+            !validPos || !std::isfinite(xMm) || d0 != d1) {
+            return out;
+        }
+        const int stBad = g0 ? st1 : st0;
+        if (stBad < 0) return out;
+        const uint32_t uBad = static_cast<uint32_t>(stBad);
+        constexpr uint32_t kOvBit = static_cast<uint32_t>(WaveformStatusBit::WaveOverflow);
+        if ((uBad & kOvBit) == 0u) return out;
+        if ((uBad & ~(kOvBit | kTimingAllowedStatusMask)) != 0u) return out;
+
+        const double locGood = g0 ? loc0 : loc1;
+        const double qGood = g0 ? qRaw0 : qRaw1;
+        const double wGood = g0 ? width0 : width1;
+        if (!std::isfinite(locGood) || locGood <= 20.0 || !std::isfinite(qGood)) {
+            return out;
+        }
+
+        const double dExp = pairCal->dtRefNs + pairCal->slopeLRNsPerMm * xMm;
+        const double halfShift = g0 ? (+0.5 * dExp) : (-0.5 * dExp);
+
+        out.present = true;
+        out.goodStatus = true;
+        out.singlePmtRescued = true;
+        out.sigmaScale = std::sqrt(2.0);
+        out.localTime = locGood + halfShift;
+        out.rawCharge = 2.0 * qGood;
+        out.width = wGood;
+        out.isDigitizer2 = d0;
+        out.rawStatus = d0 ? static_cast<int>(WaveformStatusBit::TimingShifted) : 0;
+        return out;
+    }
+
+    return out;
 }
 
 RawChannelInput TimingCalibrator::combineTimingPair(
@@ -550,33 +926,14 @@ RawChannelInput TimingCalibrator::combineTimingPair(
     double xMm, double yMm, bool validPos,
     bool isDig2) {
 
-    RawChannelInput out;
-    out.xMm = xMm;
-    out.yMm = yMm;
-    out.validPos = validPos;
+    const int okSt = isDig2 ? static_cast<int>(WaveformStatusBit::TimingShifted) : 0;
+    const int st0 = good0 ? okSt : -1;
+    const int st1 = good1 ? okSt : -1;
+    RawChannelInput out = combineTimingPairWithStatus(
+        st0, bcid0, trig0, loc0, qRaw0, width0,
+        st1, bcid1, trig1, loc1, qRaw1, width1,
+        xMm, yMm, validPos, nullptr);
     out.isDigitizer2 = isDig2;
-    out.present = good0 && good1;
-    if (!out.present) return out;
-    if (!std::isfinite(bcid0) || !std::isfinite(bcid1) ||
-        !std::isfinite(trig0) || !std::isfinite(trig1) ||
-        !std::isfinite(qRaw0) || !std::isfinite(qRaw1)) {
-        return out;
-    }
-
-    const double deltaBA = wrap25(bcid1 - bcid0);
-    if (std::abs(deltaBA) > 8.5 || std::abs(trig1 - trig0) > 10.0) {
-        return out;
-    }
-
-    double avgBcid = std::fmod(bcid0 + 0.5 * deltaBA + 10.0 * kBunchSpacingNs, kBunchSpacingNs);
-    if (avgBcid < 0.0) avgBcid += kBunchSpacingNs;
-
-    out.goodStatus = true;
-    out.bcidTime = avgBcid;
-    out.triggerTime = 0.5 * (trig0 + trig1);
-    out.localTime = 0.5 * (loc0 + loc1);
-    out.rawCharge = qRaw0 + qRaw1;
-    out.width = 0.5 * (width0 + width1);
     return out;
 }
 
@@ -585,26 +942,10 @@ RawChannelInput TimingCalibrator::combineTimingPairMC(
     bool good1, double loc1, double qRaw1, double width1,
     double xMm, double yMm, bool validPos) {
 
-    RawChannelInput out;
-    out.xMm = xMm;
-    out.yMm = yMm;
-    out.validPos = validPos;
-    out.present = good0 && good1;
-    if (!out.present) return out;
-    if (!std::isfinite(loc0) || !std::isfinite(loc1) ||
-        loc0 <= 100.0 || loc1 <= 100.0 ||
-        !std::isfinite(qRaw0) || !std::isfinite(qRaw1)) {
-        return out;
-    }
-    if (std::abs(loc1 - loc0) > 10.0) {
-        return out;
-    }
-
-    out.goodStatus = true;
-    out.localTime = 0.5 * (loc0 + loc1);
-    out.rawCharge = qRaw0 + qRaw1;
-    out.width = 0.5 * (width0 + width1);
-    return out;
+    return combineTimingPairMCWithStatus(
+        good0 ? 0 : -1, loc0, qRaw0, width0,
+        good1 ? 0 : -1, loc1, qRaw1, width1,
+        xMm, yMm, validPos, nullptr);
 }
 
 void TimingCalibrator::loadFromDirectory(const std::string& calibDir) {
@@ -674,6 +1015,30 @@ void TimingCalibrator::loadOffsetsJson(const std::string& path) {
             m_excludedRuns.emplace(run, std::move(info));
         }
     }
+
+    // Precompute deterministic representative calibrated Data run per period (O(1) emulator lookup)
+    m_periodRepRun.clear();
+    m_fallbackRepRun = -1;
+    std::unordered_map<std::string, int> bestPeriodChCount;
+    int bestFallbackChCount = -1;
+    for (const auto& kv : m_runOffsets) {
+        const int run = kv.first;
+        const RunOffsets& ro = kv.second;
+        int nCalCh = 0;
+        for (int c = 0; c < kNumChannels; ++c) {
+            if (ro.hasBcidRef[c] && ro.hasTrigRef[c]) ++nCalCh;
+        }
+        auto itCnt = bestPeriodChCount.find(ro.period);
+        if (itCnt == bestPeriodChCount.end() || nCalCh > itCnt->second ||
+            (nCalCh == itCnt->second && run < m_periodRepRun[ro.period])) {
+            bestPeriodChCount[ro.period] = nCalCh;
+            m_periodRepRun[ro.period] = run;
+        }
+        if (nCalCh > bestFallbackChCount || (nCalCh == bestFallbackChCount && run < m_fallbackRepRun)) {
+            bestFallbackChCount = nCalCh;
+            m_fallbackRepRun = run;
+        }
+    }
 }
 
 void TimingCalibrator::loadTofMapsJson(const std::string& path) {
@@ -728,6 +1093,11 @@ void TimingCalibrator::loadTofMapsJson(const std::string& path) {
                 pmap.timeWalkDt[c] = cObj.at("time_walk_dt").get<std::vector<double>>();
             }
         }
+        if (pObj.contains("covariance_model") && pObj.at("covariance_model").is_object()) {
+            pmap.covModel = parseCovarianceModelJson(pObj.at("covariance_model"));
+            pmap.hasCovModel = true;
+        }
+        parseTimingPairCalibJson(pObj, pmap.timingPairCalib);
         m_periodMaps.emplace(per, std::move(pmap));
     }
 }
@@ -760,6 +1130,48 @@ PeriodCommonModeModel TimingCalibrator::periodCommonMode(const std::string& peri
 
 void TimingCalibrator::setPeriodCommonMode(const std::string& period, const PeriodCommonModeModel& model) {
     m_periodCommonMode[period] = model;
+}
+
+TimingCovarianceModel TimingCalibrator::periodCovarianceModel(const std::string& period) const {
+    auto itOv = m_periodCovOverrides.find(period);
+    if (itOv != m_periodCovOverrides.end()) return itOv->second;
+    const PeriodTofMap* pmap = findPeriodMap(period);
+    if (pmap != nullptr && pmap->hasCovModel) return pmap->covModel;
+    auto itMc = m_mcPeriodCovModel.find(period);
+    if (itMc != m_mcPeriodCovModel.end()) return itMc->second;
+    return TimingCovarianceModel::defaultGls();
+}
+
+void TimingCalibrator::setPeriodCovarianceModel(const std::string& period, const TimingCovarianceModel& model) {
+    m_periodCovOverrides[period] = model;
+}
+
+VetoNuTailModel TimingCalibrator::periodVetoNuTailModel(const std::string& period) const {
+    auto it = m_periodVetoNuTail.find(period);
+    if (it != m_periodVetoNuTail.end()) return it->second;
+    return VetoNuTailModel{};
+}
+
+void TimingCalibrator::setPeriodVetoNuTailModel(const std::string& period, const VetoNuTailModel& model) {
+    m_periodVetoNuTail[period] = model;
+}
+
+const TimingPairCalib* TimingCalibrator::getDataTimingPairCalib(const std::string& period, int pairIdx) const {
+    if (pairIdx < 0 || pairIdx >= 2) return nullptr;
+    const PeriodTofMap* pmap = findPeriodMap(period);
+    if (!pmap || !pmap->timingPairCalib[static_cast<std::size_t>(pairIdx)].valid) return nullptr;
+    return &pmap->timingPairCalib[static_cast<std::size_t>(pairIdx)];
+}
+
+const TimingPairCalib* TimingCalibrator::getMcTimingPairCalib(int run, int pairIdx) const {
+    if (pairIdx < 0 || pairIdx >= 2) return nullptr;
+    const McRunOverride* rOv = findMcRunOverride(run);
+    const std::string famName = (rOv && !rOv->family.empty()) ? rOv->family : mcFamilyForRun(run);
+    const McFamilyModel* fm = findMcFamily(famName);
+    if (!fm) fm = findMcFamily("genie_2024_noCaloNu");
+    if (!fm) fm = findMcFamily("fluka_mc24");
+    if (!fm || !fm->timingPairCalib[static_cast<std::size_t>(pairIdx)].valid) return nullptr;
+    return &fm->timingPairCalib[static_cast<std::size_t>(pairIdx)];
 }
 
 const PeriodTofMap* TimingCalibrator::findPeriodMap(const std::string& period) const {
@@ -805,18 +1217,19 @@ void TimingCalibrator::loadMcCalibJson(const std::string& path) {
                     mc.valid = true;
                     mc.tMcRefNs = cObj.at("t_mc_ref").get<double>();
                 }
-                mc.slopeXNsPerMm = cObj.value("slope_x_ns_per_mm", 0.0);
-                mc.slopeYNsPerMm = cObj.value("slope_y_ns_per_mm", 0.0);
-                mc.ampA = cObj.value("amp_a", 0.0);
-                mc.powerA = cObj.value("power_a", 0.5);
-                mc.floorC = cObj.value("floor_c", 0.025);
-                mc.hasPowerLaw = cObj.value("has_power_law", false);
+                mc.slopeXNsPerMm = jsonNumberOr(cObj, "slope_x_ns_per_mm", 0.0);
+                mc.slopeYNsPerMm = jsonNumberOr(cObj, "slope_y_ns_per_mm", 0.0);
+                mc.ampA = jsonNumberOr(cObj, "amp_a", 0.0);
+                mc.powerA = jsonNumberOr(cObj, "power_a", 0.5);
+                mc.floorC = jsonNumberOr(cObj, "floor_c", 0.025);
+                mc.hasPowerLaw = jsonBoolOr(cObj, "has_power_law", false);
                 if (cObj.contains("time_walk_q") && cObj.contains("time_walk_dt")) {
                     mc.timeWalkQ = cObj.at("time_walk_q").get<std::vector<double>>();
                     mc.timeWalkDt = cObj.at("time_walk_dt").get<std::vector<double>>();
                 }
             }
         }
+        parseTimingPairCalibJson(fObj, fm.timingPairCalib);
         m_mcFamilies.emplace(fm.name, std::move(fm));
     }
 
@@ -849,12 +1262,44 @@ void TimingCalibrator::loadMcCalibJson(const std::string& path) {
     if (root.contains("period_common_mode") && root.at("period_common_mode").is_object()) {
         const auto& cmNode = root.at("period_common_mode");
         for (auto it = cmNode.begin(); it != cmNode.end(); ++it) {
+            if (!it.value().is_object()) continue;
             const json& cObj = it.value();
             PeriodCommonModeModel cm;
-            cm.muCommonNs = cObj.value("mu_common_ns", 0.0);
-            cm.sigmaCommonNs = cObj.value("sigma_common_ns", 0.315);
-            cm.rhoStationSmear = std::clamp(cObj.value("rho_station_smear", 0.0), 0.0, 0.90);
+            cm.muCommonNs = jsonNumberOr(cObj, "mu_common_ns", 0.0);
+            cm.sigmaCommonNs = std::max(0.0, jsonNumberOr(cObj, "sigma_common_ns", 0.315));
+            cm.rhoStationSmear = std::clamp(jsonNumberOr(cObj, "rho_station_smear", 0.0), 0.0, 0.90);
             m_periodCommonMode.emplace(it.key(), cm);
+        }
+    }
+
+    m_mcPeriodCovModel.clear();
+    const char* covKey = root.contains("covariance_model")
+                             ? "covariance_model"
+                             : (root.contains("period_covariance_model") ? "period_covariance_model" : nullptr);
+    if (covKey != nullptr && root.at(covKey).is_object()) {
+        const auto& covNode = root.at(covKey);
+        for (auto it = covNode.begin(); it != covNode.end(); ++it) {
+            if (!it.value().is_object()) continue;
+            m_mcPeriodCovModel.emplace(it.key(), parseCovarianceModelJson(it.value()));
+        }
+    }
+
+    m_periodVetoNuTail.clear();
+    if (root.contains("vetonu_tail_model") && root.at("vetonu_tail_model").is_object()) {
+        const auto& tmNode = root.at("vetonu_tail_model");
+        for (auto it = tmNode.begin(); it != tmNode.end(); ++it) {
+            if (!it.value().is_object()) continue;
+            const json& tObj = it.value();
+            VetoNuTailModel tm;
+            tm.enabled = jsonBoolOr(tObj, "enabled", false);
+            tm.tailFrac0 = std::clamp(jsonNumberOr(tObj, "tail_frac_0", 0.0), 0.0, 0.5);
+            tm.tailScaleNs0 = std::max(0.0, jsonNumberOr(tObj, "tail_scale_ns_0", 1.5));
+            tm.tailShiftNs0 = std::max(0.0, jsonNumberOr(tObj, "tail_shift_ns_0", 0.5));
+            tm.tailFrac1 = std::clamp(jsonNumberOr(tObj, "tail_frac_1", 0.0), 0.0, 0.5);
+            tm.tailScaleNs1 = std::max(0.0, jsonNumberOr(tObj, "tail_scale_ns_1", 1.5));
+            tm.tailShiftNs1 = std::max(0.0, jsonNumberOr(tObj, "tail_shift_ns_1", 0.5));
+            tm.copulaRho = std::clamp(jsonNumberOr(tObj, "copula_rho", 0.35), -0.99, 0.99);
+            m_periodVetoNuTail.emplace(it.key(), tm);
         }
     }
 }
@@ -955,7 +1400,7 @@ EventTimingOutput TimingCalibrator::calibrateDataEvent(
         eligibleForStep1[c] = true;
         eligibleForAnchor[c] = aboveMip && !isVetoNu;
         aboveMipArr[c] = aboveMip;
-        out.channels[c].t1Ns = wrap25(in.bcidTime - ro->tRefBcid[c]);
+        out.channels[c].t1Ns = wrapLhcClock(in.bcidTime - ro->tRefBcid[c]);
         tTrigRel[c] = in.triggerTime - ro->tTrigRelRef[c];
     }
 
@@ -1005,7 +1450,7 @@ EventTimingOutput TimingCalibrator::calibrateDataEvent(
     if (anc < 0) return out;
 
     // If >=3 downstream stations are present and the nominal anchor disagrees with station consensus
-    // (e.g. anchor suffered a +-16 ns or +-25 ns slip), reassign anchor to consensus subset.
+    // (e.g. anchor suffered a +-16 ns or +-1 BCID slip), reassign anchor to consensus subset.
     if (out.nEligibleDownStations >= 3 && std::abs(tTrigRel[anc] - stationMedianTrig) > kMaxAnchorStationMismatchNs) {
         std::array<bool, kNumChannels> consensusEligible{};
         for (int c = 2; c < kNumChannels; ++c) {
@@ -1023,8 +1468,8 @@ EventTimingOutput TimingCalibrator::calibrateDataEvent(
     out.anchorChannel = anc;
     if (std::abs(out.channels[anc].t1Ns) > kMaxAnchorStationMismatchNs) {
         out.anchorBcidPhaseAnomaly = true;
-        // wrap25(+-16 ns) = -+9 ns -> global +-16 ns shift lands at |t1_anc| ~ 9 ns
-        if (std::abs(std::abs(out.channels[anc].t1Ns) - 9.0) < 2.5) {
+        // wrapLhcClock(+-16 ns) = -+kDig2AliasPhaseNs -> global +-16 ns shift lands at |t1_anc| ~ 8.95 ns
+        if (std::abs(std::abs(out.channels[anc].t1Ns) - kDig2AliasPhaseNs) < 2.5) {
             out.hasSuspect16NsShift = true;
         }
     }
@@ -1034,14 +1479,14 @@ EventTimingOutput TimingCalibrator::calibrateDataEvent(
         if (!eligibleForStep1[c]) continue;
         auto& cres = out.channels[c];
         const double dTrig = tTrigRel[c] - tTrigRel[anc];
-        const double dt = wrap25(cres.t1Ns - out.channels[anc].t1Ns);
-        const long long nShift = std::llround((dTrig - dt) / kBunchSpacingNs);
-        const double rUnwrap = std::abs(dTrig - (dt + kBunchSpacingNs * static_cast<double>(nShift)));
+        const double dt = wrapLhcClock(cres.t1Ns - out.channels[anc].t1Ns);
+        const long long nShift = std::llround((dTrig - dt) / kLhcClockPeriodNs);
+        const double rUnwrap = std::abs(dTrig - (dt + kLhcClockPeriodNs * static_cast<double>(nShift)));
         cres.rUnwrapNs = rUnwrap;
         cres.nBunchShift = static_cast<int>(nShift);
         cres.dTrigAnchorNs = dTrig;
         cres.near16NsShift = (std::abs(std::abs(dTrig) - 16.0) < 2.5);
-        cres.t2Ns = out.channels[anc].t1Ns + dt + kBunchSpacingNs * static_cast<double>(nShift);
+        cres.t2Ns = out.channels[anc].t1Ns + dt + kLhcClockPeriodNs * static_cast<double>(nShift);
 
         const bool isDownstream = (c >= 2);
         if (isDownstream && out.nEligibleDownStations >= 2 &&
@@ -1058,17 +1503,21 @@ EventTimingOutput TimingCalibrator::calibrateDataEvent(
             continue;
         }
 
+        const double sigmaScale =
+            (std::isfinite(inputs[c].sigmaScale) && inputs[c].sigmaScale > 0.0) ? inputs[c].sigmaScale : 1.0;
         cres.valid = true;
         cres.aboveMip = aboveMipArr[c];
+        cres.sigmaSmearNs = 0.0;
         if (applyTofMap && inputs[c].validPos) {
             double tBar = 0.0, tw = 0.0, sig = meta[c].defaultSigmaNs;
             lookupPoint(period, c, inputs[c].xMm, inputs[c].yMm, inputs[c].rawCharge, tBar, tw, sig);
             cres.tCalNs = cres.t2Ns - tBar - tw;
-            cres.sigmaCalNs = sig;
+            cres.sigmaCalNs = sig * sigmaScale;
         } else {
             cres.tCalNs = cres.t2Ns;
-            cres.sigmaCalNs = meta[c].defaultSigmaNs;
+            cres.sigmaCalNs = meta[c].defaultSigmaNs * sigmaScale;
         }
+        cres.tCalNoSmearNs = cres.tCalNs;
     }
     return out;
 }
@@ -1096,27 +1545,25 @@ EventTimingOutput TimingCalibrator::calibrateMCEvent(
     out.resolvedTargetPeriod = targetPeriod;
     out.isUpgradeEraExtrapolated = targetInfo.isUpgradeEraExtrapolated;
 
-    // Hierarchical common-mode + station-correlated + per-channel MC smearing
+    // Event-level common-mode arrival spread (LHC bunch length + clock phase)
     PeriodCommonModeModel cm{0.0, 0.0, 0.0};
     double deltaCommonNs = 0.0;
-    std::array<double, kNumStations> zStation{};
     if (applySmearing && applyCommonModeSmearing) {
         cm = periodCommonMode(targetPeriod);
         deltaCommonNs = cm.muCommonNs + deterministicNormal(run, eventID, 200, cm.sigmaCommonNs);
-        if (cm.rhoStationSmear > 0.0) {
-            for (int s = 0; s < kNumStations; ++s) {
-                zStation[static_cast<std::size_t>(s)] = deterministicNormal(run, eventID, 100 + s, 1.0);
-            }
-        }
     }
 
+    // Pass 1: Calibrate all valid MC channels and compute residual smearing widths
     std::array<bool, kNumChannels> validAboveMip{};
+    std::array<int, kNumChannels> actIdx{};
+    int mAct = 0;
+
     for (int c = 0; c < kNumChannels; ++c) {
         const auto& in = inputs[c];
         out.channels[c].isDigitizer2 = in.isDigitizer2 || isDigitizer2Status(in.rawStatus);
         if (!in.present || !in.goodStatus) continue;
         if (in.rawStatus != 0 && !isGoodTimingWaveformStatus(in.rawStatus)) continue;
-        if (!std::isfinite(in.localTime) || in.localTime <= 100.0 || !std::isfinite(in.rawCharge)) continue;
+        if (!std::isfinite(in.localTime) || in.localTime <= 20.0 || !std::isfinite(in.rawCharge)) continue;
         const auto& mc = fm->channels[c];
         const bool hasOverrideRef = (rOv && rOv->hasTRef[c]);
         if (!mc.valid && !hasOverrideRef) continue;
@@ -1127,43 +1574,247 @@ EventTimingOutput TimingCalibrator::calibrateMCEvent(
         if (in.rawCharge <= minQ) continue;
 
         const double tRef = hasOverrideRef ? rOv->tRefNs[c] : mc.tMcRefNs;
+        if (std::abs(in.localTime - tRef) >= 150.0) continue;
+
         const double slopeTerm = in.validPos ? (mc.slopeXNsPerMm * in.xMm + mc.slopeYNsPerMm * in.yMm) : 0.0;
         const double twMc = evalMcTimeWalk(mc, in.rawCharge);
         const double t0Mc = in.localTime - tRef - slopeTerm - twMc;
         if (!std::isfinite(t0Mc)) continue;
 
-        const double sigmaMc = evalMcSigma(mc, in.rawCharge);
+        const double sigmaScale =
+            (std::isfinite(in.sigmaScale) && in.sigmaScale > 0.0) ? in.sigmaScale : 1.0;
+        const double sigmaMc = evalMcSigma(mc, in.rawCharge) * sigmaScale;
         double tBarDummy = 0.0, twDummy = 0.0, sigmaData = meta[c].defaultSigmaNs;
         const double xEff = in.validPos ? in.xMm : 0.0;
         const double yEff = in.validPos ? in.yMm : 0.0;
         lookupPoint(targetPeriod, c, xEff, yEff, in.rawCharge, tBarDummy, twDummy, sigmaData);
+        sigmaData *= sigmaScale;
         const double sigmaSmear = std::sqrt(std::max(0.0, sigmaData * sigmaData - sigmaMc * sigmaMc));
-
-        double tCal = t0Mc;
-        if (applySmearing) {
-            const double rhoSt = std::clamp(cm.rhoStationSmear, 0.0, 0.90);
-            const double sigStat = std::sqrt(rhoSt) * sigmaSmear;
-            const double sigIndep = std::sqrt(std::max(0.0, 1.0 - rhoSt)) * sigmaSmear;
-            const int stIdx = static_cast<int>(meta[c].station);
-            const double deltaStat = (sigStat > 0.0) ? (zStation[static_cast<std::size_t>(stIdx)] * sigStat) : 0.0;
-            const double deltaIndep = deterministicNormal(run, eventID, c, sigIndep);
-            tCal = t0Mc + deltaCommonNs + deltaStat + deltaIndep;
-        }
 
         auto& cres = out.channels[c];
         cres.valid = true;
         cres.unwrapFailed = false;
         cres.aboveMip = aboveMip;
         cres.t2Ns = t0Mc;
-        cres.t1Ns = sigmaSmear;
+        cres.t1Ns = kNaN;
         cres.rUnwrapNs = 0.0;
-        cres.tCalNs = tCal;
+        cres.sigmaSmearNs = sigmaSmear;
+        cres.tCalNoSmearNs = t0Mc;
+        cres.tCalNs = applySmearing ? (t0Mc + deltaCommonNs) : t0Mc;
         cres.sigmaCalNs = applySmearing ? sigmaData : sigmaMc;
         validAboveMip[c] = aboveMip && !isVetoNu;
+        if (applySmearing && sigmaSmear > 0.0) {
+            actIdx[static_cast<std::size_t>(mAct++)] = c;
+        }
+    }
+
+    // Pass 2: Exact correlated 14x14 Cholesky SPD residual smearing matching Data covariance
+    if (applySmearing && mAct > 0) {
+        TimingCovarianceModel covForSmear = periodCovarianceModel(targetPeriod);
+        const PeriodTofMap* pmapTarget = findPeriodMap(targetPeriod);
+        const bool hasExplicitCov =
+            (m_periodCovOverrides.find(targetPeriod) != m_periodCovOverrides.end()) ||
+            (pmapTarget != nullptr && pmapTarget->hasCovModel) ||
+            (m_mcPeriodCovModel.find(targetPeriod) != m_mcPeriodCovModel.end());
+        if (!hasExplicitCov && applyCommonModeSmearing && cm.rhoStationSmear > 0.0) {
+            covForSmear = TimingCovarianceModel::diagonal();
+            covForSmear.rhoSameStation = std::clamp(cm.rhoStationSmear, 0.0, 0.90);
+            covForSmear.rhoSamePlate = covForSmear.rhoSameStation;
+        }
+        // Global common-mode jitter is already applied via deltaCommonNs above
+        covForSmear.sigmaGlobalCommonNs = 0.0;
+
+        std::array<double, kNumChannels * kNumChannels> C{};
+        std::array<double, kNumChannels * kNumChannels> L{};
+        for (int a = 0; a < mAct; ++a) {
+            const int ca = actIdx[static_cast<std::size_t>(a)];
+            const double sa = out.channels[ca].sigmaSmearNs;
+            C[static_cast<std::size_t>(a * mAct + a)] = sa * sa;
+            for (int b = a + 1; b < mAct; ++b) {
+                const int cb = actIdx[static_cast<std::size_t>(b)];
+                const double sb = out.channels[cb].sigmaSmearNs;
+                const double cData = computeChannelCovariance(ca, cb, out, covForSmear);
+                const double maxOff = 0.95 * sa * sb;
+                const double cOff = std::clamp(cData, -maxOff, maxOff);
+                C[static_cast<std::size_t>(a * mAct + b)] = cOff;
+                C[static_cast<std::size_t>(b * mAct + a)] = cOff;
+            }
+        }
+
+        bool cholOk = choleskyDecompose(mAct, C, L);
+        if (!cholOk) {
+            std::array<double, kNumChannels * kNumChannels> Creg = C;
+            for (int a = 0; a < mAct; ++a) {
+                Creg[static_cast<std::size_t>(a * mAct + a)] += 1e-9;
+            }
+            cholOk = choleskyDecompose(mAct, Creg, L);
+        }
+        if (!cholOk) {
+            const std::array<double, 6> gammas = {{0.95, 0.85, 0.70, 0.50, 0.25, 0.0}};
+            for (double gamma : gammas) {
+                std::array<double, kNumChannels * kNumChannels> Cshr{};
+                for (int a = 0; a < mAct; ++a) {
+                    Cshr[static_cast<std::size_t>(a * mAct + a)] =
+                        C[static_cast<std::size_t>(a * mAct + a)];
+                    for (int b = a + 1; b < mAct; ++b) {
+                        const double v = gamma * C[static_cast<std::size_t>(a * mAct + b)];
+                        Cshr[static_cast<std::size_t>(a * mAct + b)] = v;
+                        Cshr[static_cast<std::size_t>(b * mAct + a)] = v;
+                    }
+                }
+                if (choleskyDecompose(mAct, Cshr, L)) {
+                    cholOk = true;
+                    break;
+                }
+            }
+        }
+
+        // Channel-indexed deterministic standard normals so adding/dropping a channel preserves seeds
+        std::array<double, kNumChannels> zNorm{};
+        for (int a = 0; a < mAct; ++a) {
+            zNorm[static_cast<std::size_t>(a)] =
+                deterministicNormal(run, eventID, actIdx[static_cast<std::size_t>(a)], 1.0);
+        }
+        if (cholOk) {
+            for (int a = 0; a < mAct; ++a) {
+                double delta = 0.0;
+                for (int b = 0; b <= a; ++b) {
+                    delta += L[static_cast<std::size_t>(a * mAct + b)] *
+                             zNorm[static_cast<std::size_t>(b)];
+                }
+                out.channels[actIdx[static_cast<std::size_t>(a)]].tCalNs += delta;
+            }
+        } else {
+            for (int a = 0; a < mAct; ++a) {
+                const int ca = actIdx[static_cast<std::size_t>(a)];
+                out.channels[ca].tCalNs += out.channels[ca].sigmaSmearNs * zNorm[static_cast<std::size_t>(a)];
+            }
+        }
+    }
+
+    // Pass 3: Optional deterministic VetoNu0/1 positive heavy-tail bivariate Gaussian copula
+    if (applySmearing) {
+        const VetoNuTailModel tailModel = periodVetoNuTailModel(targetPeriod);
+        if (tailModel.enabled) {
+            const double g0 = deterministicNormal(run, eventID, 300, 1.0);
+            const double g1 = deterministicNormal(run, eventID, 301, 1.0);
+            const double rho = std::clamp(tailModel.copulaRho, -0.99, 0.99);
+            const double z0 = g0;
+            const double z1 = rho * g0 + std::sqrt(std::max(0.0, 1.0 - rho * rho)) * g1;
+            constexpr double kInvSqrt2 = 0.70710678118654752440;
+            const std::array<double, 2> u = {{
+                0.5 * std::erfc(-z0 * kInvSqrt2),
+                0.5 * std::erfc(-z1 * kInvSqrt2)
+            }};
+            const std::array<double, 2> frac = {{
+                std::clamp(tailModel.tailFrac0, 0.0, 0.99),
+                std::clamp(tailModel.tailFrac1, 0.0, 0.99)
+            }};
+            const std::array<double, 2> scale = {{
+                std::max(0.0, tailModel.tailScaleNs0),
+                std::max(0.0, tailModel.tailScaleNs1)
+            }};
+            const std::array<double, 2> shift = {{
+                std::max(0.0, tailModel.tailShiftNs0),
+                std::max(0.0, tailModel.tailShiftNs1)
+            }};
+            for (int l = 0; l < 2; ++l) {
+                if (!out.channels[l].valid) continue;
+                const std::size_t ul = static_cast<std::size_t>(l);
+                if (frac[ul] <= 0.0) continue;
+                const double thresh = 1.0 - frac[ul];
+                if (u[ul] > thresh) {
+                    const double w = (u[ul] - thresh) / frac[ul];
+                    const double oneMinusW = std::clamp(1.0 - w, 1e-12, 1.0);
+                    const double tailDt = shift[ul] - scale[ul] * std::log(oneMinusW);
+                    out.channels[l].tCalNs += tailDt;
+                }
+            }
+        }
     }
 
     out.anchorChannel = selectAnchorChannel(validAboveMip, inputs);
     return out;
+}
+
+std::array<RawChannelInput, kNumChannels> TimingCalibrator::emulateDataHardwareTimingOnMC(
+    int mcRun,
+    int64_t eventID,
+    const std::array<RawChannelInput, kNumChannels>& mcInputs,
+    int& resolvedDataRunOut,
+    const McHardwareEmulationOptions& opts,
+    McTargetEraPolicy eraPolicy) const {
+
+    std::array<RawChannelInput, kNumChannels> synInputs{};
+    resolvedDataRunOut = -1;
+
+    const EventTimingOutput evtMc = calibrateMCEvent(
+        mcRun, eventID, mcInputs, opts.applySmearing, true, eraPolicy, opts.applyCommonMode);
+    if (evtMc.resolvedTargetPeriod.empty()) return synInputs;
+
+    int repRun = -1;
+    if (opts.representativeDataRun > 0 && isRunCalibrated(opts.representativeDataRun)) {
+        repRun = opts.representativeDataRun;
+    } else {
+        auto itRep = m_periodRepRun.find(evtMc.resolvedTargetPeriod);
+        if (itRep != m_periodRepRun.end()) {
+            repRun = itRep->second;
+        } else {
+            repRun = m_fallbackRepRun;
+        }
+    }
+    const RunOffsets* ro = findRunOffsets(repRun);
+    if (!ro) return synInputs;
+    resolvedDataRunOut = repRun;
+
+    const std::string& dataPeriod = ro->period;
+    const double pShift16 = std::clamp(opts.injectShift16NsProb, 0.0, 1.0);
+
+    for (int c = 0; c < kNumChannels; ++c) {
+        if (!evtMc.channels[c].valid || !std::isfinite(evtMc.channels[c].tCalNs)) continue;
+        double tRefBcid = 0.0;
+        double tTrigRelRef = 0.0;
+        if (!getChannelRunOffsets(repRun, c, tRefBcid, tTrigRelRef)) continue;
+
+        RawChannelInput& syn = synInputs[c];
+        syn.present = true;
+        syn.goodStatus = true;
+        syn.rawCharge = mcInputs[c].rawCharge;
+        syn.width = mcInputs[c].width;
+        syn.xMm = mcInputs[c].xMm;
+        syn.yMm = mcInputs[c].yMm;
+        syn.validPos = mcInputs[c].validPos;
+        syn.localTime = mcInputs[c].localTime;
+        syn.sigmaScale = mcInputs[c].sigmaScale;
+        syn.singlePmtRescued = mcInputs[c].singlePmtRescued;
+        syn.pairDiffResidNs = mcInputs[c].pairDiffResidNs;
+        syn.isDigitizer2 = opts.applyDig2StatusBit && (c >= 8);
+        syn.rawStatus = syn.isDigitizer2 ? static_cast<int>(WaveformStatusBit::TimingShifted) : 0;
+
+        double tBar = 0.0;
+        double tw = 0.0;
+        double sigDummy = 0.0;
+        if (opts.applyDataTofAndTimeWalk && syn.validPos) {
+            lookupPoint(dataPeriod, c, syn.xMm, syn.yMm, syn.rawCharge, tBar, tw, sigDummy);
+        }
+
+        double t2Syn = evtMc.channels[c].tCalNs + tBar + tw;
+        if (pShift16 > 0.0) {
+            const uint64_t hProb = splitmix64(
+                static_cast<uint64_t>(mcRun) * 0x9e3779b97f4a7c15ULL ^
+                static_cast<uint64_t>(eventID) ^
+                (static_cast<uint64_t>(c + 400) << 48));
+            if (u64ToUniform01(hProb) < pShift16) {
+                const uint64_t hSign = splitmix64(hProb ^ 0x517cc1b727220a95ULL);
+                t2Syn += ((hSign & 1ULL) != 0ULL) ? +16.0 : -16.0;
+            }
+        }
+
+        syn.bcidTime = wrapPositiveLhcClock(tRefBcid + t2Syn);
+        syn.triggerTime = tTrigRelRef + t2Syn;
+    }
+
+    return synInputs;
 }
 
 RegionCalibResult TimingCalibrator::calibrateCircularRegion(
@@ -1176,51 +1827,41 @@ RegionCalibResult TimingCalibrator::calibrateCircularRegion(
     double radiusMm) const {
 
     RegionCalibResult res;
-    if (!std::isfinite(t2Ns) || !std::isfinite(xCenterMm) || !std::isfinite(yCenterMm) || radiusMm <= 0.0) {
+    if (chIdx < 0 || chIdx >= kNumChannels || !std::isfinite(t2Ns) ||
+        !std::isfinite(xCenterMm) || !std::isfinite(yCenterMm) ||
+        !std::isfinite(radiusMm) || radiusMm <= 0.0) {
         return res;
     }
     const PeriodTofMap* pmap = findPeriodMap(period);
     if (!pmap) return res;
 
-    // 25x25 sub-cell quadrature over each 25x25 mm calibration bin overlapping the disk
-    constexpr int kSubN = 5;
-    const double subStep = kGridStepMm / kSubN;
-    const double r2 = radiusMm * radiusMm;
+    // Exact closed-form analytical circle-rectangle intersection area over overlapping bounding-box bins only
+    const int ixMin = std::max(0, static_cast<int>(std::floor((xCenterMm - radiusMm - kGridMinMm) / kGridStepMm)));
+    const int ixMax = std::min(kGridN - 1, static_cast<int>(std::floor((xCenterMm + radiusMm - kGridMinMm) / kGridStepMm)));
+    const int iyMin = std::max(0, static_cast<int>(std::floor((yCenterMm - radiusMm - kGridMinMm) / kGridStepMm)));
+    const int iyMax = std::min(kGridN - 1, static_cast<int>(std::floor((yCenterMm + radiusMm - kGridMinMm) / kGridStepMm)));
 
-    std::vector<double> binAreas(kGridN * kGridN, 0.0);
+    std::array<double, kGridN * kGridN> binAreas{};
     double totalArea = 0.0;
 
-    for (int ix = 0; ix < kGridN; ++ix) {
-        const double bx0 = kGridMinMm + ix * kGridStepMm;
-        const double bx1 = bx0 + kGridStepMm;
-        if (bx1 < xCenterMm - radiusMm || bx0 > xCenterMm + radiusMm) continue;
-        for (int iy = 0; iy < kGridN; ++iy) {
-            const double by0 = kGridMinMm + iy * kGridStepMm;
-            const double by1 = by0 + kGridStepMm;
-            if (by1 < yCenterMm - radiusMm || by0 > yCenterMm + radiusMm) continue;
-
-            int insideCount = 0;
-            for (int sx = 0; sx < kSubN; ++sx) {
-                const double px = bx0 + (sx + 0.5) * subStep;
-                const double dx = px - xCenterMm;
-                for (int sy = 0; sy < kSubN; ++sy) {
-                    const double py = by0 + (sy + 0.5) * subStep;
-                    const double dy = py - yCenterMm;
-                    if (dx * dx + dy * dy <= r2) {
-                        ++insideCount;
-                    }
+    if (ixMin <= ixMax && iyMin <= iyMax) {
+        for (int ix = ixMin; ix <= ixMax; ++ix) {
+            const double u0 = (kGridMinMm + ix * kGridStepMm) - xCenterMm;
+            const double u1 = u0 + kGridStepMm;
+            for (int iy = iyMin; iy <= iyMax; ++iy) {
+                const double v0 = (kGridMinMm + iy * kGridStepMm) - yCenterMm;
+                const double v1 = v0 + kGridStepMm;
+                const double a = circleRectIntersectionArea(u0, u1, v0, v1, radiusMm);
+                if (a > 0.0) {
+                    binAreas[static_cast<std::size_t>(ix * kGridN + iy)] = a;
+                    totalArea += a;
                 }
-            }
-            if (insideCount > 0) {
-                const double a = static_cast<double>(insideCount) * subStep * subStep;
-                binAreas[ix * kGridN + iy] = a;
-                totalArea += a;
             }
         }
     }
 
     if (totalArea <= 0.0) {
-        double tBar = 0.0, tw = 0.0, sig = 0.53;
+        double tBar = 0.0, tw = 0.0, sig = channelMetadata()[chIdx].defaultSigmaNs;
         lookupPoint(period, chIdx, xCenterMm, yCenterMm, qRawPC, tBar, tw, sig);
         res.valid = true;
         res.tBarEffNs = tBar;
@@ -1230,40 +1871,52 @@ RegionCalibResult TimingCalibrator::calibrateCircularRegion(
         return res;
     }
 
+    const auto& meta = channelMetadata();
     const bool isVetoNu = (chIdx == static_cast<int>(TimingChannel::VetoNu0) ||
                            chIdx == static_cast<int>(TimingChannel::VetoNu1));
     double tBarEff = 0.0;
     double sigEff = 0.0;
-    for (int k = 0; k < kGridN * kGridN; ++k) {
-        if (binAreas[k] <= 0.0) continue;
-        const double f = binAreas[k] / totalArea;
-        tBarEff += f * pmap->tBar[chIdx][k];
-        double sigK = pmap->sigma2D[chIdx][k];
-        if (pmap->hasPowerLaw[chIdx][k] && qRawPC > 1.0 && std::isfinite(qRawPC)) {
-            const double pl = pmap->ampA[chIdx][k] * std::pow(qRawPC, -pmap->powerA[chIdx][k]);
-            const double fl = pmap->floorC[chIdx][k];
-            sigK = std::sqrt(pl * pl + fl * fl);
+    for (int ix = ixMin; ix <= ixMax; ++ix) {
+        for (int iy = iyMin; iy <= iyMax; ++iy) {
+            const int k = ix * kGridN + iy;
+            const double area = binAreas[static_cast<std::size_t>(k)];
+            if (area <= 0.0) continue;
+            const double f = area / totalArea;
+            tBarEff += f * pmap->tBar[chIdx][k];
+            double sigK = pmap->sigma2D[chIdx][k];
+            if (pmap->hasPowerLaw[chIdx][k] && qRawPC > 1.0 && std::isfinite(qRawPC)) {
+                const double pl = pmap->ampA[chIdx][k] * std::pow(qRawPC, -pmap->powerA[chIdx][k]);
+                const double fl = pmap->floorC[chIdx][k];
+                sigK = std::sqrt(pl * pl + fl * fl);
+            }
+            if (isVetoNu && std::isfinite(pmap->sigma2D[chIdx][k])) {
+                sigK = std::max(sigK, 0.82 * pmap->sigma2D[chIdx][k]);
+            }
+            if (!std::isfinite(sigK) || sigK < 0.05) {
+                sigK = meta[chIdx].defaultSigmaNs;
+            }
+            sigEff += f * sigK;
         }
-        if (isVetoNu && std::isfinite(pmap->sigma2D[chIdx][k])) {
-            sigK = std::max(sigK, 0.82 * pmap->sigma2D[chIdx][k]);
-        }
-        sigEff += f * sigK;
     }
 
     double varSpatial = 0.0;
-    for (int k = 0; k < kGridN * kGridN; ++k) {
-        if (binAreas[k] <= 0.0) continue;
-        const double f = binAreas[k] / totalArea;
-        const double diff = pmap->tBar[chIdx][k] - tBarEff;
-        varSpatial += f * diff * diff;
+    for (int ix = ixMin; ix <= ixMax; ++ix) {
+        for (int iy = iyMin; iy <= iyMax; ++iy) {
+            const int k = ix * kGridN + iy;
+            const double area = binAreas[static_cast<std::size_t>(k)];
+            if (area <= 0.0) continue;
+            const double f = area / totalArea;
+            const double diff = pmap->tBar[chIdx][k] - tBarEff;
+            varSpatial += f * diff * diff;
+        }
     }
 
     const double tw = evalTimeWalk(*pmap, chIdx, qRawPC);
     res.valid = true;
     res.tBarEffNs = tBarEff;
-    res.sigmaSpatialNs = std::sqrt(varSpatial);
+    res.sigmaSpatialNs = std::sqrt(std::max(0.0, varSpatial));
     res.tCalNs = t2Ns - tBarEff - tw;
-    res.sigmaCalNs = std::sqrt(sigEff * sigEff + varSpatial);
+    res.sigmaCalNs = std::sqrt(sigEff * sigEff + std::max(0.0, varSpatial));
     return res;
 }
 
@@ -1396,6 +2049,11 @@ DownstreamRefResult TimingCalibrator::fitDownstreamReference(
     res.splitUntrimmedValid = res.splitValid;
     res.splitDiffUntrimmedNs = res.splitDiffNs;
     res.splitPullUntrimmed = res.splitPull;
+
+    const PostTrimUnwrapFlags ptFlags = computePostTrimUnwrapFlags(evt, res.usedMask);
+    res.postTrimUnwrapAnomaly = ptFlags.postTrimUnwrapAnomaly;
+    res.postTrimSuspect16Ns = ptFlags.postTrimSuspect16Ns;
+    res.postTrimUnwrapAnomalyPhaseFree = ptFlags.postTrimUnwrapAnomalyPhaseFree;
 
     res.passesStationGuard = passesDownstreamRefGuard(res, &evt);
     return res;
@@ -1563,9 +2221,23 @@ bool TimingCalibrator::passesDownstreamRefGuard(
         }
     }
 
-    if (cfg.rejectEventUnwrapAnomaly && evt != nullptr) {
-        if (evt->anchorBcidPhaseAnomaly || evt->unwrapInterStationAnomaly || evt->dig2ShiftAnomaly) {
-            return false;
+    if (cfg.rejectEventUnwrapAnomaly) {
+        if (!cfg.ignoreBcidPhaseAnomaly) {
+            if (down.postTrimUnwrapAnomaly) {
+                return false;
+            }
+            if (evt != nullptr && (evt->anchorBcidPhaseAnomaly || evt->dig2ShiftAnomaly)) {
+                return false;
+            }
+        } else {
+            if (evt != nullptr) {
+                const PostTrimUnwrapFlags ptFlags = computePostTrimUnwrapFlags(*evt, down.usedMask);
+                if (ptFlags.postTrimUnwrapAnomalyPhaseFree) {
+                    return false;
+                }
+            } else if (down.postTrimUnwrapAnomalyPhaseFree) {
+                return false;
+            }
         }
     }
     return true;
@@ -1634,6 +2306,46 @@ BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesis(
     return res;
 }
 
+BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesisCone(
+    const EventTimingOutput& evt,
+    const DownstreamRefResult& down,
+    const std::string& period,
+    double q0, double x0, double y0,
+    double q1, double x1, double y1,
+    double radiusMm,
+    bool active0,
+    bool active1,
+    const TimingCovarianceModel& cov) const {
+
+    EventTimingOutput evtCone = evt;
+    const int i0 = static_cast<int>(TimingChannel::VetoNu0);
+    const int i1 = static_cast<int>(TimingChannel::VetoNu1);
+    auto applyConeLayer = [&](int chIdx, bool active, double q, double x, double y) {
+        if (!active || !evtCone.channels[chIdx].valid) return;
+        const bool isMcCh = std::isnan(evtCone.channels[chIdx].t1Ns);
+        if (isMcCh) {
+            // MC tCalNs already carries calibrated t0Mc + deltaCommonNs + Cholesky smear + tail copula:
+            // preserve tCalNs verbatim so common-mode cancels against down.t0Ns, and fold spatial variance in quadrature.
+            const RegionCalibResult r = calibrateCircularRegion(period, chIdx, 0.0, q, x, y, radiusMm);
+            if (r.valid && std::isfinite(r.sigmaSpatialNs) && r.sigmaSpatialNs >= 0.0 &&
+                std::isfinite(evtCone.channels[chIdx].sigmaCalNs) && evtCone.channels[chIdx].sigmaCalNs > 0.0) {
+                evtCone.channels[chIdx].sigmaCalNs =
+                    std::hypot(evtCone.channels[chIdx].sigmaCalNs, r.sigmaSpatialNs);
+            }
+        } else if (std::isfinite(evtCone.channels[chIdx].t2Ns)) {
+            const RegionCalibResult r = calibrateCircularRegion(
+                period, chIdx, evtCone.channels[chIdx].t2Ns, q, x, y, radiusMm);
+            if (r.valid && std::isfinite(r.tCalNs) && std::isfinite(r.sigmaCalNs) && r.sigmaCalNs > 0.0) {
+                evtCone.channels[chIdx].tCalNs = r.tCalNs;
+                evtCone.channels[chIdx].sigmaCalNs = r.sigmaCalNs;
+            }
+        }
+    };
+    applyConeLayer(i0, active0, q0, x0, y0);
+    applyConeLayer(i1, active1, q1, x1, y1);
+    return evaluateBackwardHypothesis(evtCone, down, active0, active1, cov);
+}
+
 DownstreamRefResult TimingCalibrator::fitLeaveOneOutArrival(
     const EventTimingOutput& evt,
     int targetCh,
@@ -1644,59 +2356,115 @@ DownstreamRefResult TimingCalibrator::fitLeaveOneOutArrival(
 
 SpeedFitResult TimingCalibrator::fitSpeedAndArrival(
     const EventTimingOutput& evt,
-    uint32_t allowedMask) {
+    uint32_t allowedMask,
+    const TimingCovarianceModel& cov) {
 
     SpeedFitResult res;
     const auto& meta = channelMetadata();
-    double S = 0.0, Sd = 0.0, St = 0.0, Sdd = 0.0, Sdt = 0.0;
-    int nUsed = 0;
+    std::array<int, kNumChannels> idx{};
+    int m = 0;
 
     for (int c = 0; c < kNumChannels; ++c) {
         if ((allowedMask & (1u << c)) == 0u) continue;
         const auto& cr = evt.channels[c];
-        if (!cr.valid || !cr.aboveMip || !std::isfinite(cr.tCalNs) || !std::isfinite(cr.sigmaCalNs) || cr.sigmaCalNs <= 0.0) continue;
-        const double w = 1.0 / (cr.sigmaCalNs * cr.sigmaCalNs);
-        const double d = meta[c].zMeters;
-        const double t = cr.tCalNs;
-        S += w;
-        Sd += w * d;
-        St += w * t;
-        Sdd += w * d * d;
-        Sdt += w * d * t;
-        ++nUsed;
+        if (!cr.valid || !cr.aboveMip || !std::isfinite(cr.tCalNs) ||
+            !std::isfinite(cr.sigmaCalNs) || cr.sigmaCalNs <= 0.0) {
+            continue;
+        }
+        idx[static_cast<std::size_t>(m++)] = c;
     }
 
-    if (nUsed < 3 || S <= 0.0) return res;
-    const double det = S * Sdd - Sd * Sd;
-    if (det <= 1e-12) return res;
+    if (m < 3) return res;
 
-    const double t0 = (Sdd * St - Sd * Sdt) / det;
-    const double sRel = (S * Sdt - Sd * St) / det;
+    std::array<double, kNumChannels> y1{};
+    std::array<double, kNumChannels> yz{};
+    std::array<double, kNumChannels> yt{};
+
+    bool useCholesky = !cov.isDiagonal();
+    if (useCholesky) {
+        std::array<double, kNumChannels * kNumChannels> C{};
+        std::array<double, kNumChannels * kNumChannels> L{};
+        for (int a = 0; a < m; ++a) {
+            for (int b = 0; b < m; ++b) {
+                C[static_cast<std::size_t>(a * m + b)] =
+                    computeChannelCovariance(idx[static_cast<std::size_t>(a)],
+                                             idx[static_cast<std::size_t>(b)],
+                                             evt, cov);
+            }
+        }
+        if (choleskyDecompose(m, C, L)) {
+            std::array<double, kNumChannels> v1{};
+            std::array<double, kNumChannels> vz{};
+            std::array<double, kNumChannels> vt{};
+            for (int a = 0; a < m; ++a) {
+                const int c = idx[static_cast<std::size_t>(a)];
+                v1[static_cast<std::size_t>(a)] = 1.0;
+                vz[static_cast<std::size_t>(a)] = meta[c].zMeters;
+                vt[static_cast<std::size_t>(a)] = evt.channels[c].tCalNs;
+            }
+            choleskyForward(m, L, v1, y1);
+            choleskyForward(m, L, vz, yz);
+            choleskyForward(m, L, vt, yt);
+        } else {
+            useCholesky = false;
+        }
+    }
+
+    if (!useCholesky) {
+        for (int a = 0; a < m; ++a) {
+            const int c = idx[static_cast<std::size_t>(a)];
+            const double invS = 1.0 / evt.channels[c].sigmaCalNs;
+            y1[static_cast<std::size_t>(a)] = invS;
+            yz[static_cast<std::size_t>(a)] = meta[c].zMeters * invS;
+            yt[static_cast<std::size_t>(a)] = evt.channels[c].tCalNs * invS;
+        }
+    }
+
+    double A00 = 0.0;
+    double A01 = 0.0;
+    double A11 = 0.0;
+    double b0 = 0.0;
+    double b1 = 0.0;
+    for (int a = 0; a < m; ++a) {
+        const std::size_t ua = static_cast<std::size_t>(a);
+        A00 += y1[ua] * y1[ua];
+        A01 += y1[ua] * yz[ua];
+        A11 += yz[ua] * yz[ua];
+        b0 += y1[ua] * yt[ua];
+        b1 += yz[ua] * yt[ua];
+    }
+
+    const double det = A00 * A11 - A01 * A01;
+    if (!(det > 1e-12) || !std::isfinite(det)) return res;
+
+    const double t0 = (A11 * b0 - A01 * b1) / det;
+    const double sRel = (A00 * b1 - A01 * b0) / det;
+    const double varT0 = A11 / det;
+    const double varS = A00 / det;
+    if (!std::isfinite(t0) || !std::isfinite(sRel) || !std::isfinite(varT0) || !std::isfinite(varS)) {
+        return res;
+    }
+
+    double chi2 = 0.0;
+    for (int a = 0; a < m; ++a) {
+        const std::size_t ua = static_cast<std::size_t>(a);
+        const double rw = yt[ua] - t0 * y1[ua] - sRel * yz[ua];
+        chi2 += rw * rw;
+    }
+
     const double invC = 1.0 / kSpeedOfLightMPerNs;
     const double invV = sRel + invC;
     const double beta = (invV > 1e-9) ? (invC / invV) : 99.0;
-    const double varT0 = Sdd / det;
-    const double varS = S / det;
-
-    double chi2 = 0.0;
-    for (int c = 0; c < kNumChannels; ++c) {
-        if ((allowedMask & (1u << c)) == 0u) continue;
-        const auto& cr = evt.channels[c];
-        if (!cr.valid || !cr.aboveMip) continue;
-        const double pred = t0 + sRel * meta[c].zMeters;
-        const double r = (cr.tCalNs - pred) / cr.sigmaCalNs;
-        chi2 += r * r;
-    }
 
     res.valid = true;
-    res.nUsed = nUsed;
+    res.nUsed = m;
     res.t0Ns = t0;
-    res.sigmaT0Ns = std::sqrt(varT0);
+    res.sigmaT0Ns = std::sqrt(std::max(0.0, varT0));
     res.sRelNsPerM = sRel;
     res.beta = beta;
-    res.sigmaBeta = (invV > 1e-9) ? (beta * beta / invC) * std::sqrt(varS) : 0.0;
+    res.sigmaBeta = (invV > 1e-9) ? (beta * beta / invC) * std::sqrt(std::max(0.0, varS)) : 0.0;
     res.chi2 = chi2;
-    res.ndof = nUsed - 2;
+    res.ndof = m - 2;
     return res;
 }
 

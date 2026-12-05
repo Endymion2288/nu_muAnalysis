@@ -73,9 +73,14 @@ constexpr double kGridMinMm = -150.0;
 constexpr double kGridMaxMm = 150.0;
 constexpr double kGridStepMm = (kGridMaxMm - kGridMinMm) / kGridN; // 25.0 mm
 constexpr double kSpeedOfLightMPerNs = 0.299792458;
-constexpr double kBunchSpacingNs = 25.0;
-constexpr double kMaxUnwrapResidualNs = 6.25;
-constexpr double kMaxAnchorStationMismatchNs = 6.25;
+constexpr double kLhcClockFrequencyMHz = 40.07897; // Calypso WaveformClock_v1.cxx:34-35
+constexpr double kLhcClockPeriodNs = 1000.0 / kLhcClockFrequencyMHz; // 24.95074100... ns
+constexpr double kHalfClockPeriodNs = 0.5 * kLhcClockPeriodNs;       // 12.4753705 ns
+constexpr double kQuarterClockPeriodNs = 0.25 * kLhcClockPeriodNs;   //  6.23768525 ns
+constexpr double kDig2AliasPhaseNs = kLhcClockPeriodNs - 16.0;       //  8.95074100 ns
+constexpr double kBunchSpacingNs = kLhcClockPeriodNs;                // Backward-compatible alias
+constexpr double kMaxUnwrapResidualNs = kQuarterClockPeriodNs;
+constexpr double kMaxAnchorStationMismatchNs = kQuarterClockPeriodNs;
 constexpr double kMaxDig2ShiftNs = 3.0;
 constexpr uint32_t kWaveformKnownBitsMask = 0x3FFu;
 constexpr uint32_t kTimingAllowedStatusMask = static_cast<uint32_t>(WaveformStatusBit::TimingShifted);
@@ -118,6 +123,9 @@ struct RawChannelInput {
     bool validPos{false};
     int rawStatus{0};
     bool isDigitizer2{false};
+    double sigmaScale{1.0};          // sqrt(2.0) when Timing pair rescued from single unsaturated PMT
+    bool singlePmtRescued{false};    // true if one Timing PMT had WaveOverflow (bit 2) and was rescued
+    double pairDiffResidNs{std::numeric_limits<double>::quiet_NaN()}; // Timing r_LR residual [ns]
 };
 
 struct CalibratedChannelResult {
@@ -129,6 +137,9 @@ struct CalibratedChannelResult {
     double rUnwrapNs{0.0};
     double tCalNs{0.0};
     double sigmaCalNs{0.0};
+    // Stage 220 (P0-4): Explicit MC smearing width & pre-smear calibrated time (never overload t1Ns!)
+    double sigmaSmearNs{0.0};
+    double tCalNoSmearNs{std::numeric_limits<double>::quiet_NaN()};
     // AUDIT-005d anti-BCID unwrap & digitizer diagnostics
     int nBunchShift{0};
     double dTrigAnchorNs{0.0};
@@ -191,6 +202,7 @@ struct DownstreamRefGuardConfig {
     bool requireIndependentSplit{false};
     bool rejectTrimmedSplitCollapse{true};
     bool rejectEventUnwrapAnomaly{true};
+    bool ignoreBcidPhaseAnomaly{false};
 
     static constexpr DownstreamRefGuardConfig zeroMuonStrict() {
         return DownstreamRefGuardConfig{
@@ -204,8 +216,16 @@ struct DownstreamRefGuardConfig {
             3.0,   // maxSplitPull
             true,  // requireIndependentSplit (both Front and Back spectrometer halves required)
             true,  // rejectTrimmedSplitCollapse
-            true   // rejectEventUnwrapAnomaly
+            true,  // rejectEventUnwrapAnomaly
+            false  // ignoreBcidPhaseAnomaly
         };
+    }
+
+    static constexpr DownstreamRefGuardConfig nonCollidingPhaseFree() {
+        DownstreamRefGuardConfig cfg{};
+        cfg.maxAbsT0Ns = 1e9;              // Non-colliding cosmics arrive uniformly over 24.95 ns
+        cfg.ignoreBcidPhaseAnomaly = true; // Do not reject uniform BCID phase on non-colliding triggers
+        return cfg;
     }
 };
 
@@ -256,6 +276,11 @@ struct DownstreamRefResult {
     double splitDiffUntrimmedNs{std::numeric_limits<double>::quiet_NaN()};
     double splitPullUntrimmed{std::numeric_limits<double>::quiet_NaN()};
 
+    // Stage 220 (BUG-1): Post-trim unwrap & +-16 ns diagnostics evaluated on surviving usedMask
+    bool postTrimUnwrapAnomaly{false};
+    bool postTrimSuspect16Ns{false};
+    bool postTrimUnwrapAnomalyPhaseFree{false};
+
     bool passesStationGuard{false};
 };
 
@@ -305,6 +330,34 @@ struct ExcludedRunInfo {
     double lumiPbInverse{0.0};
 };
 
+struct TimingPairCalib {
+    bool valid{false};
+    double dtRefNs{0.0};            // Mean (t_PMT1 - t_PMT0) at x = 0 [ns]
+    double slopeLRNsPerMm{0.0};     // d(t_PMT1 - t_PMT0)/dx [ns/mm] (Data: ~+0.014, MC24: ~-0.0154)
+    double maxAbsResidNs{3.5};      // 4.5-sigma consistency cut [ns]
+    bool enableSinglePmtRescue{true};
+};
+
+struct VetoNuTailModel {
+    bool enabled{false};
+    double tailFrac0{0.0};      // Positive non-Gaussian tail fraction for VetoNu0 (e.g. 0.01-0.05)
+    double tailScaleNs0{1.5};   // Exponential / shifted-tail scale [ns] for VetoNu0
+    double tailShiftNs0{0.5};   // Minimum positive shift [ns]
+    double tailFrac1{0.0};
+    double tailScaleNs1{1.5};
+    double tailShiftNs1{0.5};
+    double copulaRho{0.35};     // Bivariate Gaussian copula correlation between VetoNu0 & VetoNu1 tails
+};
+
+struct McHardwareEmulationOptions {
+    bool applySmearing{true};
+    bool applyCommonMode{true};
+    bool applyDataTofAndTimeWalk{true};
+    bool applyDig2StatusBit{true};     // Sets status bit 9 (512) on Preshower & Muon channels
+    double injectShift16NsProb{0.0};   // Optional stress-test injection probability per channel
+    int representativeDataRun{-1};     // If <=0, picks first calibrated Data run in targetPeriod
+};
+
 struct PeriodTofMap {
     std::string period;
     std::array<std::array<double, kGridN * kGridN>, kNumChannels> tBar{};
@@ -315,6 +368,9 @@ struct PeriodTofMap {
     std::array<std::array<bool, kGridN * kGridN>, kNumChannels> hasPowerLaw{};
     std::array<std::vector<double>, kNumChannels> timeWalkQ{};
     std::array<std::vector<double>, kNumChannels> timeWalkDt{};
+    TimingCovarianceModel covModel{TimingCovarianceModel::defaultGls()};
+    bool hasCovModel{false};
+    std::array<TimingPairCalib, 2> timingPairCalib{};
 };
 
 struct McChannelCalib {
@@ -339,6 +395,7 @@ struct PeriodCommonModeModel {
 struct McFamilyModel {
     std::string name;
     std::array<McChannelCalib, kNumChannels> channels{};
+    std::array<TimingPairCalib, 2> timingPairCalib{};
 };
 
 struct McRunOverride {
@@ -406,6 +463,12 @@ public:
     bool getChannelRunOffsets(int run, int chIdx, double& tRefBcidOut, double& tTrigRelOut) const;
     PeriodCommonModeModel periodCommonMode(const std::string& period) const;
     void setPeriodCommonMode(const std::string& period, const PeriodCommonModeModel& model);
+    TimingCovarianceModel periodCovarianceModel(const std::string& period) const;
+    void setPeriodCovarianceModel(const std::string& period, const TimingCovarianceModel& model);
+    VetoNuTailModel periodVetoNuTailModel(const std::string& period) const;
+    void setPeriodVetoNuTailModel(const std::string& period, const VetoNuTailModel& model);
+    const TimingPairCalib* getDataTimingPairCalib(const std::string& period, int pairIdx) const;
+    const TimingPairCalib* getMcTimingPairCalib(int run, int pairIdx) const;
 
     static const std::array<ChannelMeta, kNumChannels>& channelMetadata();
     static TimingStation stationForChannel(int chIdx);
@@ -418,7 +481,8 @@ public:
         int64_t eventID,
         McTargetEraPolicy policy = McTargetEraPolicy::MatchedGeometryOnly);
     static std::string targetDataPeriodForMC(int run, int64_t eventID);
-    static double wrap25(double dtNs);
+    static double wrapLhcClock(double dtNs);
+    static double wrap25(double dtNs) { return wrapLhcClock(dtNs); }
 
     // AUDIT-003: Unified Calypso WaveformDefs.h status helpers
     static bool isGoodTimingWaveformStatus(int status) {
@@ -448,8 +512,30 @@ public:
     static const char* waveformValidityReasonName(WaveformValidityReason reason);
 
     /**
-     * Circular-safe combination of two PMT channels on the same Timing bar
-     * (Timing0+Timing1 -> Timing01, Timing2+Timing3 -> Timing23).
+     * Canonical status-aware circular-safe combination of two PMT channels on the same
+     * Timing bar (Timing0+Timing1 -> Timing01, Timing2+Timing3 -> Timing23) with strict
+     * Calypso status enforcement, mixed Dig-1/Dig-2 guard, calibrated r_LR cut, and
+     * optional single-PMT WaveOverflow rescue.
+     */
+    static RawChannelInput combineTimingPairWithStatus(
+        int st0, double bcid0, double trig0, double loc0, double qRaw0, double width0,
+        int st1, double bcid1, double trig1, double loc1, double qRaw1, double width1,
+        double xMm, double yMm, bool validPos,
+        const TimingPairCalib* pairCal = nullptr);
+
+    /**
+     * Canonical status-aware MC combination of two PMT channels on the same Timing bar
+     * using localtime with calibrated r_LR cut and optional single-PMT WaveOverflow rescue.
+     */
+    static RawChannelInput combineTimingPairMCWithStatus(
+        int st0, double loc0, double qRaw0, double width0,
+        int st1, double loc1, double qRaw1, double width1,
+        double xMm, double yMm, bool validPos,
+        const TimingPairCalib* pairCal = nullptr);
+
+    /**
+     * Legacy circular-safe combination of two PMT channels on the same Timing bar
+     * (delegates cleanly to combineTimingPairWithStatus).
      */
     static RawChannelInput combineTimingPair(
         bool good0, double bcid0, double trig0, double loc0, double qRaw0, double width0,
@@ -458,7 +544,8 @@ public:
         bool isDig2 = false);
 
     /**
-     * MC combination of two PMT channels on the same Timing bar using localtime.
+     * Legacy MC combination of two PMT channels on the same Timing bar using localtime
+     * (delegates cleanly to combineTimingPairMCWithStatus).
      */
     static RawChannelInput combineTimingPairMC(
         bool good0, double loc0, double qRaw0, double width0,
@@ -476,8 +563,8 @@ public:
         bool allowSubMipVetoNu = false) const;
 
     /**
-     * Step 5 calibration and deterministic hierarchical (common-mode + station +
-     * per-channel) Gaussian residual smearing for MC.
+     * Step 5 calibration and deterministic correlated 14x14 Cholesky + common-mode +
+     * optional VetoNu heavy-tail bivariate Gaussian copula residual smearing for MC.
      */
     EventTimingOutput calibrateMCEvent(
         int run,
@@ -487,6 +574,19 @@ public:
         bool allowSubMipVetoNu = true,
         McTargetEraPolicy eraPolicy = McTargetEraPolicy::MatchedGeometryOnly,
         bool applyCommonModeSmearing = true) const;
+
+    /**
+     * Forward hardware BCID/clock/trigger/Dig-2 emulator synthesizing collision-data
+     * RawChannelInput observables from calibrated MC so MC can run through the exact
+     * calibrateDataEvent() pipeline with < 1e-6 ns closure across prompt and Zone-B.
+     */
+    std::array<RawChannelInput, kNumChannels> emulateDataHardwareTimingOnMC(
+        int mcRun,
+        int64_t eventID,
+        const std::array<RawChannelInput, kNumChannels>& mcInputs,
+        int& resolvedDataRunOut,
+        const McHardwareEmulationOptions& opts = McHardwareEmulationOptions{},
+        McTargetEraPolicy eraPolicy = McTargetEraPolicy::MatchedGeometryOnly) const;
 
     /**
      * Look up 2D TOF offset, time-walk offset, and charge-parameterized uncertainty
@@ -589,6 +689,21 @@ public:
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
     /**
+     * Opt-in cone-lookup backward-vs-muon hypothesis replacing VetoNu0/1 calibrated
+     * times and variances with exact analytical calibrateCircularRegion(...) estimates.
+     */
+    BackwardHypoResult evaluateBackwardHypothesisCone(
+        const EventTimingOutput& evt,
+        const DownstreamRefResult& down,
+        const std::string& period,
+        double q0, double x0, double y0,
+        double q1, double x1, double y1,
+        double radiusMm,
+        bool active0,
+        bool active1,
+        const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls()) const;
+
+    /**
      * Leave-One-Out v=c arrival time estimate for channel targetCh using all other
      * valid calibrated planes in allowedMask.
      */
@@ -599,11 +714,13 @@ public:
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
     /**
-     * Weighted linear regression t_cal,i = t0 + s_rel * d_i (Quirk Eqs. 30-32).
+     * 2-parameter Cholesky GLS linear regression t_cal,i = t0 + s_rel * d_i (Quirk Eqs. 30-32).
+     * Reduces algebraically to WLS when cov.isDiagonal().
      */
     static SpeedFitResult fitSpeedAndArrival(
         const EventTimingOutput& evt,
-        uint32_t allowedMask = defaultPrimaryMask());
+        uint32_t allowedMask = defaultPrimaryMask(),
+        const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
     static constexpr uint32_t channelBit(TimingChannel ch) {
         return 1u << static_cast<int>(ch);
@@ -689,10 +806,15 @@ private:
 
     std::unordered_map<int, RunOffsets> m_runOffsets;
     std::unordered_map<int, ExcludedRunInfo> m_excludedRuns;
+    std::unordered_map<std::string, int> m_periodRepRun;
+    int m_fallbackRepRun{-1};
     std::unordered_map<std::string, PeriodTofMap> m_periodMaps;
     std::unordered_map<std::string, McFamilyModel> m_mcFamilies;
     std::unordered_map<int, McRunOverride> m_mcRunOverrides;
     std::unordered_map<std::string, PeriodCommonModeModel> m_periodCommonMode;
+    std::unordered_map<std::string, TimingCovarianceModel> m_mcPeriodCovModel;
+    std::unordered_map<std::string, TimingCovarianceModel> m_periodCovOverrides;
+    std::unordered_map<std::string, VetoNuTailModel> m_periodVetoNuTail;
 };
 
 } // namespace TimingCalib

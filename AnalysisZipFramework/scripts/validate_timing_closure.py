@@ -37,13 +37,19 @@ from calibrate_scint_timing import (
     GRID_MIN_MM,
     GRID_N,
     GRID_STEP_MM,
+    HALF_CLOCK_PERIOD_NS,
+    LHC_CLOCK_FREQ_MHZ,
+    LHC_CLOCK_PERIOD_NS,
     MIP_THRESHOLDS,
     PERIOD_ORDER,
     PRIMARY_DOWNSTREAM_CH_INDICES,
+    QUARTER_CLOCK_PERIOD_NS,
     active_channels_for_period,
+    evaluate_spatial_flatness,
     infer_channel_resolution_split_station,
     split_runs_train_holdout,
     split_station_reference_groups,
+    wrap_lhc_clock,
     _calibrate_one_period,
     _weighted_core_gauss,
     _eval_tw_vec,
@@ -467,6 +473,8 @@ def run_independent_run_holdout_validation(
     prim_mask[[0, 1]] = True
     fits_hold = _fit_speed_and_down_batch(tcal_hold, sig_hold, valid_mip, down_mask, prim_mask)
 
+    is_c0_all = ev["is_cat0"] == 1
+    w0_all = ev["w0"].astype(np.float64)
     hold_rows, max_abs_hold_mu = evaluate_single_muon_split_closure(
         ev_periods,
         t2_all,
@@ -474,13 +482,64 @@ def run_independent_run_holdout_validation(
         sig_hold,
         valid_mip,
         fits_hold,
-        ev["is_cat0"] == 1,
-        ev["w0"].astype(np.float64),
+        is_c0_all,
+        w0_all,
         down_mask,
         sample_mask=is_hold,
         split_label="run_holdout",
         min_events=min_events,
     )
+
+    # Stage 220 (BUG-3-ROOT): Per-channel y-slope & peak-to-valley flatness diagnostics
+    # strictly on the unseen 25%-holdout split (zero leakage from train calibration!)
+    flatness_rows: list[dict[str, Any]] = []
+    max_abs_hold_y_slope = 0.0
+    max_hold_ptv = 0.0
+    holdout_t0_down_by_period: dict[str, dict[str, float]] = {}
+    max_abs_hold_mu_t0_down = 0.0
+    v2_ok_all = np.isfinite(trk_x_all[:, 2]) & np.isfinite(trk_y_all[:, 2]) & (np.abs(trk_x_all[:, 2]) < 150.0) & (np.abs(trk_y_all[:, 2]) < 150.0)
+    tr_ok_all = np.isfinite(trk_x_all[:, 3]) & np.isfinite(trk_y_all[:, 3]) & (np.abs(trk_x_all[:, 3]) < 150.0) & (np.abs(trk_y_all[:, 3]) < 150.0)
+    r_v2_all = np.where(v2_ok_all, np.hypot(trk_x_all[:, 2], trk_y_all[:, 2]), np.nan)
+    r_trig_all = np.where(tr_ok_all, np.hypot(trk_x_all[:, 3], trk_y_all[:, 3]), np.nan)
+    r_fid_all = np.where(np.isfinite(r_v2_all), r_v2_all, r_trig_all)
+
+    for per in PERIOD_ORDER:
+        m_hp = is_hold & is_c0_all & (ev_periods == per)
+        if not np.any(m_hp):
+            continue
+        active_p = active_channels_for_period(per)
+        flat_map = evaluate_spatial_flatness(
+            tcal_hold[m_hp], trk_y_all[m_hp], valid_mip[m_hp], w0_all[m_hp], active_p
+        )
+        for cname, fdict in flat_map.items():
+            if math.isfinite(fdict["y_slope_ns_per_mm"]):
+                max_abs_hold_y_slope = max(max_abs_hold_y_slope, abs(fdict["y_slope_ns_per_mm"]))
+            if math.isfinite(fdict["peak_to_valley_ns"]):
+                max_hold_ptv = max(max_hold_ptv, fdict["peak_to_valley_ns"])
+            flatness_rows.append({
+                "split": "run_holdout",
+                "period": per,
+                "channel": cname,
+                "n_events": int(fdict["n_events"]),
+                "n_bins_used": int(fdict["n_bins_used"]),
+                "y_slope_ns_per_mm": f"{fdict['y_slope_ns_per_mm']:.6f}",
+                "y_slope_err_ns_per_mm": f"{fdict['y_slope_err_ns_per_mm']:.6f}",
+                "peak_to_valley_ns": f"{fdict['peak_to_valley_ns']:.5f}",
+                "max_abs_bin_mu_ns": f"{fdict['max_abs_bin_mu_ns']:.5f}",
+            })
+        m_fid = m_hp & np.isfinite(fits_hold["t0_down"]) & np.isfinite(r_fid_all) & (r_fid_all < 95.0)
+        if int(np.count_nonzero(m_fid)) < 20:
+            m_fid = m_hp & np.isfinite(fits_hold["t0_down"])
+        if int(np.count_nonzero(m_fid)) >= 20:
+            mu_t0, sig_t0, _ = _weighted_core_gauss(fits_hold["t0_down"][m_fid], w0_all[m_fid])
+            if math.isfinite(mu_t0):
+                max_abs_hold_mu_t0_down = max(max_abs_hold_mu_t0_down, abs(mu_t0))
+                holdout_t0_down_by_period[per] = {
+                    "n_fiducial": int(np.count_nonzero(m_fid)),
+                    "mu_t0_down_ns": round(float(mu_t0), 5),
+                    "sigma_t0_down_ns": round(float(sig_t0), 5),
+                }
+
     return {
         "holdout_split": split,
         "n_train_runs": len(train_runs),
@@ -489,6 +548,11 @@ def run_independent_run_holdout_validation(
         "rows": hold_rows,
         "max_abs_holdout_mu_ns": max_abs_hold_mu,
         "holdout_mean_under_0p05ns": bool(max_abs_hold_mu < 0.05),
+        "spatial_flatness_rows": flatness_rows,
+        "max_abs_holdout_y_slope_ns_per_mm": round(max_abs_hold_y_slope, 6),
+        "max_holdout_peak_to_valley_ns": round(max_hold_ptv, 5),
+        "holdout_t0_down_by_period": holdout_t0_down_by_period,
+        "max_abs_holdout_mu_t0_down_ns": round(max_abs_hold_mu_t0_down, 5),
     }
 
 
@@ -640,8 +704,13 @@ def main() -> None:
     holdout_summary: dict[str, Any] = {"enabled": False}
     if args.holdout_fraction > 0.0:
         hold_ev = dict(ev)
-        # Load is_cat1/w1 if present in merged calib file for faithful Pass-2 refit on train runs
-        for extra_col in ("is_cat1", "w1"):
+        # Load optional Pass-2 columns if present in merged calib file for faithful refit on train runs
+        for extra_col in (
+            "is_cat1", "w1", "dig2_mask",
+            "Timing0_bcidtime", "Timing1_bcidtime", "Timing2_bcidtime", "Timing3_bcidtime",
+            "Timing0_status", "Timing1_status", "Timing2_status", "Timing3_status",
+            "x_at_Timing",
+        ):
             if extra_col in tf["calib_events"]:
                 hold_ev[extra_col] = tf["calib_events"][extra_col].array(library="np")
         holdout_res = run_independent_run_holdout_validation(
@@ -654,6 +723,13 @@ def main() -> None:
                 writer = csv.DictWriter(f, fieldnames=list(holdout_res["rows"][0].keys()), delimiter="\t")
                 writer.writeheader()
                 writer.writerows(holdout_res["rows"])
+        if holdout_res.get("spatial_flatness_rows"):
+            with open(out_dir / "closure_spatial_flatness_holdout.tsv", "w", newline="") as f:
+                writer = csv.DictWriter(
+                    f, fieldnames=list(holdout_res["spatial_flatness_rows"][0].keys()), delimiter="\t"
+                )
+                writer.writeheader()
+                writer.writerows(holdout_res["spatial_flatness_rows"])
         holdout_summary = {
             "enabled": True,
             "holdout_fraction": args.holdout_fraction,
@@ -663,9 +739,45 @@ def main() -> None:
             "n_holdout_events": holdout_res["n_holdout_events"],
             "max_abs_holdout_mu_ns": round(holdout_res["max_abs_holdout_mu_ns"], 5),
             "holdout_mean_under_0p05ns": holdout_res["holdout_mean_under_0p05ns"],
+            "max_abs_holdout_y_slope_ns_per_mm": holdout_res["max_abs_holdout_y_slope_ns_per_mm"],
+            "max_holdout_peak_to_valley_ns": holdout_res["max_holdout_peak_to_valley_ns"],
+            "max_abs_holdout_mu_t0_down_ns": holdout_res["max_abs_holdout_mu_t0_down_ns"],
+            "holdout_t0_down_by_period": holdout_res["holdout_t0_down_by_period"],
         }
-        print(f"[validate] Independent run-holdout closure: n_hold_runs={holdout_res['n_holdout_runs']} "
-              f"max |mu_holdout|={holdout_res['max_abs_holdout_mu_ns']:.5f} ns")
+        print(
+            f"[validate] Independent run-holdout closure: n_hold_runs={holdout_res['n_holdout_runs']} "
+            f"max |mu_holdout|={holdout_res['max_abs_holdout_mu_ns']:.5f} ns "
+            f"max |y_slope|={holdout_res['max_abs_holdout_y_slope_ns_per_mm']:.6f} ns/mm "
+            f"max P2V={holdout_res['max_holdout_peak_to_valley_ns']:.4f} ns "
+            f"max |mu(t0_down)|={holdout_res['max_abs_holdout_mu_t0_down_ns']:.5f} ns"
+        )
+
+    # Also emit in-sample per-channel y-slope & peak-to-valley flatness diagnostics
+    insample_flat_rows: list[dict[str, Any]] = []
+    for per in PERIOD_ORDER:
+        mp = is_c0 & (ev_periods == per)
+        if not np.any(mp):
+            continue
+        fmap = evaluate_spatial_flatness(
+            tcal_all[mp], trk_y_all[mp], valid_mip[mp], w0[mp], active_channels_for_period(per)
+        )
+        for cname, fdict in fmap.items():
+            insample_flat_rows.append({
+                "split": "in_sample",
+                "period": per,
+                "channel": cname,
+                "n_events": int(fdict["n_events"]),
+                "n_bins_used": int(fdict["n_bins_used"]),
+                "y_slope_ns_per_mm": f"{fdict['y_slope_ns_per_mm']:.6f}",
+                "y_slope_err_ns_per_mm": f"{fdict['y_slope_err_ns_per_mm']:.6f}",
+                "peak_to_valley_ns": f"{fdict['peak_to_valley_ns']:.5f}",
+                "max_abs_bin_mu_ns": f"{fdict['max_abs_bin_mu_ns']:.5f}",
+            })
+    if insample_flat_rows:
+        with open(out_dir / "closure_spatial_flatness_insample.tsv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(insample_flat_rows[0].keys()), delimiter="\t")
+            writer.writeheader()
+            writer.writerows(insample_flat_rows)
 
     # Paired A/B evaluation of legacy vs PS2/3 downstream mask on identical cat0 cohort
     ps23_ab_rows = evaluate_paired_ps23_ab(tcal_all, sig_all, valid_mip, is_c0, ev_periods)
@@ -844,7 +956,7 @@ def main() -> None:
 
     # Fig 2: Unwrap residual |r_unwrap| + fail rates across periods
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2), constrained_layout=True)
-    r_edges = np.linspace(0.0, 12.5, 126)
+    r_edges = np.linspace(0.0, HALF_CLOCK_PERIOD_NS, 126)
     r_cent = 0.5 * (r_edges[:-1] + r_edges[1:])
     for cname in ("VetoNu0", "Veto10", "Veto20", "Timing01", "Preshower0", "Muon0"):
         tot_h = np.zeros(125, dtype=np.float64)
@@ -854,7 +966,7 @@ def main() -> None:
                 tot_h += tf[hk].values(flow=False)
         if np.sum(tot_h) > 0:
             ax1.step(r_cent, tot_h / np.sum(tot_h), where="mid", label=cname)
-    ax1.axvline(6.25, color="red", linestyle="--", label="Cut 6.25 ns")
+    ax1.axvline(QUARTER_CLOCK_PERIOD_NS, color="red", linestyle="--", label=f"Cut {QUARTER_CLOCK_PERIOD_NS:.3f} ns")
     ax1.set_yscale("log")
     ax1.set_title(r"Full Run 3 $r_{\mathrm{unwrap}}$ Distribution (19.67B entries)")
     ax1.set_xlabel(r"$r_{\mathrm{unwrap}}$ [ns]")
@@ -877,13 +989,18 @@ def main() -> None:
     ax2.axhline(0.10, color="k", linestyle="--", label="Quirk ~0.1%")
     ax2.set_xticks(x_u)
     ax2.set_xticklabels(chs_u, rotation=35, ha="right", fontsize=8)
-    ax2.set_title(r"Step 2 $r_{\mathrm{unwrap}} > 6.25\ \mathrm{ns}$ Fail Rate [%]")
+    ax2.set_title(rf"Step 2 $r_{{\mathrm{{unwrap}}}} > {QUARTER_CLOCK_PERIOD_NS:.3f}\ \mathrm{{ns}}$ Fail Rate [%]")
     ax2.set_ylabel("Fail Rate [%]")
     if any_pos_u:
         ax2.set_yscale("log")
     else:
         ax2.set_ylim(-0.005, 0.12)
-        ax2.text(0.5, 0.45, "All 76 period-channel entries: 0 / 2.87B unwrap failures (>6.25 ns)", transform=ax2.transAxes, ha="center", va="center", fontsize=9, bbox=dict(boxstyle="round", facecolor="honeydew", alpha=0.85))
+        ax2.text(
+            0.5, 0.45,
+            f"All 76 period-channel entries: 0 / 2.87B unwrap failures (>{QUARTER_CLOCK_PERIOD_NS:.3f} ns)",
+            transform=ax2.transAxes, ha="center", va="center", fontsize=9,
+            bbox=dict(boxstyle="round", facecolor="honeydew", alpha=0.85),
+        )
     ax2.legend(fontsize=8, ncol=2)
     fig.savefig(out_dir / "fig2_unwrap_residual_and_fail_rate.png", dpi=180)
     plt.close(fig)

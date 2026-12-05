@@ -1,0 +1,63 @@
+{
+  "gpu_name": "Tesla T4",
+  "torch_version": "2.10.0",
+  "xgboost_version": "2.1.3",
+  "n_threads_cpu": 1,
+  "resolve_compute_device": {
+    "auto": [
+      "cuda",
+      "cuda"
+    ],
+    "cuda": [
+      "cuda",
+      "cuda"
+    ],
+    "cpu": [
+      "cpu",
+      "cpu"
+    ]
+  },
+  "benchmarks": [
+    {
+      "benchmark": "s3_gbdt_5fold_200k",
+      "n_events": 200000,
+      "n_features": 10,
+      "metric_name": "ROC_AUC",
+      "cpu_metric": 0.885702,
+      "cuda_metric": 0.885717,
+      "abs_diff": 1.573e-05,
+      "cpu_wall_s": 13.084,
+      "cuda_wall_s": 4.355,
+      "speedup": 3.004,
+      "parity_pass": true
+    },
+    {
+      "benchmark": "real_f7_energy_ml_3seed_400r",
+      "n_events": 256450,
+      "n_features": 62,
+      "metric_name": "R68_pct",
+      "cpu_metric": 21.9769,
+      "cuda_metric": 22.00679,
+      "abs_diff": 0.029894,
+      "cpu_wall_s": 64.903,
+      "cuda_wall_s": 9.46,
+      "speedup": 6.861,
+      "parity_pass": true
+    },
+    {
+      "benchmark": "real_faser_xgb_classifier_400r",
+      "n_events": 256450,
+      "n_features": 62,
+      "metric_name": "ROC_AUC",
+      "cpu_metric": 0.931195,
+      "cuda_metric": 0.931268,
+      "abs_diff": 7.244e-05,
+      "cpu_wall_s": 23.262,
+      "cuda_wall_s": 6.148,
+      "speedup": 3.783,
+      "parity_pass": true
+    }
+  ],
+  "all_parity_passed": true,
+  "f7_med_rel_pred_diff": 0.006389511749148369
+}

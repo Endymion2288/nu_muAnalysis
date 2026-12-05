@@ -1215,322 +1215,411 @@ namespace {
 
 using RawInputArray = std::array<TimingCalib::RawChannelInput, TimingCalib::kNumChannels>;
 
-struct TimingEventSummary {
-    TimingCalib::EventTimingOutput evt;
-    TimingCalib::DownstreamRefResult down;
-    TimingCalib::SpeedFitResult speed;
-    TimingCalib::BackwardHypoResult back;
+struct StationPairInput {
+    TimingCalib::RawChannelInput ch0;
+    TimingCalib::RawChannelInput ch1;
 };
 
-// C++17 SFINAE hooks so Analyis.cxx compiles cleanly both standalone and with the
-// extended TimingCalibration.h API (AUDIT-003/005 station-independence & GLS covariance).
-template <typename T, typename = void>
-struct HasGoodTimingStatusFn : std::false_type {};
-template <typename T>
-struct HasGoodTimingStatusFn<T, std::void_t<decltype(T::isGoodTimingWaveformStatus(0))>> : std::true_type {};
+struct NoSmearTimingRef {
+    double t0DownNoSmear{std::numeric_limits<double>::quiet_NaN()};
+    double vn0DtNoSmear{std::numeric_limits<double>::quiet_NaN()};
+    double vn1DtNoSmear{std::numeric_limits<double>::quiet_NaN()};
+};
 
-template <typename T, typename = void>
-struct HasRawStatusField : std::false_type {};
-template <typename T>
-struct HasRawStatusField<T, std::void_t<decltype(std::declval<T&>().rawStatus)>> : std::true_type {};
-
-template <typename T, typename = void>
-struct HasNStationsUsedField : std::false_type {};
-template <typename T>
-struct HasNStationsUsedField<T, std::void_t<decltype(std::declval<const T&>().nStationsUsed)>> : std::true_type {};
-
-template <typename T, typename = void>
-struct HasPassesStationGuardField : std::false_type {};
-template <typename T>
-struct HasPassesStationGuardField<T, std::void_t<decltype(std::declval<const T&>().passesStationGuard)>> : std::true_type {};
-
-template <typename T, typename = void>
-struct HasUnwrapAnomalyField : std::false_type {};
-template <typename T>
-struct HasUnwrapAnomalyField<T, std::void_t<decltype(std::declval<const T&>().unwrapInterStationAnomaly)>> : std::true_type {};
-
-template <typename T, typename = void>
-struct HasComputeDeltaTSigmaFn : std::false_type {};
-template <typename T>
-struct HasComputeDeltaTSigmaFn<T, std::void_t<decltype(T::computeDeltaTSigma(
-    std::declval<const TimingCalib::EventTimingOutput&>(),
-    std::declval<const TimingCalib::DownstreamRefResult&>(),
-    0))>> : std::true_type {};
-
-template <typename Cal = TimingCalib::TimingCalibrator>
-inline bool isGoodTimingStatusUnified(int st) noexcept {
-    if constexpr (HasGoodTimingStatusFn<Cal>::value) {
-        return Cal::isGoodTimingWaveformStatus(st);
-    } else {
-        return ReducedChargePolicy::isStrictGoodTimingStatus(st);
-    }
-}
-
-template <typename Slot>
-inline void setOptionalRawStatus(Slot& slot, int st) noexcept {
-    if constexpr (HasRawStatusField<Slot>::value) {
-        slot.rawStatus = st;
-        slot.isDigitizer2 = (st >= 0) && ((static_cast<uint32_t>(st) & ReducedChargePolicy::kWaveBitTimingShifted) != 0u);
-    }
-}
-
-inline int countDistinctDownstreamStationsFromMask(uint32_t mask) noexcept {
-    int n = 0;
-    if (mask & ((1u << 2) | (1u << 3))) ++n;                                      // Veto1
-    if (mask & ((1u << 4) | (1u << 5))) ++n;                                      // Veto2
-    if (mask & ((1u << 6) | (1u << 7))) ++n;                                      // Timing
-    if (mask & ((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11))) ++n;            // Preshower
-    if (mask & ((1u << 12) | (1u << 13))) ++n;                                    // Muon
-    return n;
-}
-
-template <typename D>
-inline int getDownstreamNStations(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return d.nStationsUsed;
-    } else {
-        return countDistinctDownstreamStationsFromMask(d.usedMask);
-    }
-}
-
-template <typename D>
-inline bool getDownstreamPassesStationGuard(const D& d) noexcept {
-    if constexpr (HasPassesStationGuardField<D>::value) {
-        return d.passesStationGuard;
-    } else {
-        return d.valid && d.nUsed >= 2 && getDownstreamNStations(d) >= 2 &&
-               std::isfinite(d.t0Ns) && std::abs(d.t0Ns) < 2.5 &&
-               (d.ndof <= 0 || (d.chi2 / static_cast<double>(std::max(d.ndof, 1))) < 10.0);
-    }
-}
-
-template <typename D>
-inline double getDownstreamT0Untrimmed(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return (d.nUsedUntrimmed > 0) ? d.t0UntrimmedNs : std::numeric_limits<double>::quiet_NaN();
-    } else {
-        return d.valid ? d.t0Ns : std::numeric_limits<double>::quiet_NaN();
-    }
-}
-
-template <typename D>
-inline double getDownstreamChi2Untrimmed(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return (d.nUsedUntrimmed > 0) ? d.chi2Untrimmed : std::numeric_limits<double>::quiet_NaN();
-    } else {
-        return d.valid ? d.chi2 : std::numeric_limits<double>::quiet_NaN();
-    }
-}
-
-template <typename D>
-inline int getDownstreamNTrimmed(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return d.nTrimmed;
-    } else {
-        return 0;
-    }
-}
-
-template <typename D>
-inline bool getDownstreamSplitValid(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return d.splitValid;
-    } else {
-        return false;
-    }
-}
-
-template <typename D>
-inline double getDownstreamSplitDiff(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return d.splitValid ? d.splitDiffNs : std::numeric_limits<double>::quiet_NaN();
-    } else {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-}
-
-template <typename D>
-inline double getDownstreamSplitPull(const D& d) noexcept {
-    if constexpr (HasNStationsUsedField<D>::value) {
-        return d.splitValid ? d.splitPull : std::numeric_limits<double>::quiet_NaN();
-    } else {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-}
-
-template <typename E>
-inline bool getEventUnwrapAnomaly(const E& evt) noexcept {
-    if constexpr (HasUnwrapAnomalyField<E>::value) {
-        return evt.unwrapInterStationAnomaly;
-    } else {
-        return false;
-    }
-}
-
-template <typename E>
-inline bool getEventSuspect16Ns(const E& evt) noexcept {
-    if constexpr (HasUnwrapAnomalyField<E>::value) {
-        return evt.hasSuspect16NsShift;
-    } else {
-        return false;
-    }
-}
-
-template <typename Cal = TimingCalib::TimingCalibrator, typename E, typename D>
-inline double computeVetoNuSigmaDt(const E& evt, const D& down, int chIdx) noexcept {
-    if constexpr (HasComputeDeltaTSigmaFn<Cal>::value) {
-        return Cal::computeDeltaTSigma(evt, down, chIdx);
-    } else {
-        const auto& cr = evt.channels[chIdx];
-        if (!down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
-        return std::hypot(cr.sigmaCalNs, down.sigmaT0Ns);
-    }
-}
-
-void extractLeadPos(const ROOT::VecOps::RVec<double>& tkPz,
-                    const ROOT::VecOps::RVec<double>& tkX,
-                    const ROOT::VecOps::RVec<double>& tkY,
-                    double& xOut,
-                    double& yOut,
-                    bool& validOut) {
+inline void extractPosAtIdx(Int_t idx,
+                            const ROOT::VecOps::RVec<double>& tkX,
+                            const ROOT::VecOps::RVec<double>& tkY,
+                            double& xOut,
+                            double& yOut,
+                            bool& validOut) noexcept {
     xOut = 999999.0;
     yOut = 999999.0;
     validOut = false;
-    if (tkPz.empty()) return;
-    const long idx = static_cast<long>(ROOT::VecOps::ArgMax(tkPz));
-    if (idx < 0 || idx >= static_cast<long>(tkX.size()) || idx >= static_cast<long>(tkY.size())) return;
-    const double x = tkX[idx];
-    const double y = tkY[idx];
+    if (idx < 0 || idx >= static_cast<Int_t>(tkX.size()) || idx >= static_cast<Int_t>(tkY.size())) return;
+    const double x = tkX[static_cast<std::size_t>(idx)];
+    const double y = tkY[static_cast<std::size_t>(idx)];
     if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) >= 1000.0 || std::abs(y) >= 1000.0) return;
     xOut = x;
     yOut = y;
     validOut = true;
 }
 
-void attachSingleChannel(Analysis& owner,
-                         TimingCalib::TimingChannel ch,
-                         const std::string& prefix,
-                         const std::string& xCol,
-                         const std::string& yCol,
-                         const std::string& origin) {
-    const int chIdx = static_cast<int>(ch);
-    owner.Redefine("_timing_raw_inputs",
-        [chIdx](const RawInputArray& prev,
-                Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t qRaw, Float_t width,
-                const ROOT::VecOps::RVec<double>& tkPz,
-                const ROOT::VecOps::RVec<double>& tkX,
-                const ROOT::VecOps::RVec<double>& tkY) -> RawInputArray {
-            RawInputArray out = prev;
-            auto& slot = out[chIdx];
-            slot.present = true;
-            slot.goodStatus = isGoodTimingStatusUnified(st);
-            setOptionalRawStatus(slot, st);
-            slot.bcidTime = static_cast<double>(bcid);
-            slot.triggerTime = static_cast<double>(trig);
-            slot.localTime = static_cast<double>(loc);
-            slot.rawCharge = static_cast<double>(qRaw);
-            slot.width = static_cast<double>(width);
-            extractLeadPos(tkPz, tkX, tkY, slot.xMm, slot.yMm, slot.validPos);
-            return out;
-        },
-        {"_timing_raw_inputs",
-         prefix + "_status", prefix + "_bcidtime", prefix + "_triggertime",
-         prefix + "_localtime", prefix + "_raw_charge", prefix + "_width",
-         "Track_pz0", xCol, yCol},
-        origin);
+inline TimingCalib::RawChannelInput makeRawSingleData(Int_t st,
+                                                      Float_t bcid,
+                                                      Float_t trig,
+                                                      Float_t loc,
+                                                      Float_t qRaw,
+                                                      Float_t width,
+                                                      double xMm,
+                                                      double yMm,
+                                                      bool validPos) noexcept {
+    TimingCalib::RawChannelInput slot;
+    slot.present = true;
+    slot.goodStatus = TimingCalib::TimingCalibrator::isGoodTimingWaveformStatus(st);
+    slot.rawStatus = st;
+    slot.isDigitizer2 = TimingCalib::TimingCalibrator::isDigitizer2Status(st);
+    slot.bcidTime = static_cast<double>(bcid);
+    slot.triggerTime = static_cast<double>(trig);
+    slot.localTime = static_cast<double>(loc);
+    slot.rawCharge = static_cast<double>(qRaw);
+    slot.width = static_cast<double>(width);
+    slot.xMm = xMm;
+    slot.yMm = yMm;
+    slot.validPos = validPos;
+    return slot;
 }
 
-void attachSingleChannelMC(Analysis& owner,
-                           TimingCalib::TimingChannel ch,
-                           const std::string& prefix,
-                           const std::string& xCol,
-                           const std::string& yCol,
-                           const std::string& origin) {
-    const int chIdx = static_cast<int>(ch);
-    owner.Redefine("_timing_raw_inputs",
-        [chIdx](const RawInputArray& prev,
-                Int_t st, Float_t loc, Float_t qRaw, Float_t width,
-                const ROOT::VecOps::RVec<double>& tkPz,
-                const ROOT::VecOps::RVec<double>& tkX,
-                const ROOT::VecOps::RVec<double>& tkY) -> RawInputArray {
-            RawInputArray out = prev;
-            auto& slot = out[chIdx];
-            slot.present = true;
-            slot.goodStatus = isGoodTimingStatusUnified(st);
-            setOptionalRawStatus(slot, st);
-            slot.localTime = static_cast<double>(loc);
-            slot.rawCharge = static_cast<double>(qRaw);
-            slot.width = static_cast<double>(width);
-            extractLeadPos(tkPz, tkX, tkY, slot.xMm, slot.yMm, slot.validPos);
-            return out;
-        },
-        {"_timing_raw_inputs",
-         prefix + "_status", prefix + "_localtime",
-         prefix + "_raw_charge", prefix + "_width",
-         "Track_pz0", xCol, yCol},
-        origin);
+inline TimingCalib::RawChannelInput makeRawSingleMC(Int_t st,
+                                                    Float_t loc,
+                                                    Float_t qRaw,
+                                                    Float_t width,
+                                                    double xMm,
+                                                    double yMm,
+                                                    bool validPos) noexcept {
+    TimingCalib::RawChannelInput slot;
+    slot.present = true;
+    slot.goodStatus = TimingCalib::TimingCalibrator::isGoodTimingWaveformStatus(st);
+    slot.rawStatus = st;
+    slot.isDigitizer2 = TimingCalib::TimingCalibrator::isDigitizer2Status(st);
+    slot.localTime = static_cast<double>(loc);
+    slot.rawCharge = static_cast<double>(qRaw);
+    slot.width = static_cast<double>(width);
+    slot.xMm = xMm;
+    slot.yMm = yMm;
+    slot.validPos = validPos;
+    return slot;
 }
 
-void attachTimingPair(Analysis& owner,
-                      TimingCalib::TimingChannel ch,
-                      const std::string& prefix0,
-                      const std::string& prefix1,
-                      const std::string& origin) {
-    const int chIdx = static_cast<int>(ch);
-    owner.Redefine("_timing_raw_inputs",
-        [chIdx](const RawInputArray& prev,
-                Int_t st0, Float_t bcid0, Float_t trig0, Float_t loc0, Float_t q0, Float_t w0,
-                Int_t st1, Float_t bcid1, Float_t trig1, Float_t loc1, Float_t q1, Float_t w1,
-                const ROOT::VecOps::RVec<double>& tkPz,
-                const ROOT::VecOps::RVec<double>& tkX,
-                const ROOT::VecOps::RVec<double>& tkY) -> RawInputArray {
-            RawInputArray out = prev;
-            double xMm = 999999.0, yMm = 999999.0;
-            bool validPos = false;
-            extractLeadPos(tkPz, tkX, tkY, xMm, yMm, validPos);
-            out[chIdx] = TimingCalib::TimingCalibrator::combineTimingPair(
-                isGoodTimingStatusUnified(st0), bcid0, trig0, loc0, q0, w0,
-                isGoodTimingStatusUnified(st1), bcid1, trig1, loc1, q1, w1,
-                xMm, yMm, validPos);
-            return out;
-        },
-        {"_timing_raw_inputs",
-         prefix0 + "_status", prefix0 + "_bcidtime", prefix0 + "_triggertime",
-         prefix0 + "_localtime", prefix0 + "_raw_charge", prefix0 + "_width",
-         prefix1 + "_status", prefix1 + "_bcidtime", prefix1 + "_triggertime",
-         prefix1 + "_localtime", prefix1 + "_raw_charge", prefix1 + "_width",
-         "Track_pz0", "Track_X_atTrig", "Track_Y_atTrig"},
-        origin);
+inline bool hasSingleChannelCols(Analysis& owner,
+                                 bool sampleIsMC,
+                                 const std::string& pfx,
+                                 const std::string& xCol,
+                                 const std::string& yCol) {
+    if (!owner.isColumnDefined(pfx + "_status") ||
+        !owner.isColumnDefined(pfx + "_localtime") ||
+        !owner.isColumnDefined(pfx + "_raw_charge") ||
+        !owner.isColumnDefined(pfx + "_width") ||
+        !owner.isColumnDefined(xCol) ||
+        !owner.isColumnDefined(yCol)) {
+        return false;
+    }
+    if (!sampleIsMC &&
+        (!owner.isColumnDefined(pfx + "_bcidtime") || !owner.isColumnDefined(pfx + "_triggertime"))) {
+        return false;
+    }
+    return true;
 }
 
-void attachTimingPairMC(Analysis& owner,
-                        TimingCalib::TimingChannel ch,
-                        const std::string& prefix0,
-                        const std::string& prefix1,
-                        const std::string& origin) {
-    const int chIdx = static_cast<int>(ch);
-    owner.Redefine("_timing_raw_inputs",
-        [chIdx](const RawInputArray& prev,
-                Int_t st0, Float_t loc0, Float_t q0, Float_t w0,
-                Int_t st1, Float_t loc1, Float_t q1, Float_t w1,
-                const ROOT::VecOps::RVec<double>& tkPz,
-                const ROOT::VecOps::RVec<double>& tkX,
-                const ROOT::VecOps::RVec<double>& tkY) -> RawInputArray {
-            RawInputArray out = prev;
-            double xMm = 999999.0, yMm = 999999.0;
-            bool validPos = false;
-            extractLeadPos(tkPz, tkX, tkY, xMm, yMm, validPos);
-            out[chIdx] = TimingCalib::TimingCalibrator::combineTimingPairMC(
-                isGoodTimingStatusUnified(st0), loc0, q0, w0,
-                isGoodTimingStatusUnified(st1), loc1, q1, w1,
-                xMm, yMm, validPos);
-            return out;
-        },
-        {"_timing_raw_inputs",
-         prefix0 + "_status", prefix0 + "_localtime", prefix0 + "_raw_charge", prefix0 + "_width",
-         prefix1 + "_status", prefix1 + "_localtime", prefix1 + "_raw_charge", prefix1 + "_width",
-         "Track_pz0", "Track_X_atTrig", "Track_Y_atTrig"},
-        origin);
+void defineSharedPosStationPair(Analysis& owner,
+                                bool sampleIsMC,
+                                const std::string& colName,
+                                const std::string& pfx0,
+                                bool allow0,
+                                const std::string& pfx1,
+                                bool allow1,
+                                const std::string& xCol,
+                                const std::string& yCol,
+                                const std::string& origin) {
+    const bool has0 = allow0 && hasSingleChannelCols(owner, sampleIsMC, pfx0, xCol, yCol);
+    const bool has1 = allow1 && hasSingleChannelCols(owner, sampleIsMC, pfx1, xCol, yCol);
+
+    if (!has0 && !has1) {
+        owner.Define(colName, [](UInt_t) -> StationPairInput { return StationPairInput{}; }, {"_run_u32"}, ALL, origin);
+        return;
+    }
+
+    if (!sampleIsMC) {
+        if (has0 && has1) {
+            owner.Define(colName,
+                [](Int_t idx,
+                   const ROOT::VecOps::RVec<double>& tkX,
+                   const ROOT::VecOps::RVec<double>& tkY,
+                   Int_t st0, Float_t bcid0, Float_t trig0, Float_t loc0, Float_t q0, Float_t w0,
+                   Int_t st1, Float_t bcid1, Float_t trig1, Float_t loc1, Float_t q1, Float_t w1) -> StationPairInput {
+                    double xMm = 999999.0, yMm = 999999.0;
+                    bool validPos = false;
+                    extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                    return StationPairInput{
+                        makeRawSingleData(st0, bcid0, trig0, loc0, q0, w0, xMm, yMm, validPos),
+                        makeRawSingleData(st1, bcid1, trig1, loc1, q1, w1, xMm, yMm, validPos)
+                    };
+                },
+                {"_timing_lead_trk_idx", xCol, yCol,
+                 pfx0 + "_status", pfx0 + "_bcidtime", pfx0 + "_triggertime",
+                 pfx0 + "_localtime", pfx0 + "_raw_charge", pfx0 + "_width",
+                 pfx1 + "_status", pfx1 + "_bcidtime", pfx1 + "_triggertime",
+                 pfx1 + "_localtime", pfx1 + "_raw_charge", pfx1 + "_width"},
+                ALL, origin);
+        } else {
+            const std::string& pfx = has0 ? pfx0 : pfx1;
+            const bool fillFirst = has0;
+            owner.Define(colName,
+                [fillFirst](Int_t idx,
+                            const ROOT::VecOps::RVec<double>& tkX,
+                            const ROOT::VecOps::RVec<double>& tkY,
+                            Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t q, Float_t w) -> StationPairInput {
+                    double xMm = 999999.0, yMm = 999999.0;
+                    bool validPos = false;
+                    extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                    StationPairInput out;
+                    const auto slot = makeRawSingleData(st, bcid, trig, loc, q, w, xMm, yMm, validPos);
+                    if (fillFirst) out.ch0 = slot;
+                    else           out.ch1 = slot;
+                    return out;
+                },
+                {"_timing_lead_trk_idx", xCol, yCol,
+                 pfx + "_status", pfx + "_bcidtime", pfx + "_triggertime",
+                 pfx + "_localtime", pfx + "_raw_charge", pfx + "_width"},
+                ALL, origin);
+        }
+    } else {
+        if (has0 && has1) {
+            owner.Define(colName,
+                [](Int_t idx,
+                   const ROOT::VecOps::RVec<double>& tkX,
+                   const ROOT::VecOps::RVec<double>& tkY,
+                   Int_t st0, Float_t loc0, Float_t q0, Float_t w0,
+                   Int_t st1, Float_t loc1, Float_t q1, Float_t w1) -> StationPairInput {
+                    double xMm = 999999.0, yMm = 999999.0;
+                    bool validPos = false;
+                    extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                    return StationPairInput{
+                        makeRawSingleMC(st0, loc0, q0, w0, xMm, yMm, validPos),
+                        makeRawSingleMC(st1, loc1, q1, w1, xMm, yMm, validPos)
+                    };
+                },
+                {"_timing_lead_trk_idx", xCol, yCol,
+                 pfx0 + "_status", pfx0 + "_localtime", pfx0 + "_raw_charge", pfx0 + "_width",
+                 pfx1 + "_status", pfx1 + "_localtime", pfx1 + "_raw_charge", pfx1 + "_width"},
+                ALL, origin);
+        } else {
+            const std::string& pfx = has0 ? pfx0 : pfx1;
+            const bool fillFirst = has0;
+            owner.Define(colName,
+                [fillFirst](Int_t idx,
+                            const ROOT::VecOps::RVec<double>& tkX,
+                            const ROOT::VecOps::RVec<double>& tkY,
+                            Int_t st, Float_t loc, Float_t q, Float_t w) -> StationPairInput {
+                    double xMm = 999999.0, yMm = 999999.0;
+                    bool validPos = false;
+                    extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                    StationPairInput out;
+                    const auto slot = makeRawSingleMC(st, loc, q, w, xMm, yMm, validPos);
+                    if (fillFirst) out.ch0 = slot;
+                    else           out.ch1 = slot;
+                    return out;
+                },
+                {"_timing_lead_trk_idx", xCol, yCol,
+                 pfx + "_status", pfx + "_localtime", pfx + "_raw_charge", pfx + "_width"},
+                ALL, origin);
+        }
+    }
+}
+
+void defineSplitPosStationPair(Analysis& owner,
+                               bool sampleIsMC,
+                               const std::string& colName,
+                               const std::string& pfx0,
+                               const std::string& xCol0,
+                               const std::string& yCol0,
+                               bool allow0,
+                               const std::string& pfx1,
+                               const std::string& xCol1,
+                               const std::string& yCol1,
+                               bool allow1,
+                               const std::string& origin) {
+    const bool has0 = allow0 && hasSingleChannelCols(owner, sampleIsMC, pfx0, xCol0, yCol0);
+    const bool has1 = allow1 && hasSingleChannelCols(owner, sampleIsMC, pfx1, xCol1, yCol1);
+
+    if (!has0 && !has1) {
+        owner.Define(colName, [](UInt_t) -> StationPairInput { return StationPairInput{}; }, {"_run_u32"}, ALL, origin);
+        return;
+    }
+
+    if (!sampleIsMC) {
+        if (has0 && has1) {
+            owner.Define(colName,
+                [](Int_t idx,
+                   const ROOT::VecOps::RVec<double>& tkX0, const ROOT::VecOps::RVec<double>& tkY0,
+                   Int_t st0, Float_t bcid0, Float_t trig0, Float_t loc0, Float_t q0, Float_t w0,
+                   const ROOT::VecOps::RVec<double>& tkX1, const ROOT::VecOps::RVec<double>& tkY1,
+                   Int_t st1, Float_t bcid1, Float_t trig1, Float_t loc1, Float_t q1, Float_t w1) -> StationPairInput {
+                    double x0 = 999999.0, y0 = 999999.0;
+                    double x1 = 999999.0, y1 = 999999.0;
+                    bool v0 = false, v1 = false;
+                    extractPosAtIdx(idx, tkX0, tkY0, x0, y0, v0);
+                    extractPosAtIdx(idx, tkX1, tkY1, x1, y1, v1);
+                    return StationPairInput{
+                        makeRawSingleData(st0, bcid0, trig0, loc0, q0, w0, x0, y0, v0),
+                        makeRawSingleData(st1, bcid1, trig1, loc1, q1, w1, x1, y1, v1)
+                    };
+                },
+                {"_timing_lead_trk_idx",
+                 xCol0, yCol0,
+                 pfx0 + "_status", pfx0 + "_bcidtime", pfx0 + "_triggertime",
+                 pfx0 + "_localtime", pfx0 + "_raw_charge", pfx0 + "_width",
+                 xCol1, yCol1,
+                 pfx1 + "_status", pfx1 + "_bcidtime", pfx1 + "_triggertime",
+                 pfx1 + "_localtime", pfx1 + "_raw_charge", pfx1 + "_width"},
+                ALL, origin);
+        } else {
+            const std::string& pfx = has0 ? pfx0 : pfx1;
+            const std::string& xCol = has0 ? xCol0 : xCol1;
+            const std::string& yCol = has0 ? yCol0 : yCol1;
+            const bool fillFirst = has0;
+            owner.Define(colName,
+                [fillFirst](Int_t idx,
+                            const ROOT::VecOps::RVec<double>& tkX,
+                            const ROOT::VecOps::RVec<double>& tkY,
+                            Int_t st, Float_t bcid, Float_t trig, Float_t loc, Float_t q, Float_t w) -> StationPairInput {
+                    double xMm = 999999.0, yMm = 999999.0;
+                    bool validPos = false;
+                    extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                    StationPairInput out;
+                    const auto slot = makeRawSingleData(st, bcid, trig, loc, q, w, xMm, yMm, validPos);
+                    if (fillFirst) out.ch0 = slot;
+                    else           out.ch1 = slot;
+                    return out;
+                },
+                {"_timing_lead_trk_idx", xCol, yCol,
+                 pfx + "_status", pfx + "_bcidtime", pfx + "_triggertime",
+                 pfx + "_localtime", pfx + "_raw_charge", pfx + "_width"},
+                ALL, origin);
+        }
+    } else {
+        if (has0 && has1) {
+            owner.Define(colName,
+                [](Int_t idx,
+                   const ROOT::VecOps::RVec<double>& tkX0, const ROOT::VecOps::RVec<double>& tkY0,
+                   Int_t st0, Float_t loc0, Float_t q0, Float_t w0,
+                   const ROOT::VecOps::RVec<double>& tkX1, const ROOT::VecOps::RVec<double>& tkY1,
+                   Int_t st1, Float_t loc1, Float_t q1, Float_t w1) -> StationPairInput {
+                    double x0 = 999999.0, y0 = 999999.0;
+                    double x1 = 999999.0, y1 = 999999.0;
+                    bool v0 = false, v1 = false;
+                    extractPosAtIdx(idx, tkX0, tkY0, x0, y0, v0);
+                    extractPosAtIdx(idx, tkX1, tkY1, x1, y1, v1);
+                    return StationPairInput{
+                        makeRawSingleMC(st0, loc0, q0, w0, x0, y0, v0),
+                        makeRawSingleMC(st1, loc1, q1, w1, x1, y1, v1)
+                    };
+                },
+                {"_timing_lead_trk_idx",
+                 xCol0, yCol0, pfx0 + "_status", pfx0 + "_localtime", pfx0 + "_raw_charge", pfx0 + "_width",
+                 xCol1, yCol1, pfx1 + "_status", pfx1 + "_localtime", pfx1 + "_raw_charge", pfx1 + "_width"},
+                ALL, origin);
+        } else {
+            const std::string& pfx = has0 ? pfx0 : pfx1;
+            const std::string& xCol = has0 ? xCol0 : xCol1;
+            const std::string& yCol = has0 ? yCol0 : yCol1;
+            const bool fillFirst = has0;
+            owner.Define(colName,
+                [fillFirst](Int_t idx,
+                            const ROOT::VecOps::RVec<double>& tkX,
+                            const ROOT::VecOps::RVec<double>& tkY,
+                            Int_t st, Float_t loc, Float_t q, Float_t w) -> StationPairInput {
+                    double xMm = 999999.0, yMm = 999999.0;
+                    bool validPos = false;
+                    extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                    StationPairInput out;
+                    const auto slot = makeRawSingleMC(st, loc, q, w, xMm, yMm, validPos);
+                    if (fillFirst) out.ch0 = slot;
+                    else           out.ch1 = slot;
+                    return out;
+                },
+                {"_timing_lead_trk_idx", xCol, yCol,
+                 pfx + "_status", pfx + "_localtime", pfx + "_raw_charge", pfx + "_width"},
+                ALL, origin);
+        }
+    }
+}
+
+void defineTimingPairNode(Analysis& owner,
+                          bool sampleIsMC,
+                          const std::string& colName,
+                          int pairIdx,
+                          const std::string& prefix0,
+                          const std::string& prefix1,
+                          const std::shared_ptr<const TimingCalib::TimingCalibrator>& calib,
+                          const std::string& origin) {
+    const bool hasBoth =
+        hasSingleChannelCols(owner, sampleIsMC, prefix0, "Track_X_atTrig", "Track_Y_atTrig") &&
+        hasSingleChannelCols(owner, sampleIsMC, prefix1, "Track_X_atTrig", "Track_Y_atTrig");
+    if (!hasBoth) {
+        owner.Define(colName,
+            [](UInt_t) -> TimingCalib::RawChannelInput { return TimingCalib::RawChannelInput{}; },
+            {"_run_u32"}, ALL, origin);
+        return;
+    }
+
+    if (!sampleIsMC) {
+        owner.Define(colName,
+            [calib, pairIdx](UInt_t run,
+                             Int_t idx,
+                             const ROOT::VecOps::RVec<double>& tkX,
+                             const ROOT::VecOps::RVec<double>& tkY,
+                             Int_t st0, Float_t bcid0, Float_t trig0, Float_t loc0, Float_t q0, Float_t w0,
+                             Int_t st1, Float_t bcid1, Float_t trig1, Float_t loc1, Float_t q1, Float_t w1) -> TimingCalib::RawChannelInput {
+                double xMm = 999999.0, yMm = 999999.0;
+                bool validPos = false;
+                extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                const std::string period = TimingCalib::TimingCalibrator::periodForDataRun(static_cast<int>(run));
+                const TimingCalib::TimingPairCalib* pairCal = calib->getDataTimingPairCalib(period, pairIdx);
+                return TimingCalib::TimingCalibrator::combineTimingPairWithStatus(
+                    st0, bcid0, trig0, loc0, q0, w0,
+                    st1, bcid1, trig1, loc1, q1, w1,
+                    xMm, yMm, validPos, pairCal);
+            },
+            {"_run_u32", "_timing_lead_trk_idx", "Track_X_atTrig", "Track_Y_atTrig",
+             prefix0 + "_status", prefix0 + "_bcidtime", prefix0 + "_triggertime",
+             prefix0 + "_localtime", prefix0 + "_raw_charge", prefix0 + "_width",
+             prefix1 + "_status", prefix1 + "_bcidtime", prefix1 + "_triggertime",
+             prefix1 + "_localtime", prefix1 + "_raw_charge", prefix1 + "_width"},
+            ALL, origin);
+    } else {
+        owner.Define(colName,
+            [calib, pairIdx](UInt_t run,
+                             Int_t idx,
+                             const ROOT::VecOps::RVec<double>& tkX,
+                             const ROOT::VecOps::RVec<double>& tkY,
+                             Int_t st0, Float_t loc0, Float_t q0, Float_t w0,
+                             Int_t st1, Float_t loc1, Float_t q1, Float_t w1) -> TimingCalib::RawChannelInput {
+                double xMm = 999999.0, yMm = 999999.0;
+                bool validPos = false;
+                extractPosAtIdx(idx, tkX, tkY, xMm, yMm, validPos);
+                const TimingCalib::TimingPairCalib* pairCal = calib->getMcTimingPairCalib(static_cast<int>(run), pairIdx);
+                return TimingCalib::TimingCalibrator::combineTimingPairMCWithStatus(
+                    st0, loc0, q0, w0,
+                    st1, loc1, q1, w1,
+                    xMm, yMm, validPos, pairCal);
+            },
+            {"_run_u32", "_timing_lead_trk_idx", "Track_X_atTrig", "Track_Y_atTrig",
+             prefix0 + "_status", prefix0 + "_localtime", prefix0 + "_raw_charge", prefix0 + "_width",
+             prefix1 + "_status", prefix1 + "_localtime", prefix1 + "_raw_charge", prefix1 + "_width"},
+            ALL, origin);
+    }
+}
+
+inline std::string resolveEventPeriod(const TimingCalib::EventTimingOutput& evt, UInt_t run, bool sampleIsMC) {
+    if (!evt.resolvedTargetPeriod.empty()) return evt.resolvedTargetPeriod;
+    return sampleIsMC ? std::string{} : TimingCalib::TimingCalibrator::periodForDataRun(static_cast<int>(run));
+}
+
+inline TimingCalib::DownstreamRefResult fitDownstreamRefFromEvt(
+    const TimingCalib::TimingCalibrator& calib,
+    UInt_t run,
+    bool sampleIsMC,
+    const TimingCalib::EventTimingOutput& evt,
+    const RawInputArray& inputs) {
+    const auto& t01In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing01)];
+    const auto& t23In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing23)];
+    const double leadYTrig = t01In.validPos ? t01In.yMm
+                                            : (t23In.validPos ? t23In.yMm : std::numeric_limits<double>::quiet_NaN());
+    const std::string period = resolveEventPeriod(evt, run, sampleIsMC);
+    const TimingCalib::TimingCovarianceModel cov = calib.periodCovarianceModel(period);
+    return TimingCalib::TimingCalibrator::fitDownstreamReferenceMode(
+        evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs,
+        TimingCalib::TimingCalibrator::defaultDownstreamMask(), 0u, cov);
 }
 
 } // namespace
@@ -1582,157 +1671,307 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
         }
     }
 
+    const auto calib = m_timingCalib;
+    const bool sampleIsMC = isMC;
+
+    // Cached lead track index evaluated ONCE per event (avoids redundant ArgMax across 14+ channels)
+    if (isColumnDefined("Track_pz0")) {
+        Define("_timing_lead_trk_idx",
+            [](const ROOT::VecOps::RVec<double>& tkPz) -> Int_t {
+                return tkPz.empty() ? -1 : static_cast<Int_t>(ROOT::VecOps::ArgMax(tkPz));
+            },
+            {"Track_pz0"}, ALL, origin);
+    } else {
+        Define("_timing_lead_trk_idx", [](UInt_t) -> Int_t { return -1; }, {"_run_u32"}, ALL, origin);
+    }
+    m_internalTimingColumns.push_back("_timing_lead_trk_idx");
+
+    // Compact station-level raw input packing (no repeated full-array Redefine copies)
+    defineSharedPosStationPair(
+        *this, sampleIsMC, "_timing_st_vn",
+        "VetoNu0", true, "VetoNu1", true,
+        "Track_X_atVetoNu", "Track_Y_atVetoNu", origin);
+    defineSharedPosStationPair(
+        *this, sampleIsMC, "_timing_st_v1",
+        "Veto10", true, "Veto11", hasNativeVeto11,
+        "Track_X_atVetoStation1", "Track_Y_atVetoStation1", origin);
+    defineSharedPosStationPair(
+        *this, sampleIsMC, "_timing_st_v2",
+        "Veto20", true, "Veto21", true,
+        "Track_X_atVetoStation2", "Track_Y_atVetoStation2", origin);
+    defineTimingPairNode(
+        *this, sampleIsMC, "_timing_ch_t01", 0, "Timing0", "Timing1", calib, origin);
+    defineTimingPairNode(
+        *this, sampleIsMC, "_timing_ch_t23", 1, "Timing2", "Timing3", calib, origin);
+    defineSplitPosStationPair(
+        *this, sampleIsMC, "_timing_st_ps01",
+        "Preshower0", "Track_X_atPreshower1", "Track_Y_atPreshower1", true,
+        "Preshower1", "Track_X_atPreshower2", "Track_Y_atPreshower2", true,
+        origin);
+    defineSplitPosStationPair(
+        *this, sampleIsMC, "_timing_st_ps23",
+        "Preshower2", "Track_X_atPreshower1", "Track_Y_atPreshower1", hasPreshower23,
+        "Preshower3", "Track_X_atPreshower2", "Track_Y_atPreshower2", hasPreshower23,
+        origin);
+    defineSplitPosStationPair(
+        *this, sampleIsMC, "_timing_st_mu01",
+        "Muon0", "Track_X_atMuon1", "Track_Y_atMuon1", hasMuon,
+        "Muon1", "Track_X_atMuon2", "Track_Y_atMuon2", hasMuon,
+        origin);
+
+    for (const char* stCol : {"_timing_st_vn", "_timing_st_v1", "_timing_st_v2",
+                              "_timing_ch_t01", "_timing_ch_t23",
+                              "_timing_st_ps01", "_timing_st_ps23", "_timing_st_mu01"}) {
+        m_internalTimingColumns.push_back(stCol);
+    }
+
     Define("_timing_raw_inputs",
-        [](UInt_t) -> RawInputArray { return RawInputArray{}; },
-        {"_run_u32"}, ALL, origin);
+        [](const StationPairInput& vn,
+           const StationPairInput& v1,
+           const StationPairInput& v2,
+           const TimingCalib::RawChannelInput& t01,
+           const TimingCalib::RawChannelInput& t23,
+           const StationPairInput& ps01,
+           const StationPairInput& ps23,
+           const StationPairInput& mu01) -> RawInputArray {
+            RawInputArray out{};
+            out[static_cast<int>(TimingCalib::TimingChannel::VetoNu0)]    = vn.ch0;
+            out[static_cast<int>(TimingCalib::TimingChannel::VetoNu1)]    = vn.ch1;
+            out[static_cast<int>(TimingCalib::TimingChannel::Veto10)]     = v1.ch0;
+            out[static_cast<int>(TimingCalib::TimingChannel::Veto11)]     = v1.ch1;
+            out[static_cast<int>(TimingCalib::TimingChannel::Veto20)]     = v2.ch0;
+            out[static_cast<int>(TimingCalib::TimingChannel::Veto21)]     = v2.ch1;
+            out[static_cast<int>(TimingCalib::TimingChannel::Timing01)]   = t01;
+            out[static_cast<int>(TimingCalib::TimingChannel::Timing23)]   = t23;
+            out[static_cast<int>(TimingCalib::TimingChannel::Preshower0)] = ps01.ch0;
+            out[static_cast<int>(TimingCalib::TimingChannel::Preshower1)] = ps01.ch1;
+            out[static_cast<int>(TimingCalib::TimingChannel::Preshower2)] = ps23.ch0;
+            out[static_cast<int>(TimingCalib::TimingChannel::Preshower3)] = ps23.ch1;
+            out[static_cast<int>(TimingCalib::TimingChannel::Muon0)]      = mu01.ch0;
+            out[static_cast<int>(TimingCalib::TimingChannel::Muon1)]      = mu01.ch1;
+            return out;
+        },
+        {"_timing_st_vn", "_timing_st_v1", "_timing_st_v2",
+         "_timing_ch_t01", "_timing_ch_t23",
+         "_timing_st_ps01", "_timing_st_ps23", "_timing_st_mu01"},
+        ALL, origin);
     m_internalTimingColumns.push_back("_timing_raw_inputs");
 
-    struct SingleSpec {
-        TimingCalib::TimingChannel ch;
-        const char* prefix;
-        const char* xCol;
-        const char* yCol;
-        bool present;
-    };
-    const std::vector<SingleSpec> singles = {
-        {TimingCalib::TimingChannel::VetoNu0,    "VetoNu0",    "Track_X_atVetoNu",       "Track_Y_atVetoNu",       true},
-        {TimingCalib::TimingChannel::VetoNu1,    "VetoNu1",    "Track_X_atVetoNu",       "Track_Y_atVetoNu",       true},
-        {TimingCalib::TimingChannel::Veto10,     "Veto10",     "Track_X_atVetoStation1", "Track_Y_atVetoStation1", true},
-        {TimingCalib::TimingChannel::Veto11,     "Veto11",     "Track_X_atVetoStation1", "Track_Y_atVetoStation1", hasNativeVeto11},
-        {TimingCalib::TimingChannel::Veto20,     "Veto20",     "Track_X_atVetoStation2", "Track_Y_atVetoStation2", true},
-        {TimingCalib::TimingChannel::Veto21,     "Veto21",     "Track_X_atVetoStation2", "Track_Y_atVetoStation2", true},
-        {TimingCalib::TimingChannel::Preshower0, "Preshower0", "Track_X_atPreshower1",   "Track_Y_atPreshower1",   true},
-        {TimingCalib::TimingChannel::Preshower1, "Preshower1", "Track_X_atPreshower2",   "Track_Y_atPreshower2",   true},
-        {TimingCalib::TimingChannel::Preshower2, "Preshower2", "Track_X_atPreshower1",   "Track_Y_atPreshower1",   hasPreshower23},
-        {TimingCalib::TimingChannel::Preshower3, "Preshower3", "Track_X_atPreshower2",   "Track_Y_atPreshower2",   hasPreshower23},
-        {TimingCalib::TimingChannel::Muon0,      "Muon0",      "Track_X_atMuon1",        "Track_Y_atMuon1",        hasMuon},
-        {TimingCalib::TimingChannel::Muon1,      "Muon1",      "Track_X_atMuon2",        "Track_Y_atMuon2",        hasMuon},
-    };
-
-    for (const auto& s : singles) {
-        if (!s.present) continue;
-        const std::string pfx = s.prefix;
-        if (!isColumnDefined(pfx + "_status") || !isColumnDefined(s.xCol) || !isColumnDefined(s.yCol)) {
-            continue;
-        }
-        if (!isMC) {
-            if (!isColumnDefined(pfx + "_bcidtime") || !isColumnDefined(pfx + "_triggertime")) continue;
-            attachSingleChannel(*this, s.ch, pfx, s.xCol, s.yCol, origin);
-        } else {
-            if (!isColumnDefined(pfx + "_localtime")) continue;
-            attachSingleChannelMC(*this, s.ch, pfx, s.xCol, s.yCol, origin);
-        }
-    }
-    if (!isMC) {
-        attachTimingPair(*this, TimingCalib::TimingChannel::Timing01, "Timing0", "Timing1", origin);
-        attachTimingPair(*this, TimingCalib::TimingChannel::Timing23, "Timing2", "Timing3", origin);
-    } else {
-        attachTimingPairMC(*this, TimingCalib::TimingChannel::Timing01, "Timing0", "Timing1", origin);
-        attachTimingPairMC(*this, TimingCalib::TimingChannel::Timing23, "Timing2", "Timing3", origin);
-    }
-
-    const auto calib = m_timingCalib;
     const bool hasRedQ = (m_reducedChargeSource != ReducedChargeSource::None);
     const std::string q0Col = hasRedQ ? "VetoNu0_reduced_charge" : "_vn0_raw_f32";
     const std::string q1Col = hasRedQ ? "VetoNu1_reduced_charge" : "_vn1_raw_f32";
-    if (!isMC) {
-        Define("_timing_evt_summary",
-            [calib](UInt_t run, const RawInputArray& inputs, bool za0, bool za1) -> TimingEventSummary {
-                TimingEventSummary s;
-                s.evt = calib->calibrateDataEvent(static_cast<int>(run), inputs, calib->hasTofMaps(), true);
-                const auto& t01In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing01)];
-                const auto& t23In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing23)];
-                const double leadYTrig = t01In.validPos ? t01In.yMm
-                                                        : (t23In.validPos ? t23In.yMm : std::numeric_limits<double>::quiet_NaN());
-                s.down = TimingCalib::TimingCalibrator::fitDownstreamReferenceMode(
-                    s.evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs);
-                s.speed = TimingCalib::TimingCalibrator::fitSpeedAndArrival(s.evt);
-                s.back = TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(s.evt, s.down, !za0, !za1);
-                return s;
+
+    if (!sampleIsMC) {
+        Define("_timing_event_out",
+            [calib](UInt_t run, const RawInputArray& inputs) -> TimingCalib::EventTimingOutput {
+                return calib->calibrateDataEvent(static_cast<int>(run), inputs, calib->hasTofMaps(), true);
             },
-            {"_run_u32", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"}, ALL, origin);
+            {"_run_u32", "_timing_raw_inputs"}, ALL, origin);
     } else {
-        Define("_timing_evt_summary",
-            [calib](UInt_t run, ULong64_t eventID64, const RawInputArray& inputs, bool za0, bool za1) -> TimingEventSummary {
-                TimingEventSummary s;
-                s.evt = calib->calibrateMCEvent(static_cast<int>(run), static_cast<int64_t>(eventID64), inputs, true, true);
-                const auto& t01In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing01)];
-                const auto& t23In = inputs[static_cast<int>(TimingCalib::TimingChannel::Timing23)];
-                const double leadYTrig = t01In.validPos ? t01In.yMm
-                                                        : (t23In.validPos ? t23In.yMm : std::numeric_limits<double>::quiet_NaN());
-                s.down = TimingCalib::TimingCalibrator::fitDownstreamReferenceMode(
-                    s.evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &inputs);
-                s.speed = TimingCalib::TimingCalibrator::fitSpeedAndArrival(s.evt);
-                s.back = TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(s.evt, s.down, !za0, !za1);
-                return s;
+        Define("_timing_event_out",
+            [calib](UInt_t run, ULong64_t eventID64, const RawInputArray& inputs) -> TimingCalib::EventTimingOutput {
+                return calib->calibrateMCEvent(static_cast<int>(run), static_cast<int64_t>(eventID64), inputs, true, true);
             },
-            {"_run_u32", "_eventID_u64", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"}, ALL, origin);
+            {"_run_u32", "_eventID_u64", "_timing_raw_inputs"}, ALL, origin);
     }
-    m_internalTimingColumns.push_back("_timing_evt_summary");
+    m_internalTimingColumns.push_back("_timing_event_out");
 
-    Define("Timing_anchor_ch", [](const TimingEventSummary& s) { return s.evt.anchorChannel; }, {"_timing_evt_summary"}, ALL, origin);
-    Define("t0_down", [](const TimingEventSummary& s) {
-        return s.down.valid ? s.down.t0Ns : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("sigma_t0_down", [](const TimingEventSummary& s) {
-        return s.down.valid ? s.down.sigmaT0Ns : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("chi2_down", [](const TimingEventSummary& s) {
-        return s.down.valid ? s.down.chi2 : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("ndof_down", [](const TimingEventSummary& s) { return s.down.ndof; }, {"_timing_evt_summary"}, ALL, origin);
-    Define("n_down_used", [](const TimingEventSummary& s) { return s.down.nUsed; }, {"_timing_evt_summary"}, ALL, origin);
-    Define("n_down_stations", [](const TimingEventSummary& s) { return getDownstreamNStations(s.down); }, {"_timing_evt_summary"}, ALL, origin);
-    Define("down_passes_station_guard", [](const TimingEventSummary& s) { return getDownstreamPassesStationGuard(s.down); }, {"_timing_evt_summary"}, ALL, origin);
+    Define("_timing_down_ref",
+        [calib, sampleIsMC](UInt_t run,
+                            const TimingCalib::EventTimingOutput& evt,
+                            const RawInputArray& inputs) -> TimingCalib::DownstreamRefResult {
+            return fitDownstreamRefFromEvt(*calib, run, sampleIsMC, evt, inputs);
+        },
+        {"_run_u32", "_timing_event_out", "_timing_raw_inputs"}, ALL, origin);
+    m_internalTimingColumns.push_back("_timing_down_ref");
 
-    Define("t0_down_untrimmed", [](const TimingEventSummary& s) -> double {
-        return getDownstreamT0Untrimmed(s.down);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("chi2_down_untrimmed", [](const TimingEventSummary& s) -> double {
-        return getDownstreamChi2Untrimmed(s.down);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("n_down_trimmed", [](const TimingEventSummary& s) -> int {
-        return getDownstreamNTrimmed(s.down);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("down_split_valid", [](const TimingEventSummary& s) -> bool {
-        return getDownstreamSplitValid(s.down);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("down_split_diff", [](const TimingEventSummary& s) -> double {
-        return getDownstreamSplitDiff(s.down);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("down_split_pull", [](const TimingEventSummary& s) -> double {
-        return getDownstreamSplitPull(s.down);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("Timing_unwrap_anomaly", [](const TimingEventSummary& s) -> bool {
-        return getEventUnwrapAnomaly(s.evt);
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("Timing_suspect_16ns", [](const TimingEventSummary& s) -> bool {
-        return getEventSuspect16Ns(s.evt);
-    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("_timing_speed_fit",
+        [calib, sampleIsMC](UInt_t run,
+                            const TimingCalib::EventTimingOutput& evt) -> TimingCalib::SpeedFitResult {
+            const std::string period = resolveEventPeriod(evt, run, sampleIsMC);
+            const TimingCalib::TimingCovarianceModel cov = calib->periodCovarianceModel(period);
+            return TimingCalib::TimingCalibrator::fitSpeedAndArrival(
+                evt, TimingCalib::TimingCalibrator::defaultPrimaryMask(), cov);
+        },
+        {"_run_u32", "_timing_event_out"}, ALL, origin);
+    m_internalTimingColumns.push_back("_timing_speed_fit");
 
-    Define("timing_beta", [](const TimingEventSummary& s) {
-        return s.speed.valid ? s.speed.beta : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("timing_sigma_beta", [](const TimingEventSummary& s) {
-        return s.speed.valid ? s.speed.sigmaBeta : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("timing_speed_chi2", [](const TimingEventSummary& s) {
-        return s.speed.valid ? s.speed.chi2 : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("timing_speed_ndof", [](const TimingEventSummary& s) { return s.speed.ndof; }, {"_timing_evt_summary"}, ALL, origin);
+    Define("_timing_back_hypo",
+        [calib, sampleIsMC](UInt_t run,
+                            const TimingCalib::EventTimingOutput& evt,
+                            const TimingCalib::DownstreamRefResult& down,
+                            bool za0, bool za1) -> TimingCalib::BackwardHypoResult {
+            const std::string period = resolveEventPeriod(evt, run, sampleIsMC);
+            const TimingCalib::TimingCovarianceModel cov = calib->periodCovarianceModel(period);
+            return TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0, !za1, cov);
+        },
+        {"_run_u32", "_timing_event_out", "_timing_down_ref", "VetoNu0_zone_a", "VetoNu1_zone_a"},
+        ALL, origin);
+    m_internalTimingColumns.push_back("_timing_back_hypo");
 
-    Define("VetoNu_dt_comb", [](const TimingEventSummary& s) {
-        return s.back.valid ? s.back.dtCombNs : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("VetoNu_z_comb", [](const TimingEventSummary& s) {
-        return s.back.valid ? s.back.zComb : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("VetoNu_dt10", [](const TimingEventSummary& s) {
-        return s.back.dt10Ns;
-    }, {"_timing_evt_summary"}, ALL, origin);
-    Define("delta_chi2_back", [](const TimingEventSummary& s) {
-        return s.back.valid ? s.back.deltaChi2Back : std::numeric_limits<double>::quiet_NaN();
-    }, {"_timing_evt_summary"}, ALL, origin);
+    Define("_timing_back_cone",
+        [calib, sampleIsMC](UInt_t run,
+                            const TimingCalib::EventTimingOutput& evt,
+                            const TimingCalib::DownstreamRefResult& down,
+                            const RawInputArray& inputs,
+                            bool za0, bool za1) -> TimingCalib::BackwardHypoResult {
+            constexpr double kConeRadiusMm = 30.0;
+            constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+            const auto& in0 = inputs[static_cast<int>(TimingCalib::TimingChannel::VetoNu0)];
+            const auto& in1 = inputs[static_cast<int>(TimingCalib::TimingChannel::VetoNu1)];
+            const std::string period = resolveEventPeriod(evt, run, sampleIsMC);
+            const TimingCalib::TimingCovarianceModel cov = calib->periodCovarianceModel(period);
+            return calib->evaluateBackwardHypothesisCone(
+                evt, down, period,
+                in0.rawCharge, in0.validPos ? in0.xMm : kNaN, in0.validPos ? in0.yMm : kNaN,
+                in1.rawCharge, in1.validPos ? in1.xMm : kNaN, in1.validPos ? in1.yMm : kNaN,
+                kConeRadiusMm, !za0, !za1, cov);
+        },
+        {"_run_u32", "_timing_event_out", "_timing_down_ref", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"},
+        ALL, origin);
+    m_internalTimingColumns.push_back("_timing_back_cone");
+
+    Define("_timing_nosmear_ref",
+        [sampleIsMC](const TimingCalib::EventTimingOutput& evt,
+                     const TimingCalib::DownstreamRefResult& down) -> NoSmearTimingRef {
+            NoSmearTimingRef out;
+            if (!down.valid) return out;
+            constexpr int iVN0 = static_cast<int>(TimingCalib::TimingChannel::VetoNu0);
+            constexpr int iVN1 = static_cast<int>(TimingCalib::TimingChannel::VetoNu1);
+            if (!sampleIsMC) {
+                out.t0DownNoSmear = down.t0Ns;
+                if (evt.channels[iVN0].valid && std::isfinite(evt.channels[iVN0].tCalNs)) {
+                    out.vn0DtNoSmear = evt.channels[iVN0].tCalNs - down.t0Ns;
+                }
+                if (evt.channels[iVN1].valid && std::isfinite(evt.channels[iVN1].tCalNs)) {
+                    out.vn1DtNoSmear = evt.channels[iVN1].tCalNs - down.t0Ns;
+                }
+                return out;
+            }
+            double t0NoSmear = 0.0;
+            double wSum = 0.0;
+            for (int c = 0; c < TimingCalib::kNumChannels; ++c) {
+                if ((down.usedMask & (1u << c)) == 0u) continue;
+                const double tns = evt.channels[c].tCalNoSmearNs;
+                const double w = down.glsWeights[static_cast<std::size_t>(c)];
+                if (!std::isfinite(tns) || !std::isfinite(w)) {
+                    return out;
+                }
+                t0NoSmear += w * tns;
+                wSum += w;
+            }
+            if (!std::isfinite(wSum) || std::abs(wSum - 1.0) > 1e-3 || !std::isfinite(t0NoSmear)) {
+                return out;
+            }
+            out.t0DownNoSmear = t0NoSmear;
+            if (evt.channels[iVN0].valid && std::isfinite(evt.channels[iVN0].tCalNoSmearNs)) {
+                out.vn0DtNoSmear = evt.channels[iVN0].tCalNoSmearNs - t0NoSmear;
+            }
+            if (evt.channels[iVN1].valid && std::isfinite(evt.channels[iVN1].tCalNoSmearNs)) {
+                out.vn1DtNoSmear = evt.channels[iVN1].tCalNoSmearNs - t0NoSmear;
+            }
+            return out;
+        },
+        {"_timing_event_out", "_timing_down_ref"}, ALL, origin);
+    m_internalTimingColumns.push_back("_timing_nosmear_ref");
+
+    Define("Timing_anchor_ch", [](const TimingCalib::EventTimingOutput& evt) { return evt.anchorChannel; },
+           {"_timing_event_out"}, ALL, origin);
+    Define("t0_down", [](const TimingCalib::DownstreamRefResult& down) {
+        return down.valid ? down.t0Ns : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("sigma_t0_down", [](const TimingCalib::DownstreamRefResult& down) {
+        return down.valid ? down.sigmaT0Ns : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("chi2_down", [](const TimingCalib::DownstreamRefResult& down) {
+        return down.valid ? down.chi2 : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("ndof_down", [](const TimingCalib::DownstreamRefResult& down) { return down.ndof; },
+           {"_timing_down_ref"}, ALL, origin);
+    Define("n_down_used", [](const TimingCalib::DownstreamRefResult& down) { return down.nUsed; },
+           {"_timing_down_ref"}, ALL, origin);
+    Define("n_down_stations", [](const TimingCalib::DownstreamRefResult& down) { return down.nStationsUsed; },
+           {"_timing_down_ref"}, ALL, origin);
+    Define("down_passes_station_guard", [](const TimingCalib::DownstreamRefResult& down) { return down.passesStationGuard; },
+           {"_timing_down_ref"}, ALL, origin);
+
+    Define("t0_down_untrimmed", [](const TimingCalib::DownstreamRefResult& down) -> double {
+        return (down.nUsedUntrimmed > 0) ? down.t0UntrimmedNs : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("chi2_down_untrimmed", [](const TimingCalib::DownstreamRefResult& down) -> double {
+        return (down.nUsedUntrimmed > 0) ? down.chi2Untrimmed : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("n_down_trimmed", [](const TimingCalib::DownstreamRefResult& down) -> int {
+        return down.nTrimmed;
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("down_split_valid", [](const TimingCalib::DownstreamRefResult& down) -> bool {
+        return down.splitValid;
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("down_split_diff", [](const TimingCalib::DownstreamRefResult& down) -> double {
+        return down.splitValid ? down.splitDiffNs : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("down_split_pull", [](const TimingCalib::DownstreamRefResult& down) -> double {
+        return down.splitValid ? down.splitPull : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_down_ref"}, ALL, origin);
+
+    // Stage 220 (BUG-1): Post-trim unwrap & +-16 ns flags plus pre-trim diagnostics
+    Define("Timing_unwrap_anomaly", [](const TimingCalib::DownstreamRefResult& down) -> bool {
+        return down.postTrimUnwrapAnomaly;
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("Timing_suspect_16ns", [](const TimingCalib::DownstreamRefResult& down) -> bool {
+        return down.postTrimSuspect16Ns;
+    }, {"_timing_down_ref"}, ALL, origin);
+    Define("Timing_pretrim_unwrap_anomaly", [](const TimingCalib::EventTimingOutput& evt) -> bool {
+        return evt.unwrapInterStationAnomaly;
+    }, {"_timing_event_out"}, ALL, origin);
+    Define("Timing_pretrim_suspect_16ns", [](const TimingCalib::EventTimingOutput& evt) -> bool {
+        return evt.hasSuspect16NsShift;
+    }, {"_timing_event_out"}, ALL, origin);
+
+    Define("timing_beta", [](const TimingCalib::SpeedFitResult& speed) {
+        return speed.valid ? speed.beta : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_speed_fit"}, ALL, origin);
+    Define("timing_sigma_beta", [](const TimingCalib::SpeedFitResult& speed) {
+        return speed.valid ? speed.sigmaBeta : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_speed_fit"}, ALL, origin);
+    Define("timing_speed_chi2", [](const TimingCalib::SpeedFitResult& speed) {
+        return speed.valid ? speed.chi2 : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_speed_fit"}, ALL, origin);
+    Define("timing_speed_ndof", [](const TimingCalib::SpeedFitResult& speed) { return speed.ndof; },
+           {"_timing_speed_fit"}, ALL, origin);
+
+    Define("VetoNu_dt_comb", [](const TimingCalib::BackwardHypoResult& back) {
+        return back.valid ? back.dtCombNs : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_back_hypo"}, ALL, origin);
+    Define("VetoNu_z_comb", [](const TimingCalib::BackwardHypoResult& back) {
+        return back.valid ? back.zComb : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_back_hypo"}, ALL, origin);
+    Define("VetoNu_dt10", [](const TimingCalib::BackwardHypoResult& back) {
+        return back.dt10Ns;
+    }, {"_timing_back_hypo"}, ALL, origin);
+    Define("delta_chi2_back", [](const TimingCalib::BackwardHypoResult& back) {
+        return back.valid ? back.deltaChi2Back : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_back_hypo"}, ALL, origin);
+
+    // Stage 220 (P1-5b): Opt-in circular-cone backward hypothesis columns (leave frozen columns untouched)
+    Define("VetoNu_z_comb_cone", [](const TimingCalib::BackwardHypoResult& backCone) {
+        return backCone.valid ? backCone.zComb : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_back_cone"}, ALL, origin);
+    Define("delta_chi2_back_cone", [](const TimingCalib::BackwardHypoResult& backCone) {
+        return backCone.valid ? backCone.deltaChi2Back : std::numeric_limits<double>::quiet_NaN();
+    }, {"_timing_back_cone"}, ALL, origin);
+
+    // Stage 220 (P0-4): Non-overloaded unsmeared MC reference diagnostics (equal to calibrated values on Data)
+    Define("t0_down_noSmear", [](const NoSmearTimingRef& nsRef) -> double {
+        return nsRef.t0DownNoSmear;
+    }, {"_timing_nosmear_ref"}, ALL, origin);
+    Define("VetoNu0_dt_noSmear", [](const NoSmearTimingRef& nsRef) -> double {
+        return nsRef.vn0DtNoSmear;
+    }, {"_timing_nosmear_ref"}, ALL, origin);
+    Define("VetoNu1_dt_noSmear", [](const NoSmearTimingRef& nsRef) -> double {
+        return nsRef.vn1DtNoSmear;
+    }, {"_timing_nosmear_ref"}, ALL, origin);
+
     Define("VetoNu_charge_asym", [](Float_t q0, Float_t q1) -> double {
         if (!std::isfinite(q0) || !std::isfinite(q1)) return std::numeric_limits<double>::quiet_NaN();
         const double a0 = std::max(0.0, static_cast<double>(q0));
@@ -1742,19 +1981,27 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
     }, {q0Col, q1Col}, ALL, origin);
 
     auto defineVetoNuDiff = [&](int chIdx, const std::string& baseName) {
-        Define(baseName + "_dt", [chIdx](const TimingEventSummary& s) {
-            const auto& cr = s.evt.channels[chIdx];
-            if (!s.down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
-            return cr.tCalNs - s.down.t0Ns;
-        }, {"_timing_evt_summary"}, ALL, origin);
-        Define(baseName + "_pull", [chIdx](const TimingEventSummary& s) {
-            const auto& cr = s.evt.channels[chIdx];
-            if (!s.down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
-            const double sig = computeVetoNuSigmaDt(s.evt, s.down, chIdx);
-            return (std::isfinite(sig) && sig > 0.0)
-                ? ((cr.tCalNs - s.down.t0Ns) / sig)
-                : std::numeric_limits<double>::quiet_NaN();
-        }, {"_timing_evt_summary"}, ALL, origin);
+        Define(baseName + "_dt",
+            [chIdx](const TimingCalib::EventTimingOutput& evt,
+                    const TimingCalib::DownstreamRefResult& down) -> double {
+                const auto& cr = evt.channels[chIdx];
+                if (!down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
+                return cr.tCalNs - down.t0Ns;
+            },
+            {"_timing_event_out", "_timing_down_ref"}, ALL, origin);
+        Define(baseName + "_pull",
+            [chIdx](const TimingCalib::EventTimingOutput& evt,
+                    const TimingCalib::DownstreamRefResult& down,
+                    const TimingCalib::BackwardHypoResult& back) -> double {
+                const auto& cr = evt.channels[chIdx];
+                if (!down.valid || !cr.valid) return std::numeric_limits<double>::quiet_NaN();
+                const double sig = (chIdx == static_cast<int>(TimingCalib::TimingChannel::VetoNu0))
+                    ? back.sigmaDt0Ns : back.sigmaDt1Ns;
+                return (std::isfinite(sig) && sig > 0.0)
+                    ? ((cr.tCalNs - down.t0Ns) / sig)
+                    : std::numeric_limits<double>::quiet_NaN();
+            },
+            {"_timing_event_out", "_timing_down_ref", "_timing_back_hypo"}, ALL, origin);
     };
     defineVetoNuDiff(static_cast<int>(TimingCalib::TimingChannel::VetoNu0), "VetoNu0");
     defineVetoNuDiff(static_cast<int>(TimingCalib::TimingChannel::VetoNu1), "VetoNu1");
@@ -1762,25 +2009,28 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
     const auto& meta = TimingCalib::TimingCalibrator::channelMetadata();
     for (int c = 0; c < TimingCalib::kNumChannels; ++c) {
         const std::string cname = meta[c].name;
-        Define(cname + "_timing_valid", [c](const TimingEventSummary& s) {
-            return s.evt.channels[c].valid;
-        }, {"_timing_evt_summary"}, ALL, origin);
-        Define(cname + "_t1", [c](const TimingEventSummary& s) {
-            return s.evt.channels[c].valid ? s.evt.channels[c].t1Ns : std::numeric_limits<double>::quiet_NaN();
-        }, {"_timing_evt_summary"}, ALL, origin);
-        Define(cname + "_t2", [c](const TimingEventSummary& s) {
-            return s.evt.channels[c].valid ? s.evt.channels[c].t2Ns : std::numeric_limits<double>::quiet_NaN();
-        }, {"_timing_evt_summary"}, ALL, origin);
-        Define(cname + "_r_unwrap", [c](const TimingEventSummary& s) {
-            const auto& cr = s.evt.channels[c];
+        Define(cname + "_timing_valid", [c](const TimingCalib::EventTimingOutput& evt) {
+            return evt.channels[c].valid;
+        }, {"_timing_event_out"}, ALL, origin);
+        Define(cname + "_t1", [c](const TimingCalib::EventTimingOutput& evt) {
+            return evt.channels[c].valid ? evt.channels[c].t1Ns : std::numeric_limits<double>::quiet_NaN();
+        }, {"_timing_event_out"}, ALL, origin);
+        Define(cname + "_t2", [c](const TimingCalib::EventTimingOutput& evt) {
+            return evt.channels[c].valid ? evt.channels[c].t2Ns : std::numeric_limits<double>::quiet_NaN();
+        }, {"_timing_event_out"}, ALL, origin);
+        Define(cname + "_r_unwrap", [c](const TimingCalib::EventTimingOutput& evt) {
+            const auto& cr = evt.channels[c];
             return (cr.valid || cr.unwrapFailed) ? cr.rUnwrapNs : std::numeric_limits<double>::quiet_NaN();
-        }, {"_timing_evt_summary"}, ALL, origin);
-        Define(cname + "_caltime", [c](const TimingEventSummary& s) {
-            return s.evt.channels[c].valid ? s.evt.channels[c].tCalNs : std::numeric_limits<double>::quiet_NaN();
-        }, {"_timing_evt_summary"}, ALL, origin);
-        Define(cname + "_cal_sigma", [c](const TimingEventSummary& s) {
-            return s.evt.channels[c].valid ? s.evt.channels[c].sigmaCalNs : std::numeric_limits<double>::quiet_NaN();
-        }, {"_timing_evt_summary"}, ALL, origin);
+        }, {"_timing_event_out"}, ALL, origin);
+        Define(cname + "_caltime", [c](const TimingCalib::EventTimingOutput& evt) {
+            return evt.channels[c].valid ? evt.channels[c].tCalNs : std::numeric_limits<double>::quiet_NaN();
+        }, {"_timing_event_out"}, ALL, origin);
+        Define(cname + "_cal_sigma", [c](const TimingCalib::EventTimingOutput& evt) {
+            return evt.channels[c].valid ? evt.channels[c].sigmaCalNs : std::numeric_limits<double>::quiet_NaN();
+        }, {"_timing_event_out"}, ALL, origin);
+        Define(cname + "_mc_sigma_smear", [c](const TimingCalib::EventTimingOutput& evt) {
+            return evt.channels[c].valid ? evt.channels[c].sigmaSmearNs : std::numeric_limits<double>::quiet_NaN();
+        }, {"_timing_event_out"}, ALL, origin);
     }
 
     // Orthogonal blinding lock for YAML timing selection configs
@@ -1919,25 +2169,44 @@ void Analysis::applyDataBlindingGuard() {
         DATA, origin);
     m_internalTimingColumns.push_back("_bg_ev_kin");
 
-    const bool hasCalibTiming = isColumnDefined("_timing_evt_summary");
+    const bool hasCalibTiming =
+        (m_timingCalib != nullptr) && isColumnDefined("_timing_raw_inputs") &&
+        isColumnDefined("_timing_event_out") && isColumnDefined("_timing_down_ref");
     if (hasCalibTiming) {
         INFO("Enforcing ", origin,
              " on collision DATA (calibrated timing mode: SR-ZoneB masked before all histograms, cutflow, eventID_pass, counts, and snapshots).");
+        const auto calib = m_timingCalib;
         // UNNAMED filter (no cut name string) so cutflow/Report() NEVER exposes a blinded count side-channel.
+        // Algebraically identical lazy pre-check mirrors TimingBlinding::isBlindedSRZoneB() lines 124-130 so
+        // calibrateDataEvent + Trimmed3Sigma GLS run ONLY on colliding kinematic-SR Zone-B candidates (<1% of events).
         m_node = m_node->Filter(
-            [](const TimingBlinding::EventKinematicsAndVeto& ev, const TimingEventSummary& s) -> bool {
+            [calib](const TimingBlinding::EventKinematicsAndVeto& ev,
+                    UInt_t run,
+                    const RawInputArray& inputs) -> bool {
+                if (ev.isMC || ev.distanceToCollidingBCID != 0 || !TimingBlinding::isKinematicSignalRegion(ev)) {
+                    return true;
+                }
+                const bool act0 = TimingBlinding::isVetoNuZoneBActive(ev.vetoNu0RawCharge, ev.vetoNu0ReducedCharge);
+                const bool act1 = TimingBlinding::isVetoNuZoneBActive(ev.vetoNu1RawCharge, ev.vetoNu1ReducedCharge);
+                if (!act0 && !act1) {
+                    return true;
+                }
+                const TimingCalib::EventTimingOutput evt =
+                    calib->calibrateDataEvent(static_cast<int>(run), inputs, calib->hasTofMaps(), true);
+                const TimingCalib::DownstreamRefResult down =
+                    fitDownstreamRefFromEvt(*calib, run, false, evt, inputs);
                 constexpr int iVN0 = static_cast<int>(TimingCalib::TimingChannel::VetoNu0);
                 constexpr int iVN1 = static_cast<int>(TimingCalib::TimingChannel::VetoNu1);
-                const bool validDownRef = s.down.valid && s.down.nUsed >= 2 && std::isfinite(s.down.t0Ns);
-                const bool c0V = s.evt.channels[iVN0].valid;
-                const bool c1V = s.evt.channels[iVN1].valid;
-                const double dt0 = (validDownRef && c0V) ? (s.evt.channels[iVN0].tCalNs - s.down.t0Ns)
+                const bool validDownRef = down.valid && down.nUsed >= 2 && std::isfinite(down.t0Ns);
+                const bool c0V = evt.channels[iVN0].valid;
+                const bool c1V = evt.channels[iVN1].valid;
+                const double dt0 = (validDownRef && c0V) ? (evt.channels[iVN0].tCalNs - down.t0Ns)
                                                          : std::numeric_limits<double>::quiet_NaN();
-                const double dt1 = (validDownRef && c1V) ? (s.evt.channels[iVN1].tCalNs - s.down.t0Ns)
+                const double dt1 = (validDownRef && c1V) ? (evt.channels[iVN1].tCalNs - down.t0Ns)
                                                          : std::numeric_limits<double>::quiet_NaN();
                 return !TimingBlinding::isBlindedSRZoneB(ev, true, validDownRef, c0V, dt0, c1V, dt1);
             },
-            {"_bg_ev_kin", "_timing_evt_summary"});
+            {"_bg_ev_kin", "_run_u32", "_timing_raw_inputs"});
     } else {
         INFO("Enforcing ", origin,
              " on collision DATA (uncalibrated/conservative mode: ALL SR-ZoneB masked before all histograms, cutflow, eventID_pass, counts, and snapshots).");

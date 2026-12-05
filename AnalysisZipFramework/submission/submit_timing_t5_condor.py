@@ -24,8 +24,25 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from condor_schedd_utils import (  # noqa: E402
+    DEFAULT_CONDOR_ROOT,
+    LCG_CPU_VIEW_SETUP,
+    build_condor_submit_cmd,
+    build_condor_submit_env,
+    format_condor_q_hint,
+    load_cached_jobs_plan,
+    parse_pilot_runs,
+    pick_best_schedd,
+    resolve_condor_dir,
+    save_jobs_plan,
+)
+
 REPO_DIR = Path("/eos/home-x/xcheng/FASER/nu_muAnalysis")
-AFS_CONDOR_BASE = Path("/afs/cern.ch/user/x/xcheng/condor/nu_muAnalysis/stage216_timing_t5")
+AFS_CONDOR_BASE = DEFAULT_CONDOR_ROOT / "stage216_timing_t5"
 EOS_HOME_XRD_PREFIX = "root://eoshome-x.cern.ch//eos/user/x/xcheng/FASER/nu_muAnalysis"
 
 
@@ -88,7 +105,11 @@ def _expand_run_aux_map(runs_needed: set[int], active_runs: dict[str, Any]) -> d
 
 
 def build_data_jobs(
-    manifest_path: Path, target_gb: float, max_tasks_per_job: int, max_aux_mb: float
+    manifest_path: Path,
+    target_gb: float,
+    max_tasks_per_job: int,
+    max_aux_mb: float,
+    pilot_runs: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     m = json.loads(manifest_path.read_text())
     dq = json.loads(Path(m["source_dq_manifest"]).read_text())
@@ -97,18 +118,28 @@ def build_data_jobs(
     grouped_tasks: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     runs_needed: set[int] = set()
     for tid, tobj in sorted(dq["tasks"].items()):
-        r_str = str(tobj["run"])
+        r_num = int(tobj["run"])
+        r_str = str(r_num)
         if r_str not in active_runs:
+            continue
+        if pilot_runs is not None and r_num not in pilot_runs:
             continue
         rmeta = active_runs[r_str]
         key = (int(rmeta["year"]), str(rmeta["reco_tag"]))
-        runs_needed.add(int(tobj["run"]))
+        runs_needed.add(r_num)
         grouped_tasks[key].append({
             "task_id": tid,
-            "run": int(tobj["run"]),
+            "run": r_num,
             "bytes": int(tobj.get("bytes", 0)),
             "n_files": len(tobj.get("files", [])),
         })
+
+    if pilot_runs is not None:
+        missing = sorted(pilot_runs - runs_needed)
+        if missing:
+            print(f"[T5 submit:data] WARNING: {len(missing)} --pilot-runs not in active manifest: {missing[:10]}", file=sys.stderr)
+        if not runs_needed:
+            raise RuntimeError("No active T5 data tasks matched --pilot-runs")
 
     run_aux_map = _expand_run_aux_map(runs_needed, active_runs)
     target_bytes = int(target_gb * 1e9)
@@ -164,12 +195,19 @@ def build_data_jobs(
     return jobs
 
 
-def build_fluka_jobs(manifest_path: Path, files_per_job: int) -> list[dict[str, Any]]:
+def build_fluka_jobs(
+    manifest_path: Path,
+    files_per_job: int,
+    pilot_runs: set[int] | None = None,
+) -> list[dict[str, Any]]:
     m = json.loads(manifest_path.read_text())
     jobs: list[dict[str, Any]] = []
     idx = 0
     for k, _ in sorted(m["fluka_mc_datasets"].items()):
         mc_era, _, rstr = k.split("_")
+        r_num = int(rstr)
+        if pilot_runs is not None and r_num not in pilot_runs:
+            continue
         files = [
             p for p in sorted(glob.glob(f"/eos/experiment/faser/sim/{mc_era}/fluka/{rstr}/bck/s001*-r0019/*-PHYS.root"))
             if os.path.isfile(p) and p.endswith("-PHYS.root")
@@ -181,7 +219,7 @@ def build_fluka_jobs(manifest_path: Path, files_per_job: int) -> list[dict[str, 
             jobs.append({
                 "job_id": f"fluka_{idx:04d}",
                 "era": mc_era,
-                "run": int(rstr),
+                "run": r_num,
                 "part": part_i,
                 "n_files": len(chunk),
                 "files": chunk,
@@ -190,12 +228,18 @@ def build_fluka_jobs(manifest_path: Path, files_per_job: int) -> list[dict[str, 
     return jobs
 
 
-def build_genie_jobs(manifest_path: Path, files_per_job: int) -> list[dict[str, Any]]:
+def build_genie_jobs(
+    manifest_path: Path,
+    files_per_job: int,
+    pilot_runs: set[int] | None = None,
+) -> list[dict[str, Any]]:
     m = json.loads(manifest_path.read_text())
     jobs: list[dict[str, Any]] = []
     idx = 0
     for rstr, robj in sorted(m["genie_mc_runs"].items(), key=lambda kv: int(kv[0])):
         r = int(rstr)
+        if pilot_runs is not None and r not in pilot_runs:
+            continue
         pat = robj["glob"].replace("root://eospublic.cern.ch/", "")
         files = [
             p for p in sorted(glob.glob(pat))
@@ -247,13 +291,27 @@ def check_valid_root_output(args_tuple: tuple[str, str, str, bool]) -> tuple[str
     return job_id, False
 
 
-def write_worker_bundle(stage_dir: Path, mode: str, manifest_path: Path, jobs: list[dict[str, Any]]) -> Path:
+def write_worker_bundle(
+    stage_dir: Path,
+    mode: str,
+    manifest_path: Path,
+    jobs: list[dict[str, Any]],
+    build_dir: Path | None = None,
+    calib_dir: Path | None = None,
+) -> Path:
+    bin_dir = build_dir if build_dir is not None else (REPO_DIR / "build")
+    scanner_bin = bin_dir / "t5_scanner"
+    if not scanner_bin.is_file():
+        raise FileNotFoundError(f"Missing t5_scanner binary: {scanner_bin}")
+
+    cdir = calib_dir if calib_dir is not None else (REPO_DIR / "AnalysisZipFramework/config/timing_calib")
+    if not cdir.is_dir():
+        raise FileNotFoundError(f"Missing --calib-dir directory: {cdir}")
     bundle_path = stage_dir / "bundle.tar.gz"
     with tarfile.open(bundle_path, "w:gz") as tar:
-        tar.add(REPO_DIR / "build/t5_scanner", arcname="t5_scanner")
-        calib_dir = REPO_DIR / "AnalysisZipFramework/config/timing_calib"
+        tar.add(scanner_bin, arcname="t5_scanner")
         for fn in ("ref_offsets_run3.json", "tof_maps_run3.json", "mc_timing_calib.json"):
-            tar.add(calib_dir / fn, arcname=f"timing_calib/{fn}")
+            tar.add(cdir / fn, arcname=f"timing_calib/{fn}")
 
         if mode == "data":
             m = json.loads(manifest_path.read_text())
@@ -313,7 +371,7 @@ tar -xzf bundle.tar.gz -C "$scratch"
 cd "$scratch"
 
 set +u
-source /cvmfs/sft.cern.ch/lcg/views/LCG_109/x86_64-el9-gcc15-opt/setup.sh
+source "{LCG_CPU_VIEW_SETUP}"
 set -u
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
@@ -331,27 +389,63 @@ echo "[DONE] ${{job_id}} -> ${{dest_url}}"
     return runner
 
 
-def run_one_mode(mode: str, args: argparse.Namespace) -> None:
+def _resolve_mode_pilot_runs(
+    mode: str,
+    requested_mode: str,
+    manifest_path: Path,
+    pilot_runs: set[int] | None,
+) -> set[int] | None:
+    if pilot_runs is None:
+        return None
+    if requested_mode != "all":
+        return pilot_runs
+    m = json.loads(manifest_path.read_text())
+    if mode == "data":
+        mode_universe = {int(r) for r in m.get("runs", {}).keys()}
+    elif mode == "fluka":
+        mode_universe = {int(k.split("_")[-1]) for k in m.get("fluka_mc_datasets", {}).keys()}
+    else:
+        mode_universe = {int(r) for r in m.get("genie_mc_runs", {}).keys()}
+    overlap = pilot_runs & mode_universe
+    if overlap:
+        return overlap
+    print(f"[T5 submit:{mode}] --pilot-runs contains no {mode} run IDs under --mode all; keeping full {mode} sample.")
+    return None
+
+
+def run_one_mode(
+    mode: str,
+    args: argparse.Namespace,
+    pilot_runs: set[int] | None,
+    chosen_schedd: str | None,
+) -> None:
     manifest_path = Path(args.manifest)
     eos_subdir = args.eos_subdir.strip("/")
-    stage_dir = Path(args.condor_base) / mode
+    stage_dir = resolve_condor_dir(args.condor_base) / mode
     logs_dir = stage_dir / "logs"
     eos_out_dir = REPO_DIR / eos_subdir / mode
     logs_dir.mkdir(parents=True, exist_ok=True)
     eos_out_dir.mkdir(parents=True, exist_ok=True)
 
+    mode_pilot = _resolve_mode_pilot_runs(mode, args.mode, manifest_path, pilot_runs)
+
     jobs_file = stage_dir / "jobs_plan.json"
-    if jobs_file.exists():
-        jobs = json.loads(jobs_file.read_text())
+    cached_jobs = load_cached_jobs_plan(jobs_file, mode_pilot)
+    if cached_jobs is not None:
+        jobs = cached_jobs
         print(f"[T5 submit:{mode}] Reusing {jobs_file} ({len(jobs)} jobs)")
     else:
+        if jobs_file.exists():
+            print(f"[T5 submit:{mode}] Cached {jobs_file} does not match current --pilot-runs; rebuilding plan.")
         if mode == "data":
-            jobs = build_data_jobs(manifest_path, args.target_gb, args.max_tasks_per_job, args.max_aux_mb)
+            jobs = build_data_jobs(manifest_path, args.target_gb, args.max_tasks_per_job, args.max_aux_mb, pilot_runs=mode_pilot)
         elif mode == "fluka":
-            jobs = build_fluka_jobs(manifest_path, args.fluka_files_per_job)
+            jobs = build_fluka_jobs(manifest_path, args.fluka_files_per_job, pilot_runs=mode_pilot)
         else:
-            jobs = build_genie_jobs(manifest_path, args.genie_files_per_job)
-        jobs_file.write_text(json.dumps(jobs, indent=2))
+            jobs = build_genie_jobs(manifest_path, args.genie_files_per_job, pilot_runs=mode_pilot)
+        if mode_pilot is not None and not jobs:
+            raise RuntimeError(f"No T5 {mode} jobs matched --pilot-runs")
+        save_jobs_plan(jobs_file, jobs, mode_pilot)
         print(f"[T5 submit:{mode}] Planned {len(jobs)} jobs covering {sum(j['n_files'] for j in jobs)} PHYS files.")
 
     xrd_present: set[str] = set()
@@ -372,9 +466,14 @@ def run_one_mode(mode: str, args: argparse.Namespace) -> None:
         for j in jobs
     ]
     valid_map: dict[str, bool] = {}
-    with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
-        for jid, ok in ex.map(check_valid_root_output, check_items, chunksize=16):
+    if args.workers <= 1:
+        for item in check_items:
+            jid, ok = check_valid_root_output(item)
             valid_map[jid] = ok
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
+            for jid, ok in ex.map(check_valid_root_output, check_items, chunksize=16):
+                valid_map[jid] = ok
 
     remaining = [j for j in jobs if not valid_map.get(j["job_id"], False)]
     print(f"[T5 submit:{mode}] Status: {len(jobs) - len(remaining)}/{len(jobs)} completed cleanly, {len(remaining)} remaining.")
@@ -383,31 +482,51 @@ def run_one_mode(mode: str, args: argparse.Namespace) -> None:
 
     if args.limit > 0:
         remaining = remaining[: args.limit]
+    schedd_label = chosen_schedd if chosen_schedd else "default"
     if args.dry_run:
-        print(f"[T5 submit:{mode}] Dry-run only: would submit {len(remaining)} jobs (first: {[j['job_id'] for j in remaining[:5]]})")
+        print(
+            f"[T5 submit:{mode}] Dry-run only: would submit {len(remaining)} jobs to schedd={schedd_label} "
+            f"(first: {[j['job_id'] for j in remaining[:5]]})"
+        )
         return
 
-    bundle_path = write_worker_bundle(stage_dir, mode, manifest_path, remaining)
+    build_dir = Path(args.build_dir).expanduser()
+    calib_dir = Path(args.calib_dir).expanduser()
+    bundle_path = write_worker_bundle(stage_dir, mode, manifest_path, remaining, build_dir=build_dir, calib_dir=calib_dir)
     runner_path = write_runner_script(stage_dir, mode, eos_subdir)
 
     if args.run_local_remaining:
-        n_procs = args.local_workers if args.local_workers > 0 else max(1, min(len(remaining), 28 // max(1, args.cpus)))
-        print(f"[T5 submit:{mode}] Running {len(remaining)} remaining jobs locally ({n_procs} workers x {args.cpus} threads)...", flush=True)
+        n_procs = args.local_workers if args.local_workers > 0 else 1
+        local_threads = 1
+        if args.cpus > 1:
+            print(
+                f"[T5 submit:{mode}] --run-local-remaining forces --threads 1 on interactive lxplus "
+                f"(ignoring --cpus {args.cpus} per AGENTS.md).",
+                flush=True,
+            )
+        print(f"[T5 submit:{mode}] Running {len(remaining)} remaining jobs locally ({n_procs} workers x {local_threads} thread)...", flush=True)
 
         def _run_one(j: dict[str, Any]) -> tuple[str, int, str]:
             a2 = "+".join(j["task_ids"]) if mode == "data" else str(j["run"])
-            cmd = ["bash", str(runner_path), j["job_id"], a2, str(args.cpus)]
+            cmd = ["bash", str(runner_path), j["job_id"], a2, str(local_threads)]
             r = subprocess.run(cmd, cwd=str(stage_dir), capture_output=True, text=True)
             (logs_dir / f"{j['job_id']}_local.out").write_text(r.stdout)
             (logs_dir / f"{j['job_id']}_local.err").write_text(r.stderr)
             return j["job_id"], r.returncode, r.stderr[-400:]
 
         failures: list[tuple[str, int, str]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=n_procs) as ex:
-            for jid, rc, err in ex.map(_run_one, remaining):
+        if n_procs <= 1:
+            for j in remaining:
+                jid, rc, err = _run_one(j)
                 print(f"  [local {mode}] {jid} rc={rc}", flush=True)
                 if rc != 0:
                     failures.append((jid, rc, err))
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_procs) as ex:
+                for jid, rc, err in ex.map(_run_one, remaining):
+                    print(f"  [local {mode}] {jid} rc={rc}", flush=True)
+                    if rc != 0:
+                        failures.append((jid, rc, err))
         if failures:
             raise RuntimeError(f"Local T5 tail jobs failed: {failures[:3]}")
         return
@@ -444,20 +563,29 @@ queue job_id, arg2, threads from {args_file}
     sub_file = stage_dir / f"timing_t5_{mode}.sub"
     sub_file.write_text(sub_text)
     print(f"[T5 submit:{mode}] Bundle size: {bundle_path.stat().st_size / (1024.0 * 1024.0):.2f} MB")
+    print(f"[T5 submit:{mode}] Schedd: {schedd_label} (monitor: {format_condor_q_hint(chosen_schedd)})")
 
-    sub_env = dict(os.environ)
-    sub_env["_condor_TOOL_TIMEOUT"] = "120"
-    res = subprocess.run(["condor_submit", str(sub_file)], cwd=str(stage_dir), env=sub_env, capture_output=True, text=True)
+    sub_env = build_condor_submit_env(chosen_schedd, timeout_sec=120)
+    submit_cmd = build_condor_submit_cmd(sub_file, chosen_schedd)
+    res = subprocess.run(submit_cmd, cwd=str(stage_dir), env=sub_env, capture_output=True, text=True)
     print(res.stdout.strip())
     if res.returncode != 0:
         print(res.stderr, file=sys.stderr)
         raise SystemExit(res.returncode)
+    print(f"[T5 submit:{mode}] Submitted to {schedd_label}. Query status with: {format_condor_q_hint(chosen_schedd)}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Submit Stage T5 HTCondor jobs")
     parser.add_argument("--mode", choices=["data", "fluka", "genie", "all"], required=True)
     parser.add_argument("--manifest", default=str(REPO_DIR / "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json"))
+    parser.add_argument("--pilot-runs", default="", help="Optional comma-separated run IDs or file path to restrict runs")
+    parser.add_argument("--build-dir", default=str(REPO_DIR / "build"), help="Directory containing compiled t5_scanner")
+    parser.add_argument(
+        "--calib-dir",
+        default=str(REPO_DIR / "AnalysisZipFramework/config/timing_calib"),
+        help="Directory containing ref_offsets_run3.json, tof_maps_run3.json, mc_timing_calib.json",
+    )
     parser.add_argument("--target-gb", type=float, default=35.0)
     parser.add_argument("--max-tasks-per-job", type=int, default=6)
     parser.add_argument("--max-aux-mb", type=float, default=1200.0)
@@ -466,19 +594,44 @@ def main() -> None:
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--memory-mb", type=int, default=6500)
     parser.add_argument("--flavour", default="microcentury")
-    parser.add_argument("--workers", type=int, default=28)
-    parser.add_argument("--local-workers", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=1, help="Local output-check workers (default: 1 for lxplus safety)")
+    parser.add_argument("--local-workers", type=int, default=1)
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--condor-base", default=str(AFS_CONDOR_BASE))
+    parser.add_argument(
+        "--condor-base",
+        "--work-dir",
+        "--condor-dir",
+        dest="condor_base",
+        default=str(AFS_CONDOR_BASE),
+        help="Base HTCondor directory under ~/condor/nu_muAnalysis/...",
+    )
     parser.add_argument("--eos-subdir", default="ntuples/timing_stage216")
+    parser.add_argument(
+        "--schedd",
+        default="auto",
+        help="HTCondor schedd routing: 'auto' (least-loaded healthy bigbird), '<hostname>', or 'default'",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--status-only", action="store_true")
     parser.add_argument("--run-local-remaining", action="store_true")
     args = parser.parse_args()
 
+    pilot_runs = parse_pilot_runs(args.pilot_runs)
+    if args.mode == "all" and pilot_runs is not None:
+        m = json.loads(Path(args.manifest).read_text())
+        union_universe = (
+            {int(r) for r in m.get("runs", {}).keys()}
+            | {int(k.split("_")[-1]) for k in m.get("fluka_mc_datasets", {}).keys()}
+            | {int(r) for r in m.get("genie_mc_runs", {}).keys()}
+        )
+        if not (pilot_runs & union_universe):
+            raise RuntimeError(
+                "--pilot-runs matched zero active runs across data, fluka, and genie under --mode all"
+            )
+    chosen_schedd = None if (args.status_only or args.run_local_remaining) else pick_best_schedd(args.schedd)
     modes = ["data", "fluka", "genie"] if args.mode == "all" else [args.mode]
     for mode in modes:
-        run_one_mode(mode, args)
+        run_one_mode(mode, args, pilot_runs=pilot_runs, chosen_schedd=chosen_schedd)
 
 
 if __name__ == "__main__":

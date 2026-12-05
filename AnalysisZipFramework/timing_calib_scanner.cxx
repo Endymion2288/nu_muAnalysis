@@ -39,7 +39,9 @@ using json = nlohmann::json;
 using TimingCalib::TimingChannel;
 using TimingCalib::TimingCalibrator;
 using TimingCalib::kNumChannels;
-using TimingCalib::kBunchSpacingNs;
+using TimingCalib::kLhcClockPeriodNs;
+using TimingCalib::kHalfClockPeriodNs;
+using TimingCalib::kQuarterClockPeriodNs;
 using TimingCalib::kMaxUnwrapResidualNs;
 using RawInputArray = std::array<TimingCalib::RawChannelInput, kNumChannels>;
 
@@ -134,6 +136,14 @@ struct ScannerBlindCharges {
     float preshower1Charge{0.0f};
     float vetoNu0ReducedCharge{-1.0f};
     float vetoNu1ReducedCharge{-1.0f};
+};
+
+struct TimingPmtsPass2Raw {
+    std::array<float, 4> bcid{
+        static_cast<float>(kNaN), static_cast<float>(kNaN),
+        static_cast<float>(kNaN), static_cast<float>(kNaN)
+    };
+    std::array<int32_t, 4> status{-1, -1, -1, -1};
 };
 
 // Fast thread-local integer histogram (eliminates TH1 virtual/mutex overhead inside ForeachSlot)
@@ -232,8 +242,8 @@ struct Pass1RunData {
         initialized = true;
         run = runNum;
         for (int c = 0; c < kNumChannels; ++c) {
-            hBcidR50[c].init(500, 0.0, 25.0);
-            hBcidAll[c].init(500, 0.0, 25.0);
+            hBcidR50[c].init(500, 0.0, kLhcClockPeriodNs);
+            hBcidAll[c].init(500, 0.0, kLhcClockPeriodNs);
             hDtrigV20[c].init(5000, -250.0, 250.0);
             hDtrigV10[c].init(5000, -250.0, 250.0);
             hDtrigDig1St0[c].init(5000, -250.0, 250.0);
@@ -308,7 +318,7 @@ struct Pass2RunData {
         initialized = true;
         run = runNum;
         for (int c = 0; c < kNumChannels; ++c) {
-            hRUnwrap[c].init(125, 0.0, 12.5);
+            hRUnwrap[c].init(125, 0.0, kHalfClockPeriodNs);
         }
     }
 
@@ -365,6 +375,15 @@ struct CompactCalibRecord {
     float t2[kNumChannels]{};
     float q_raw[kNumChannels]{};
     float r_unwrap[kNumChannels]{};
+    float Timing0_bcidtime{static_cast<float>(kNaN)};
+    float Timing1_bcidtime{static_cast<float>(kNaN)};
+    float Timing2_bcidtime{static_cast<float>(kNaN)};
+    float Timing3_bcidtime{static_cast<float>(kNaN)};
+    int32_t Timing0_status{-1};
+    int32_t Timing1_status{-1};
+    int32_t Timing2_status{-1};
+    int32_t Timing3_status{-1};
+    float x_at_Timing{static_cast<float>(kNaN)};
 };
 
 // Track plane index for each of the 14 timing channels
@@ -415,7 +434,9 @@ bool channelFiducialOk(int chIdx, double xMm, double yMm, bool validPos) {
     return true;
 }
 
-bool checkBlinded(int distBCID,
+bool checkBlinded(int run,
+                  bool hasReducedCharge,
+                  int distBCID,
                   int longTracks,
                   const ScannerTrackData& tk,
                   const RawInputArray& raw,
@@ -430,6 +451,11 @@ bool checkBlinded(int distBCID,
     ev.timingChargeBottom = chg.timingBottomCharge;
     ev.preshower0Charge = chg.preshower0Charge;
     ev.preshower1Charge = chg.preshower1Charge;
+    const bool isBrokenPsP0013Run = !hasReducedCharge && (run >= 19413 && run <= 20142);
+    ev.preshower0ChargeEff = ReducedChargePolicy::computeEffectivePreshowerCharge(
+        isBrokenPsP0013Run, chg.preshower0Charge, static_cast<float>(raw[8].rawCharge));
+    ev.preshower1ChargeEff = ReducedChargePolicy::computeEffectivePreshowerCharge(
+        isBrokenPsP0013Run, chg.preshower1Charge, static_cast<float>(raw[9].rawCharge));
     ev.leadYatTrig = tk.validPos[3] ? tk.y[3] : kNaN;
     ev.leadPz0GeV = tk.leadPz0GeV;
     ev.leadNLayers = tk.leadNLayers;
@@ -809,16 +835,14 @@ ROOT::RDF::RNode prepareScannerNode(
            Int_t t2_st, Float_t t2_b, Float_t t2_t, Float_t t2_l, Float_t t2_q, Float_t t2_w,
            Int_t t3_st, Float_t t3_b, Float_t t3_t, Float_t t3_l, Float_t t3_q, Float_t t3_w) -> RawInputArray {
             RawInputArray arr = prev;
-            arr[6] = TimingCalibrator::combineTimingPair(
-                TimingCalibrator::isGoodTimingWaveformStatus(t0_st), t0_b, t0_t, t0_l, t0_q, t0_w,
-                TimingCalibrator::isGoodTimingWaveformStatus(t1_st), t1_b, t1_t, t1_l, t1_q, t1_w,
-                tk.x[3], tk.y[3], tk.validPos[3],
-                TimingCalibrator::isDigitizer2Status(t0_st) || TimingCalibrator::isDigitizer2Status(t1_st));
-            arr[7] = TimingCalibrator::combineTimingPair(
-                TimingCalibrator::isGoodTimingWaveformStatus(t2_st), t2_b, t2_t, t2_l, t2_q, t2_w,
-                TimingCalibrator::isGoodTimingWaveformStatus(t3_st), t3_b, t3_t, t3_l, t3_q, t3_w,
-                tk.x[3], tk.y[3], tk.validPos[3],
-                TimingCalibrator::isDigitizer2Status(t2_st) || TimingCalibrator::isDigitizer2Status(t3_st));
+            arr[6] = TimingCalibrator::combineTimingPairWithStatus(
+                t0_st, t0_b, t0_t, t0_l, t0_q, t0_w,
+                t1_st, t1_b, t1_t, t1_l, t1_q, t1_w,
+                tk.x[3], tk.y[3], tk.validPos[3], nullptr);
+            arr[7] = TimingCalibrator::combineTimingPairWithStatus(
+                t2_st, t2_b, t2_t, t2_l, t2_q, t2_w,
+                t3_st, t3_b, t3_t, t3_l, t3_q, t3_w,
+                tk.x[3], tk.y[3], tk.validPos[3], nullptr);
             return arr;
         },
         {"_raw_c", "_tk",
@@ -826,6 +850,21 @@ ROOT::RDF::RNode prepareScannerNode(
          "Timing1_status", "Timing1_bcidtime", "Timing1_triggertime", "Timing1_localtime", "Timing1_raw_charge", "Timing1_width",
          "Timing2_status", "Timing2_bcidtime", "Timing2_triggertime", "Timing2_localtime", "Timing2_raw_charge", "Timing2_width",
          "Timing3_status", "Timing3_bcidtime", "Timing3_triggertime", "Timing3_localtime", "Timing3_raw_charge", "Timing3_width"});
+
+    df = df.Define("_tpmts_p2",
+        [](Int_t t0_st, Float_t t0_b,
+           Int_t t1_st, Float_t t1_b,
+           Int_t t2_st, Float_t t2_b,
+           Int_t t3_st, Float_t t3_b) -> TimingPmtsPass2Raw {
+            TimingPmtsPass2Raw p;
+            p.bcid = {{t0_b, t1_b, t2_b, t3_b}};
+            p.status = {{t0_st, t1_st, t2_st, t3_st}};
+            return p;
+        },
+        {"Timing0_status", "Timing0_bcidtime",
+         "Timing1_status", "Timing1_bcidtime",
+         "Timing2_status", "Timing2_bcidtime",
+         "Timing3_status", "Timing3_bcidtime"});
 
     // Compute bitmasks for raw status audit (512, 16, 4) across the 14 logical channels
     df = df.Define("_st_masks",
@@ -1083,6 +1122,15 @@ void writePass2Output(const std::string& outputPath,
     evTree->Branch("t2", rec.t2, ("t2[" + std::to_string(kNumChannels) + "]/F").c_str());
     evTree->Branch("q_raw", rec.q_raw, ("q_raw[" + std::to_string(kNumChannels) + "]/F").c_str());
     evTree->Branch("r_unwrap", rec.r_unwrap, ("r_unwrap[" + std::to_string(kNumChannels) + "]/F").c_str());
+    evTree->Branch("Timing0_bcidtime", &rec.Timing0_bcidtime);
+    evTree->Branch("Timing1_bcidtime", &rec.Timing1_bcidtime);
+    evTree->Branch("Timing2_bcidtime", &rec.Timing2_bcidtime);
+    evTree->Branch("Timing3_bcidtime", &rec.Timing3_bcidtime);
+    evTree->Branch("Timing0_status", &rec.Timing0_status);
+    evTree->Branch("Timing1_status", &rec.Timing1_status);
+    evTree->Branch("Timing2_status", &rec.Timing2_status);
+    evTree->Branch("Timing3_status", &rec.Timing3_status);
+    evTree->Branch("x_at_Timing", &rec.x_at_Timing);
 
     for (const auto& item : records) {
         rec = item;
@@ -1304,7 +1352,7 @@ int main(int argc, char* argv[]) {
                         ++rd.nNonColliding;
                         return;
                     }
-                    if (checkBlinded(distBCID, longTracks, tk, raw, chg)) {
+                    if (checkBlinded(run, grp.sig.hasReducedCharge, distBCID, longTracks, tk, raw, chg)) {
                         ++rd.nBlinded;
                         return;
                     }
@@ -1360,8 +1408,8 @@ int main(int argc, char* argv[]) {
                         if (!fidOk || !(in.rawCharge > meta[c].mipThresholdPC)) continue;
 
                         if (std::isfinite(in.bcidTime)) {
-                            double bcidMod = std::fmod(in.bcidTime, kBunchSpacingNs);
-                            if (bcidMod < 0.0) bcidMod += kBunchSpacingNs;
+                            double bcidMod = std::fmod(in.bcidTime, kLhcClockPeriodNs);
+                            if (bcidMod < 0.0) bcidMod += kLhcClockPeriodNs;
                             rd.hBcidAll[c].fill(bcidMod);
                             ++rd.chNBcidAll[c];
                             const double rMm = std::hypot(in.xMm, in.yMm);
@@ -1430,7 +1478,8 @@ int main(int argc, char* argv[]) {
                     bool grlGood,
                     const ScannerTrackData& tk,
                     const RawInputArray& raw,
-                    const ScannerBlindCharges& chg) {
+                    const ScannerBlindCharges& chg,
+                    const TimingPmtsPass2Raw& tpmtsP2) {
 
                     auto& rmap = slotMaps[slot];
                     auto& rd = rmap[run];
@@ -1444,7 +1493,7 @@ int main(int argc, char* argv[]) {
                         ++rd.nNonColliding;
                         return;
                     }
-                    if (checkBlinded(distBCID, longTracks, tk, raw, chg)) {
+                    if (checkBlinded(run, grp.sig.hasReducedCharge, distBCID, longTracks, tk, raw, chg)) {
                         ++rd.nBlinded;
                         return;
                     }
@@ -1486,7 +1535,7 @@ int main(int argc, char* argv[]) {
                         if (in.rawCharge <= minProbeQ) continue;
                         eligibleStep1[c] = true;
                         aboveMip[c] = (in.rawCharge > meta[c].mipThresholdPC);
-                        t1[c] = TimingCalibrator::wrap25(in.bcidTime - ro.tRefBcid[c]);
+                        t1[c] = TimingCalibrator::wrapLhcClock(in.bcidTime - ro.tRefBcid[c]);
                         tTrigRel[c] = in.triggerTime - ro.tTrigRelRef[c];
                     }
 
@@ -1607,10 +1656,10 @@ int main(int argc, char* argv[]) {
                         if (aboveMip[c]) aboveMipMask |= static_cast<uint16_t>(1u << c);
 
                         const double dTrig = tTrigRel[c] - tTrigRel[anc];
-                        const double dt = TimingCalibrator::wrap25(t1[c] - t1[anc]);
-                        const long long nShift = std::llround((dTrig - dt) / kBunchSpacingNs);
-                        const double rUnwrap = std::abs(dTrig - (dt + kBunchSpacingNs * static_cast<double>(nShift)));
-                        const double t2Val = t1[anc] + dt + kBunchSpacingNs * static_cast<double>(nShift);
+                        const double dt = TimingCalibrator::wrapLhcClock(t1[c] - t1[anc]);
+                        const long long nShift = std::llround((dTrig - dt) / kLhcClockPeriodNs);
+                        const double rUnwrap = std::abs(dTrig - (dt + kLhcClockPeriodNs * static_cast<double>(nShift)));
+                        const double t2Val = t1[anc] + dt + kLhcClockPeriodNs * static_cast<double>(nShift);
                         rUnwrapArr[c] = static_cast<float>(rUnwrap);
 
                         if (rUnwrap > kMaxUnwrapResidualNs || !std::isfinite(t2Val)) {
@@ -1720,9 +1769,18 @@ int main(int argc, char* argv[]) {
                         rec.q_raw[c] = qRawArr[c];
                         rec.r_unwrap[c] = rUnwrapArr[c];
                     }
+                    rec.Timing0_bcidtime = std::isfinite(tpmtsP2.bcid[0]) ? tpmtsP2.bcid[0] : static_cast<float>(kNaN);
+                    rec.Timing1_bcidtime = std::isfinite(tpmtsP2.bcid[1]) ? tpmtsP2.bcid[1] : static_cast<float>(kNaN);
+                    rec.Timing2_bcidtime = std::isfinite(tpmtsP2.bcid[2]) ? tpmtsP2.bcid[2] : static_cast<float>(kNaN);
+                    rec.Timing3_bcidtime = std::isfinite(tpmtsP2.bcid[3]) ? tpmtsP2.bcid[3] : static_cast<float>(kNaN);
+                    rec.Timing0_status = tpmtsP2.status[0];
+                    rec.Timing1_status = tpmtsP2.status[1];
+                    rec.Timing2_status = tpmtsP2.status[2];
+                    rec.Timing3_status = tpmtsP2.status[3];
+                    rec.x_at_Timing = tk.validPos[3] ? static_cast<float>(tk.x[3]) : static_cast<float>(kNaN);
                     slotRecs[slot].push_back(rec);
                 },
-                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_grl_good", "_tk", "_raw", "_chg"});
+                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_grl_good", "_tk", "_raw", "_chg", "_tpmts_p2"});
 
             totalEventLoops += df.GetNRuns();
             for (unsigned int s = 0; s < nSlots; ++s) {
