@@ -1,0 +1,79 @@
+{
+  "total_calib_json_bytes": 959440,
+  "size_under_2mb": true,
+  "max_abs_primary_loo_mu_ns": 0.00867,
+  "single_muon_mean_under_0p03ns": true,
+  "multitrack_pull_widths_in_band": true,
+  "run_level_holdout_validation": {
+    "enabled": true,
+    "holdout_maps_source": "prebuilt_verified",
+    "holdout_fraction": 0.25,
+    "holdout_seed": 20261120,
+    "n_train_runs": 521,
+    "n_holdout_runs": 173,
+    "n_holdout_events": 4320477,
+    "max_abs_holdout_mu_ns": 0.01277,
+    "holdout_mean_under_0p05ns": true,
+    "max_abs_holdout_y_slope_ns_per_mm": 0.00017,
+    "max_holdout_peak_to_valley_ns": 0.11301,
+    "max_abs_holdout_mu_t0_down_ns": 0.00287,
+    "holdout_t0_down_by_period": {
+      "2022": {
+        "n_fiducial": 119210,
+        "mu_t0_down_ns": -0.00287,
+        "sigma_t0_down_ns": 0.25193
+      },
+      "2023": {
+        "n_fiducial": 108743,
+        "mu_t0_down_ns": 0.00238,
+        "sigma_t0_down_ns": 0.27061
+      },
+      "2024_preCaloNu": {
+        "n_fiducial": 101825,
+        "mu_t0_down_ns": -0.00172,
+        "sigma_t0_down_ns": 0.26988
+      },
+      "2024_CaloNu": {
+        "n_fiducial": 75889,
+        "mu_t0_down_ns": -0.0005,
+        "sigma_t0_down_ns": 0.26929
+      },
+      "2024_postCaloNu": {
+        "n_fiducial": 85307,
+        "mu_t0_down_ns": 0.00266,
+        "sigma_t0_down_ns": 0.26876
+      },
+      "2025": {
+        "n_fiducial": 60476,
+        "mu_t0_down_ns": -0.00037,
+        "sigma_t0_down_ns": 0.27548
+      },
+      "2026": {
+        "n_fiducial": 66316,
+        "mu_t0_down_ns": 0.00055,
+        "sigma_t0_down_ns": 0.27723
+      }
+    }
+  },
+  "n_runs_offsets": 715,
+  "n_excluded_runs_offsets": 2,
+  "n_periods_tof_maps": 7,
+  "cone_results": {
+    "point_R0": [
+      -0.005,
+      0.9942
+    ],
+    "cone_R15": [
+      -0.0044,
+      0.9932
+    ],
+    "cone_R30": [
+      -0.0034,
+      0.9905
+    ],
+    "cone_R50": [
+      -0.0031,
+      0.985
+    ]
+  }
+}

@@ -44,6 +44,51 @@ double evalPiecewiseLinear(const std::vector<double>& qs,
     return dts[idx - 1] + frac * (dts[idx] - dts[idx - 1]);
 }
 
+double computeMedianInPlace(double* vals, int n) {
+    if (n <= 0) return kNaN;
+    if (n == 1) return vals[0];
+    if (n == 2) return 0.5 * (vals[0] + vals[1]);
+    std::sort(vals, vals + n);
+    if ((n & 1) != 0) return vals[n / 2];
+    return 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+}
+
+struct OuTableCache {
+    bool initialized{false};
+    double lz{-1.0};
+    double sigTrkSq{-1.0};
+    std::array<double, kNumChannels * kNumChannels> table{};
+};
+
+inline const std::array<double, kNumChannels * kNumChannels>& getOuTable(
+    const TimingCovarianceModel& cov) {
+    thread_local OuTableCache cache;
+    const double Lz = std::max(0.05, cov.trackCorrLengthM);
+    const double sig2 = (cov.sigmaTrackExtrapNs > 0.0)
+                            ? (cov.sigmaTrackExtrapNs * cov.sigmaTrackExtrapNs)
+                            : 0.0;
+    if (!cache.initialized || cache.lz != Lz || cache.sigTrkSq != sig2) {
+        if (sig2 > 0.0) {
+            const auto& meta = TimingCalibrator::channelMetadata();
+            for (int i = 0; i < kNumChannels; ++i) {
+                cache.table[static_cast<std::size_t>(i * kNumChannels + i)] = sig2;
+                for (int j = i + 1; j < kNumChannels; ++j) {
+                    const double dz = std::abs(meta[i].zMeters - meta[j].zMeters);
+                    const double v = sig2 * std::exp(-dz / Lz);
+                    cache.table[static_cast<std::size_t>(i * kNumChannels + j)] = v;
+                    cache.table[static_cast<std::size_t>(j * kNumChannels + i)] = v;
+                }
+            }
+        } else {
+            cache.table.fill(0.0);
+        }
+        cache.lz = Lz;
+        cache.sigTrkSq = sig2;
+        cache.initialized = true;
+    }
+    return cache.table;
+}
+
 double computeMedian(std::vector<double>& vals) {
     if (vals.empty()) return kNaN;
     std::sort(vals.begin(), vals.end());
@@ -86,7 +131,6 @@ int selectAnchorChannel(const std::array<bool, TimingCalib::kNumChannels>& eligi
 bool choleskyDecompose(int m,
                        const std::array<double, kNumChannels * kNumChannels>& A,
                        std::array<double, kNumChannels * kNumChannels>& L) {
-    L.fill(0.0);
     for (int i = 0; i < m; ++i) {
         for (int j = 0; j <= i; ++j) {
             double sum = A[static_cast<std::size_t>(i * m + j)];
@@ -130,6 +174,62 @@ void choleskyBackward(int m,
     }
 }
 
+// Compute lower-triangular inverse factor Linv = L^{-1} from lower-triangular Cholesky L.
+void computeCholeskyInverseFactor(int m,
+                                  const std::array<double, kNumChannels * kNumChannels>& L,
+                                  std::array<double, kNumChannels * kNumChannels>& Linv) {
+    for (int j = 0; j < m; ++j) {
+        const double invDiag = 1.0 / L[static_cast<std::size_t>(j * m + j)];
+        Linv[static_cast<std::size_t>(j * m + j)] = invDiag;
+        for (int i = j + 1; i < m; ++i) {
+            double sum = 0.0;
+            for (int k = j; k < i; ++k) {
+                sum -= L[static_cast<std::size_t>(i * m + k)] *
+                       Linv[static_cast<std::size_t>(k * m + j)];
+            }
+            Linv[static_cast<std::size_t>(i * m + j)] = sum / L[static_cast<std::size_t>(i * m + i)];
+        }
+    }
+}
+
+// Compute exact cancellation-free diagonal P_aa = (L^{-T} L^{-1})_aa = sum_{k=a}^{m-1} Linv_{ka}^2.
+void computePrecisionDiagFromLinv(int m,
+                                  const std::array<double, kNumChannels * kNumChannels>& Linv,
+                                  std::array<double, kNumChannels>& pDiag) {
+    for (int a = 0; a < m; ++a) {
+        double sum = 0.0;
+        for (int k = a; k < m; ++k) {
+            const double v = Linv[static_cast<std::size_t>(k * m + a)];
+            sum += v * v;
+        }
+        pDiag[static_cast<std::size_t>(a)] = sum;
+    }
+}
+
+// Materialize full symmetric precision matrix P = L^{-T} L^{-1} from Linv = L^{-1}.
+void computePrecisionFromLinv(int m,
+                              const std::array<double, kNumChannels * kNumChannels>& Linv,
+                              std::array<double, kNumChannels * kNumChannels>& P) {
+    for (int i = 0; i < m; ++i) {
+        for (int j = i; j < m; ++j) {
+            double sum = 0.0;
+            for (int k = j; k < m; ++k) {
+                sum += Linv[static_cast<std::size_t>(k * m + i)] *
+                       Linv[static_cast<std::size_t>(k * m + j)];
+            }
+            P[static_cast<std::size_t>(i * m + j)] = sum;
+            P[static_cast<std::size_t>(j * m + i)] = sum;
+        }
+    }
+}
+
+struct GlsCholeskyState {
+    double W{0.0};
+    std::array<double, kNumChannels> u{}; // P * 1 = L^{-T} L^{-1} 1
+    std::array<double, kNumChannels> r{}; // t - t0 * 1
+    std::array<double, kNumChannels> g{}; // P * r = L^{-T} L^{-1} r
+};
+
 struct GlsCoreFit {
     bool valid{false};
     int nUsed{0};
@@ -142,83 +242,63 @@ struct GlsCoreFit {
     std::array<double, kNumChannels> weights{};
 };
 
-GlsCoreFit solveGlsSubset(const EventTimingOutput& evt,
-                          uint32_t mask,
-                          const TimingCovarianceModel& cov) {
+GlsCoreFit solveDiagonalSubset(const EventTimingOutput& evt,
+                               const std::array<int, kNumChannels>& idx,
+                               int m,
+                               uint32_t usedMask) {
     GlsCoreFit out;
-    std::array<int, kNumChannels> idx{};
-    int m = 0;
-    for (int c = 0; c < kNumChannels; ++c) {
-        if ((mask & (1u << c)) == 0u) continue;
-        const auto& cr = evt.channels[c];
-        if (!cr.valid || !std::isfinite(cr.tCalNs) || !std::isfinite(cr.sigmaCalNs) || cr.sigmaCalNs <= 0.0) {
-            continue;
-        }
-        idx[static_cast<std::size_t>(m++)] = c;
-        out.usedMask |= (1u << c);
-    }
     out.nUsed = m;
-    if (m == 0) return out;
-
+    out.usedMask = usedMask;
+    if (m <= 0) return out;
     if (m == 1) {
         const int c0 = idx[0];
-        const double var0 = TimingCalibrator::computeChannelCovariance(c0, c0, evt, cov);
+        const double s0 = evt.channels[c0].sigmaCalNs;
         out.valid = true;
         out.t0Ns = evt.channels[c0].tCalNs;
-        out.sigmaT0Ns = std::sqrt(std::max(1e-12, var0));
+        out.sigmaT0Ns = std::sqrt(std::max(1e-12, s0 * s0));
         out.chi2 = 0.0;
         out.ndof = 0;
-        out.usedGls = !cov.isDiagonal();
+        out.usedGls = false;
         out.weights[static_cast<std::size_t>(c0)] = 1.0;
         return out;
     }
 
-    if (cov.isDiagonal()) {
-        double sumW = 0.0;
-        double sumWT = 0.0;
-        for (int i = 0; i < m; ++i) {
-            const int c = idx[static_cast<std::size_t>(i)];
-            const double s = evt.channels[c].sigmaCalNs;
-            const double w = 1.0 / (s * s);
-            sumW += w;
-            sumWT += w * evt.channels[c].tCalNs;
-        }
-        if (!(sumW > 0.0)) return out;
-        const double t0 = sumWT / sumW;
-        double chi2 = 0.0;
-        for (int i = 0; i < m; ++i) {
-            const int c = idx[static_cast<std::size_t>(i)];
-            const double s = evt.channels[c].sigmaCalNs;
-            const double w = 1.0 / (s * s);
-            out.weights[static_cast<std::size_t>(c)] = w / sumW;
-            const double r = (evt.channels[c].tCalNs - t0) / s;
-            chi2 += r * r;
-        }
-        out.valid = true;
-        out.t0Ns = t0;
-        out.sigmaT0Ns = 1.0 / std::sqrt(sumW);
-        out.chi2 = chi2;
-        out.ndof = m - 1;
-        out.usedGls = false;
-        return out;
-    }
-
-    std::array<double, kNumChannels * kNumChannels> C{};
-    std::array<double, kNumChannels * kNumChannels> L{};
+    double sumW = 0.0;
+    double sumWT = 0.0;
     for (int i = 0; i < m; ++i) {
-        for (int j = 0; j < m; ++j) {
-            C[static_cast<std::size_t>(i * m + j)] =
-                TimingCalibrator::computeChannelCovariance(idx[static_cast<std::size_t>(i)],
-                                                           idx[static_cast<std::size_t>(j)],
-                                                           evt, cov);
-        }
+        const int c = idx[static_cast<std::size_t>(i)];
+        const double s = evt.channels[c].sigmaCalNs;
+        const double w = 1.0 / (s * s);
+        sumW += w;
+        sumWT += w * evt.channels[c].tCalNs;
     }
-
-    if (!choleskyDecompose(m, C, L)) {
-        // Fallback to diagonal only if degenerate inputs somehow broke SPD
-        return solveGlsSubset(evt, mask, TimingCovarianceModel::diagonal());
+    if (!(sumW > 0.0) || !std::isfinite(sumW)) return out;
+    const double t0 = sumWT / sumW;
+    double chi2 = 0.0;
+    for (int i = 0; i < m; ++i) {
+        const int c = idx[static_cast<std::size_t>(i)];
+        const double s = evt.channels[c].sigmaCalNs;
+        const double w = 1.0 / (s * s);
+        out.weights[static_cast<std::size_t>(c)] = w / sumW;
+        const double r = (evt.channels[c].tCalNs - t0) / s;
+        chi2 += r * r;
     }
+    out.valid = true;
+    out.t0Ns = t0;
+    out.sigmaT0Ns = 1.0 / std::sqrt(sumW);
+    out.chi2 = chi2;
+    out.ndof = m - 1;
+    out.usedGls = false;
+    return out;
+}
 
+bool solveGlsFromCholeskyFactor(const EventTimingOutput& evt,
+                                const std::array<int, kNumChannels>& idx,
+                                int m,
+                                uint32_t usedMask,
+                                const std::array<double, kNumChannels * kNumChannels>& L,
+                                GlsCoreFit& out,
+                                GlsCholeskyState* stateOut = nullptr) {
     std::array<double, kNumChannels> ones{};
     std::array<double, kNumChannels> y1{};
     std::array<double, kNumChannels> u{};
@@ -227,11 +307,14 @@ GlsCoreFit solveGlsSubset(const EventTimingOutput& evt,
     choleskyBackward(m, L, y1, u);
 
     double W = 0.0;
-    for (int i = 0; i < m; ++i) W += y1[static_cast<std::size_t>(i)] * y1[static_cast<std::size_t>(i)];
-    if (!(W > 0.0) || !std::isfinite(W)) {
-        return solveGlsSubset(evt, mask, TimingCovarianceModel::diagonal());
+    for (int i = 0; i < m; ++i) {
+        W += y1[static_cast<std::size_t>(i)] * y1[static_cast<std::size_t>(i)];
     }
+    if (!(W > 0.0) || !std::isfinite(W)) return false;
 
+    out = GlsCoreFit{};
+    out.nUsed = m;
+    out.usedMask = usedMask;
     double t0 = 0.0;
     for (int i = 0; i < m; ++i) {
         const double alpha = u[static_cast<std::size_t>(i)] / W;
@@ -257,16 +340,326 @@ GlsCoreFit solveGlsSubset(const EventTimingOutput& evt,
     out.chi2 = chi2;
     out.ndof = m - 1;
     out.usedGls = true;
+
+    if (stateOut != nullptr) {
+        stateOut->W = W;
+        stateOut->u = u;
+        stateOut->r = r;
+        choleskyBackward(m, L, yr, stateOut->g);
+    }
+    return true;
+}
+
+GlsCoreFit solveGlsSubsetFromCov(const EventTimingOutput& evt,
+                                 uint32_t mask,
+                                 const EventCovCache& cache) {
+    GlsCoreFit out;
+    std::array<int, kNumChannels> idx{};
+    int m = 0;
+    const uint32_t candMask = mask & cache.validMask;
+    for (int c = 0; c < kNumChannels; ++c) {
+        if ((candMask & (1u << c)) == 0u) continue;
+        const auto& cr = evt.channels[c];
+        if (!cr.valid || !std::isfinite(cr.tCalNs)) continue;
+        idx[static_cast<std::size_t>(m++)] = c;
+        out.usedMask |= (1u << c);
+    }
+    out.nUsed = m;
+    if (m == 0) return out;
+
+    if (m == 1) {
+        const int c0 = idx[0];
+        const double var0 = cache.at(c0, c0);
+        out.valid = true;
+        out.t0Ns = evt.channels[c0].tCalNs;
+        out.sigmaT0Ns = std::sqrt(std::max(1e-12, var0));
+        out.chi2 = 0.0;
+        out.ndof = 0;
+        out.usedGls = cache.useCov;
+        out.weights[static_cast<std::size_t>(c0)] = 1.0;
+        return out;
+    }
+
+    if (!cache.useCov) {
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
+
+    // Analytic 2x2 GLS (zero Cholesky; cancellation-safe under large global common-mode)
+    if (m == 2) {
+        const int c0 = idx[0];
+        const int c1 = idx[1];
+        const double c00 = cache.at(c0, c0);
+        const double c01 = cache.at(c0, c1);
+        const double c11 = cache.at(c1, c1);
+        const double d0 = c00 - c01;
+        const double d1 = c11 - c01;
+        const double D = d0 + d1;
+        const double det = d0 * c11 + c01 * d1;
+        if (c00 > 1e-18 && std::isfinite(c00) &&
+            std::isfinite(det) && (det / c00) > 1e-18 &&
+            D > 0.0 && std::isfinite(D)) {
+            const double W = D / det;
+            if (W > 0.0 && std::isfinite(W)) {
+                const double a0 = d1 / D;
+                const double a1 = d0 / D;
+                const double t0Val = evt.channels[c0].tCalNs;
+                const double t1Val = evt.channels[c1].tCalNs;
+                const double dt = t0Val - t1Val;
+                out.valid = true;
+                out.t0Ns = a0 * t0Val + a1 * t1Val;
+                out.sigmaT0Ns = std::sqrt(det / D);
+                out.chi2 = (dt * dt) / D;
+                out.ndof = 1;
+                out.usedGls = true;
+                out.weights[static_cast<std::size_t>(c0)] = a0;
+                out.weights[static_cast<std::size_t>(c1)] = a1;
+                return out;
+            }
+        }
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
+
+    std::array<double, kNumChannels * kNumChannels> C{};
+    std::array<double, kNumChannels * kNumChannels> L{};
+    for (int i = 0; i < m; ++i) {
+        const int ci = idx[static_cast<std::size_t>(i)];
+        C[static_cast<std::size_t>(i * m + i)] = cache.at(ci, ci);
+        for (int j = i + 1; j < m; ++j) {
+            const int cj = idx[static_cast<std::size_t>(j)];
+            const double v = cache.at(ci, cj);
+            C[static_cast<std::size_t>(i * m + j)] = v;
+            C[static_cast<std::size_t>(j * m + i)] = v;
+        }
+    }
+
+    if (!choleskyDecompose(m, C, L)) {
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
+    if (!solveGlsFromCholeskyFactor(evt, idx, m, out.usedMask, L, out)) {
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
     return out;
 }
 
-double computeWeightedDiffVariance(const EventTimingOutput& evt,
-                                   uint32_t maskA,
-                                   const std::array<double, kNumChannels>& wA,
-                                   uint32_t maskB,
-                                   const std::array<double, kNumChannels>& wB,
-                                   const TimingCovarianceModel& cov) {
-    // Exact Var(wA^T t - wB^T t) = wA^T C wA + wB^T C wB - 2 wA^T C wB
+double computeWeightedDiffVarianceFromCov(uint32_t maskA,
+                                          const std::array<double, kNumChannels>& wA,
+                                          uint32_t maskB,
+                                          const std::array<double, kNumChannels>& wB,
+                                          const EventCovCache& cache) {
+    std::array<int, kNumChannels> active{};
+    std::array<double, kNumChannels> d{};
+    int nAct = 0;
+    const uint32_t unionMask = (maskA | maskB) & cache.validMask;
+    for (int c = 0; c < kNumChannels; ++c) {
+        if ((unionMask & (1u << c)) == 0u) continue;
+        const double a = ((maskA & (1u << c)) != 0u) ? wA[static_cast<std::size_t>(c)] : 0.0;
+        const double b = ((maskB & (1u << c)) != 0u) ? wB[static_cast<std::size_t>(c)] : 0.0;
+        const double dc = a - b;
+        if (dc != 0.0) {
+            active[static_cast<std::size_t>(nAct)] = c;
+            d[static_cast<std::size_t>(nAct)] = dc;
+            ++nAct;
+        }
+    }
+    double var = 0.0;
+    if (!cache.useCov) {
+        for (int a = 0; a < nAct; ++a) {
+            const double da = d[static_cast<std::size_t>(a)];
+            const int ci = active[static_cast<std::size_t>(a)];
+            var += da * da * cache.at(ci, ci);
+        }
+    } else {
+        for (int a = 0; a < nAct; ++a) {
+            const double da = d[static_cast<std::size_t>(a)];
+            const int ci = active[static_cast<std::size_t>(a)];
+            var += da * da * cache.at(ci, ci);
+            double off = 0.0;
+            for (int b = a + 1; b < nAct; ++b) {
+                const int cj = active[static_cast<std::size_t>(b)];
+                off += d[static_cast<std::size_t>(b)] * cache.at(ci, cj);
+            }
+            var += 2.0 * da * off;
+        }
+    }
+    return std::max(1e-12, var);
+}
+
+void computeSpreadsFromCov(const EventTimingOutput& evt,
+                           uint32_t usedMask,
+                           const EventCovCache& cache,
+                           double& maxStationSpreadOut,
+                           double& maxChannelSpreadOut) {
+    maxStationSpreadOut = 0.0;
+    maxChannelSpreadOut = 0.0;
+    if (usedMask == 0u) return;
+
+    const auto& meta = TimingCalibrator::channelMetadata();
+    std::array<uint32_t, kNumStations> stMasks{};
+    double minCh = std::numeric_limits<double>::infinity();
+    double maxCh = -std::numeric_limits<double>::infinity();
+    int nCh = 0;
+    for (int c = 0; c < kNumChannels; ++c) {
+        if ((usedMask & (1u << c)) == 0u) continue;
+        stMasks[static_cast<std::size_t>(meta[c].station)] |= (1u << c);
+        const double t = evt.channels[c].tCalNs;
+        if (!std::isfinite(t)) continue;
+        minCh = std::min(minCh, t);
+        maxCh = std::max(maxCh, t);
+        ++nCh;
+    }
+    if (nCh >= 2) {
+        maxChannelSpreadOut = maxCh - minCh;
+    }
+
+    double minSt = std::numeric_limits<double>::infinity();
+    double maxSt = -std::numeric_limits<double>::infinity();
+    int nSt = 0;
+    for (int s = 0; s < kNumStations; ++s) {
+        const uint32_t stChMask = stMasks[static_cast<std::size_t>(s)];
+        if (stChMask == 0u) continue;
+        const auto sfit = solveGlsSubsetFromCov(evt, stChMask, cache);
+        if (!sfit.valid) continue;
+        minSt = std::min(minSt, sfit.t0Ns);
+        maxSt = std::max(maxSt, sfit.t0Ns);
+        ++nSt;
+    }
+    if (nSt >= 2) {
+        maxStationSpreadOut = maxSt - minSt;
+    }
+}
+
+double computeExactLooPullFromCov(const EventTimingOutput& evt,
+                                  uint32_t remMask,
+                                  int c,
+                                  const EventCovCache& cache) {
+    const GlsCoreFit loo = solveGlsSubsetFromCov(evt, remMask, cache);
+    if (!loo.valid) return kNaN;
+    std::array<double, kNumChannels> wTarget{};
+    wTarget[static_cast<std::size_t>(c)] = 1.0;
+    const double varLoo = computeWeightedDiffVarianceFromCov(
+        (1u << c), wTarget, loo.usedMask, loo.weights, cache);
+    const double sigLoo = std::sqrt(varLoo);
+    if (!(sigLoo > 0.0) || !std::isfinite(sigLoo)) return kNaN;
+    return std::abs(evt.channels[c].tCalNs - loo.t0Ns) / sigLoo;
+}
+
+uint32_t computeEffectiveExcludeMask(const EventTimingOutput& evt,
+                                     DownstreamMode mode,
+                                     double leadYAtTrigMm,
+                                     const std::array<RawChannelInput, kNumChannels>* inputs,
+                                     uint32_t allowedMask,
+                                     uint32_t excludeMask) {
+    uint32_t effExclude = excludeMask;
+    const int iT01 = static_cast<int>(TimingChannel::Timing01);
+    const int iT23 = static_cast<int>(TimingChannel::Timing23);
+    if (mode != DownstreamMode::AllValid) {
+        const bool has01 = evt.channels[iT01].valid && ((allowedMask & (1u << iT01)) != 0u);
+        const bool has23 = evt.channels[iT23].valid && ((allowedMask & (1u << iT23)) != 0u);
+        if (has01 && has23) {
+            if (std::isfinite(leadYAtTrigMm) && leadYAtTrigMm > 20.0) {
+                effExclude |= (1u << iT01);
+            } else if (std::isfinite(leadYAtTrigMm) && leadYAtTrigMm < -20.0) {
+                effExclude |= (1u << iT23);
+            } else if (inputs != nullptr) {
+                if ((*inputs)[iT23].rawCharge >= (*inputs)[iT01].rawCharge) {
+                    effExclude |= (1u << iT01);
+                } else {
+                    effExclude |= (1u << iT23);
+                }
+            }
+        }
+    }
+    return effExclude;
+}
+
+// Direct-exp brute-force reference helpers (used exclusively by fitDownstreamReferenceModeBruteForceForTest)
+double computeChannelCovarianceDirectExp(int chA,
+                                         int chB,
+                                         const EventTimingOutput& evt,
+                                         const TimingCovarianceModel& cov) {
+    if (chA < 0 || chA >= kNumChannels || chB < 0 || chB >= kNumChannels) return 0.0;
+    const double sA = evt.channels[chA].sigmaCalNs;
+    const double sB = evt.channels[chB].sigmaCalNs;
+    if (!std::isfinite(sA) || !std::isfinite(sB) || sA <= 0.0 || sB <= 0.0) return 0.0;
+    if (cov.isDiagonal()) return (chA == chB) ? (sA * sA) : 0.0;
+
+    const auto& meta = TimingCalibrator::channelMetadata();
+    const double rhoSt = std::clamp(cov.rhoSameStation, 0.0, 0.95);
+    const double rhoPl = std::clamp(cov.rhoSamePlate, rhoSt, 0.98);
+    double c = 0.0;
+    if (chA == chB) c += (1.0 - rhoPl) * sA * sA;
+    if (meta[chA].station == meta[chB].station) c += rhoSt * sA * sB;
+    if (meta[chA].plateGroup == meta[chB].plateGroup) c += (rhoPl - rhoSt) * sA * sB;
+    if (cov.sigmaSharedBoardNs > 0.0) {
+        const int boardA = evt.channels[chA].isDigitizer2 ? 1 : 0;
+        const int boardB = evt.channels[chB].isDigitizer2 ? 1 : 0;
+        if (boardA == boardB) c += cov.sigmaSharedBoardNs * cov.sigmaSharedBoardNs;
+    }
+    if (cov.sigmaTrackExtrapNs > 0.0) {
+        const double Lz = std::max(0.05, cov.trackCorrLengthM);
+        const double dz = std::abs(meta[chA].zMeters - meta[chB].zMeters);
+        c += (cov.sigmaTrackExtrapNs * cov.sigmaTrackExtrapNs) * std::exp(-dz / Lz);
+    }
+    if (cov.sigmaGlobalCommonNs > 0.0) c += cov.sigmaGlobalCommonNs * cov.sigmaGlobalCommonNs;
+    return c;
+}
+
+GlsCoreFit solveGlsSubsetBruteForce(const EventTimingOutput& evt,
+                                    uint32_t mask,
+                                    const TimingCovarianceModel& cov) {
+    GlsCoreFit out;
+    std::array<int, kNumChannels> idx{};
+    int m = 0;
+    for (int c = 0; c < kNumChannels; ++c) {
+        if ((mask & (1u << c)) == 0u) continue;
+        const auto& cr = evt.channels[c];
+        if (!cr.valid || !std::isfinite(cr.tCalNs) || !std::isfinite(cr.sigmaCalNs) || cr.sigmaCalNs <= 0.0) {
+            continue;
+        }
+        idx[static_cast<std::size_t>(m++)] = c;
+        out.usedMask |= (1u << c);
+    }
+    out.nUsed = m;
+    if (m == 0) return out;
+    if (m == 1) {
+        const int c0 = idx[0];
+        const double var0 = computeChannelCovarianceDirectExp(c0, c0, evt, cov);
+        out.valid = true;
+        out.t0Ns = evt.channels[c0].tCalNs;
+        out.sigmaT0Ns = std::sqrt(std::max(1e-12, var0));
+        out.chi2 = 0.0;
+        out.ndof = 0;
+        out.usedGls = !cov.isDiagonal();
+        out.weights[static_cast<std::size_t>(c0)] = 1.0;
+        return out;
+    }
+    if (cov.isDiagonal()) {
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
+
+    std::array<double, kNumChannels * kNumChannels> C{};
+    std::array<double, kNumChannels * kNumChannels> L{};
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < m; ++j) {
+            C[static_cast<std::size_t>(i * m + j)] = computeChannelCovarianceDirectExp(
+                idx[static_cast<std::size_t>(i)], idx[static_cast<std::size_t>(j)], evt, cov);
+        }
+    }
+    if (!choleskyDecompose(m, C, L)) {
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
+    if (!solveGlsFromCholeskyFactor(evt, idx, m, out.usedMask, L, out)) {
+        return solveDiagonalSubset(evt, idx, m, out.usedMask);
+    }
+    return out;
+}
+
+double computeWeightedDiffVarianceBruteForce(const EventTimingOutput& evt,
+                                             uint32_t maskA,
+                                             const std::array<double, kNumChannels>& wA,
+                                             uint32_t maskB,
+                                             const std::array<double, kNumChannels>& wB,
+                                             const TimingCovarianceModel& cov) {
     std::array<double, kNumChannels> d{};
     const uint32_t unionMask = maskA | maskB;
     for (int c = 0; c < kNumChannels; ++c) {
@@ -284,17 +677,17 @@ double computeWeightedDiffVariance(const EventTimingOutput& evt,
             if ((unionMask & (1u << j)) == 0u) continue;
             const double dj = d[static_cast<std::size_t>(j)];
             if (dj == 0.0) continue;
-            var += di * dj * TimingCalibrator::computeChannelCovariance(i, j, evt, cov);
+            var += di * dj * computeChannelCovarianceDirectExp(i, j, evt, cov);
         }
     }
     return std::max(1e-12, var);
 }
 
-void computeSpreads(const EventTimingOutput& evt,
-                    uint32_t usedMask,
-                    const TimingCovarianceModel& cov,
-                    double& maxStationSpreadOut,
-                    double& maxChannelSpreadOut) {
+void computeSpreadsBruteForce(const EventTimingOutput& evt,
+                              uint32_t usedMask,
+                              const TimingCovarianceModel& cov,
+                              double& maxStationSpreadOut,
+                              double& maxChannelSpreadOut) {
     maxStationSpreadOut = 0.0;
     maxChannelSpreadOut = 0.0;
     if (usedMask == 0u) return;
@@ -310,9 +703,7 @@ void computeSpreads(const EventTimingOutput& evt,
         maxCh = std::max(maxCh, t);
         ++nCh;
     }
-    if (nCh >= 2) {
-        maxChannelSpreadOut = maxCh - minCh;
-    }
+    if (nCh >= 2) maxChannelSpreadOut = maxCh - minCh;
 
     const auto& meta = TimingCalibrator::channelMetadata();
     double minSt = std::numeric_limits<double>::infinity();
@@ -326,15 +717,13 @@ void computeSpreads(const EventTimingOutput& evt,
             }
         }
         if (stChMask == 0u) continue;
-        const auto sfit = solveGlsSubset(evt, stChMask, cov);
+        const auto sfit = solveGlsSubsetBruteForce(evt, stChMask, cov);
         if (!sfit.valid) continue;
         minSt = std::min(minSt, sfit.t0Ns);
         maxSt = std::max(maxSt, sfit.t0Ns);
         ++nSt;
     }
-    if (nSt >= 2) {
-        maxStationSpreadOut = maxSt - minSt;
-    }
+    if (nSt >= 2) maxStationSpreadOut = maxSt - minSt;
 }
 
 PeriodCommonModeModel defaultPeriodCommonMode(const std::string& period) {
@@ -505,7 +894,8 @@ PostTrimUnwrapFlags computePostTrimUnwrapFlags(const EventTimingOutput& evt, uin
     int nSurvStationsWithTrig = 0;
 
     for (int s = 1; s < kNumStations; ++s) {
-        std::vector<double> stTrigs;
+        std::array<double, kNumChannels> stTrigs{};
+        int nStTrigs = 0;
         for (int c = 2; c < kNumChannels; ++c) {
             if ((usedMask & (1u << c)) == 0u) continue;
             if (static_cast<int>(meta[c].station) != s) continue;
@@ -514,11 +904,11 @@ PostTrimUnwrapFlags computePostTrimUnwrapFlags(const EventTimingOutput& evt, uin
             if (cr.stationUnwrapAnomaly) flags.survAnom = true;
             if (cr.near16NsShift) flags.surv16 = true;
             if (std::isfinite(cr.dTrigAnchorNs)) {
-                stTrigs.push_back(cr.dTrigAnchorNs);
+                stTrigs[static_cast<std::size_t>(nStTrigs++)] = cr.dTrigAnchorNs;
             }
         }
-        if (!stTrigs.empty()) {
-            const double med = computeMedian(stTrigs);
+        if (nStTrigs > 0) {
+            const double med = computeMedianInPlace(stTrigs.data(), nStTrigs);
             minStTrig = std::min(minStTrig, med);
             maxStTrig = std::max(maxStTrig, med);
             ++nSurvStationsWithTrig;
@@ -549,6 +939,144 @@ PostTrimUnwrapFlags computePostTrimUnwrapFlags(const EventTimingOutput& evt, uin
     return flags;
 }
 
+DownstreamRefResult buildDownstreamRefFromCore(const EventTimingOutput& evt,
+                                               const GlsCoreFit& core,
+                                               const EventCovCache& cache,
+                                               bool evalGuard = true) {
+    DownstreamRefResult res;
+    if (!core.valid) return res;
+
+    res.valid = true;
+    res.nUsed = core.nUsed;
+    res.t0Ns = core.t0Ns;
+    res.sigmaT0Ns = core.sigmaT0Ns;
+    res.chi2 = core.chi2;
+    res.ndof = core.ndof;
+    res.usedMask = core.usedMask;
+    res.stationUsedMask = TimingCalibrator::stationMaskFromChannelMask(core.usedMask);
+    res.nStationsUsed = __builtin_popcount(res.stationUsedMask);
+    res.usedGls = core.usedGls;
+    res.glsWeights = core.weights;
+
+    // Untrimmed fields equal self for single-pass fit
+    res.nUsedUntrimmed = res.nUsed;
+    res.nStationsUntrimmed = res.nStationsUsed;
+    res.nTrimmed = 0;
+    res.untrimmedMask = res.usedMask;
+    res.trimmedMask = 0u;
+    res.t0UntrimmedNs = res.t0Ns;
+    res.sigmaT0UntrimmedNs = res.sigmaT0Ns;
+    res.chi2Untrimmed = res.chi2;
+    res.ndofUntrimmed = res.ndof;
+    res.trimShiftNs = 0.0;
+
+    computeSpreadsFromCov(evt, res.usedMask, cache, res.maxStationSpreadNs, res.maxChannelSpreadNs);
+    res.maxStationSpreadUntrimmedNs = res.maxStationSpreadNs;
+
+    // Independent Front ({Veto1,Veto2,Timing}) vs Back ({Preshower,Muon}) split-station diagnostic
+    const uint32_t frontMask = res.usedMask & TimingCalibrator::frontDownstreamMask();
+    const uint32_t backMask = res.usedMask & TimingCalibrator::backDownstreamMask(true);
+    const GlsCoreFit frontFit = solveGlsSubsetFromCov(evt, frontMask, cache);
+    const GlsCoreFit backFit = solveGlsSubsetFromCov(evt, backMask, cache);
+    if (frontFit.valid) {
+        res.t0FrontNs = frontFit.t0Ns;
+        res.sigmaT0FrontNs = frontFit.sigmaT0Ns;
+    }
+    if (backFit.valid) {
+        res.t0BackNs = backFit.t0Ns;
+        res.sigmaT0BackNs = backFit.sigmaT0Ns;
+    }
+    if (frontFit.valid && backFit.valid) {
+        res.splitValid = true;
+        res.splitDiffNs = frontFit.t0Ns - backFit.t0Ns;
+        const double varSplit = computeWeightedDiffVarianceFromCov(
+            frontFit.usedMask, frontFit.weights, backFit.usedMask, backFit.weights, cache);
+        res.splitSigmaNs = std::sqrt(varSplit);
+        res.splitPull = std::abs(res.splitDiffNs) / res.splitSigmaNs;
+    }
+    res.splitUntrimmedValid = res.splitValid;
+    res.splitDiffUntrimmedNs = res.splitDiffNs;
+    res.splitPullUntrimmed = res.splitPull;
+
+    const PostTrimUnwrapFlags ptFlags = computePostTrimUnwrapFlags(evt, res.usedMask);
+    res.postTrimUnwrapAnomaly = ptFlags.postTrimUnwrapAnomaly;
+    res.postTrimSuspect16Ns = ptFlags.postTrimSuspect16Ns;
+    res.postTrimUnwrapAnomalyPhaseFree = ptFlags.postTrimUnwrapAnomalyPhaseFree;
+
+    if (evalGuard) {
+        res.passesStationGuard = TimingCalibrator::passesDownstreamRefGuard(res, &evt);
+    }
+    return res;
+}
+
+DownstreamRefResult fitDownstreamReferenceBruteForce(const EventTimingOutput& evt,
+                                                     uint32_t allowedMask,
+                                                     uint32_t excludeMask,
+                                                     const TimingCovarianceModel& cov) {
+    DownstreamRefResult res;
+    const uint32_t effMask = allowedMask & ~excludeMask;
+    const GlsCoreFit core = solveGlsSubsetBruteForce(evt, effMask, cov);
+    if (!core.valid) return res;
+
+    res.valid = true;
+    res.nUsed = core.nUsed;
+    res.t0Ns = core.t0Ns;
+    res.sigmaT0Ns = core.sigmaT0Ns;
+    res.chi2 = core.chi2;
+    res.ndof = core.ndof;
+    res.usedMask = core.usedMask;
+    res.stationUsedMask = TimingCalibrator::stationMaskFromChannelMask(core.usedMask);
+    res.nStationsUsed = __builtin_popcount(res.stationUsedMask);
+    res.usedGls = core.usedGls;
+    res.glsWeights = core.weights;
+
+    res.nUsedUntrimmed = res.nUsed;
+    res.nStationsUntrimmed = res.nStationsUsed;
+    res.nTrimmed = 0;
+    res.untrimmedMask = res.usedMask;
+    res.trimmedMask = 0u;
+    res.t0UntrimmedNs = res.t0Ns;
+    res.sigmaT0UntrimmedNs = res.sigmaT0Ns;
+    res.chi2Untrimmed = res.chi2;
+    res.ndofUntrimmed = res.ndof;
+    res.trimShiftNs = 0.0;
+
+    computeSpreadsBruteForce(evt, res.usedMask, cov, res.maxStationSpreadNs, res.maxChannelSpreadNs);
+    res.maxStationSpreadUntrimmedNs = res.maxStationSpreadNs;
+
+    const uint32_t frontMask = res.usedMask & TimingCalibrator::frontDownstreamMask();
+    const uint32_t backMask = res.usedMask & TimingCalibrator::backDownstreamMask(true);
+    const GlsCoreFit frontFit = solveGlsSubsetBruteForce(evt, frontMask, cov);
+    const GlsCoreFit backFit = solveGlsSubsetBruteForce(evt, backMask, cov);
+    if (frontFit.valid) {
+        res.t0FrontNs = frontFit.t0Ns;
+        res.sigmaT0FrontNs = frontFit.sigmaT0Ns;
+    }
+    if (backFit.valid) {
+        res.t0BackNs = backFit.t0Ns;
+        res.sigmaT0BackNs = backFit.sigmaT0Ns;
+    }
+    if (frontFit.valid && backFit.valid) {
+        res.splitValid = true;
+        res.splitDiffNs = frontFit.t0Ns - backFit.t0Ns;
+        const double varSplit = computeWeightedDiffVarianceBruteForce(
+            evt, frontFit.usedMask, frontFit.weights, backFit.usedMask, backFit.weights, cov);
+        res.splitSigmaNs = std::sqrt(varSplit);
+        res.splitPull = std::abs(res.splitDiffNs) / res.splitSigmaNs;
+    }
+    res.splitUntrimmedValid = res.splitValid;
+    res.splitDiffUntrimmedNs = res.splitDiffNs;
+    res.splitPullUntrimmed = res.splitPull;
+
+    const PostTrimUnwrapFlags ptFlags = computePostTrimUnwrapFlags(evt, res.usedMask);
+    res.postTrimUnwrapAnomaly = ptFlags.postTrimUnwrapAnomaly;
+    res.postTrimSuspect16Ns = ptFlags.postTrimSuspect16Ns;
+    res.postTrimUnwrapAnomalyPhaseFree = ptFlags.postTrimUnwrapAnomalyPhaseFree;
+
+    res.passesStationGuard = TimingCalibrator::passesDownstreamRefGuard(res, &evt);
+    return res;
+}
+
 } // namespace
 
 const std::array<ChannelMeta, kNumChannels>& TimingCalibrator::channelMetadata() {
@@ -577,13 +1105,13 @@ TimingStation TimingCalibrator::stationForChannel(int chIdx) {
 }
 
 uint32_t TimingCalibrator::stationMaskFromChannelMask(uint32_t chMask) {
-    const auto& meta = channelMetadata();
     uint32_t sm = 0u;
-    for (int c = 0; c < kNumChannels; ++c) {
-        if ((chMask & (1u << c)) != 0u) {
-            sm |= (1u << static_cast<int>(meta[c].station));
-        }
-    }
+    if ((chMask & 0x0003u) != 0u) sm |= (1u << 0); // VetoNu:    ch 0, 1
+    if ((chMask & 0x000Cu) != 0u) sm |= (1u << 1); // Veto1:     ch 2, 3
+    if ((chMask & 0x0030u) != 0u) sm |= (1u << 2); // Veto2:     ch 4, 5
+    if ((chMask & 0x00C0u) != 0u) sm |= (1u << 3); // Timing:    ch 6, 7
+    if ((chMask & 0x0F00u) != 0u) sm |= (1u << 4); // Preshower: ch 8, 9, 10, 11
+    if ((chMask & 0x3000u) != 0u) sm |= (1u << 5); // Muon:      ch 12, 13
     return sm;
 }
 
@@ -1920,6 +2448,83 @@ RegionCalibResult TimingCalibrator::calibrateCircularRegion(
     return res;
 }
 
+EventCovCache TimingCalibrator::buildEventCovarianceCache(
+    const EventTimingOutput& evt,
+    const TimingCovarianceModel& cov) {
+
+    EventCovCache cache;
+    std::array<int, kNumChannels> act{};
+    int nAct = 0;
+    for (int c = 0; c < kNumChannels; ++c) {
+        const double s = evt.channels[c].sigmaCalNs;
+        if (std::isfinite(s) && s > 0.0) {
+            act[static_cast<std::size_t>(nAct++)] = c;
+            cache.validMask |= (1u << c);
+        }
+    }
+
+    if (cov.isDiagonal()) {
+        cache.useCov = false;
+        for (int a = 0; a < nAct; ++a) {
+            const int c = act[static_cast<std::size_t>(a)];
+            const double s = evt.channels[c].sigmaCalNs;
+            cache.cov[static_cast<std::size_t>(c * kNumChannels + c)] = s * s;
+        }
+        return cache;
+    }
+
+    cache.useCov = true;
+    const auto& meta = channelMetadata();
+    const double rhoSt = std::clamp(cov.rhoSameStation, 0.0, 0.95);
+    const double rhoPl = std::clamp(cov.rhoSamePlate, rhoSt, 0.98);
+    const double oneMinusRhoPl = 1.0 - rhoPl;
+    const double rhoPlMinusSt = rhoPl - rhoSt;
+    const bool hasBoard = (cov.sigmaSharedBoardNs > 0.0);
+    const double sigBoardSq = hasBoard ? (cov.sigmaSharedBoardNs * cov.sigmaSharedBoardNs) : 0.0;
+    const bool hasTrack = (cov.sigmaTrackExtrapNs > 0.0);
+    const auto* ouPtr = hasTrack ? &getOuTable(cov) : nullptr;
+    const bool hasGlobal = (cov.sigmaGlobalCommonNs > 0.0);
+    const double sigGlobalSq = hasGlobal ? (cov.sigmaGlobalCommonNs * cov.sigmaGlobalCommonNs) : 0.0;
+
+    for (int a = 0; a < nAct; ++a) {
+        const int i = act[static_cast<std::size_t>(a)];
+        const double sA = evt.channels[i].sigmaCalNs;
+        const int boardA = evt.channels[i].isDigitizer2 ? 1 : 0;
+        const TimingStation stA = meta[i].station;
+        const int pgA = meta[i].plateGroup;
+
+        for (int b = a; b < nAct; ++b) {
+            const int j = act[static_cast<std::size_t>(b)];
+            const double sB = evt.channels[j].sigmaCalNs;
+            double cVal = 0.0;
+            if (i == j) {
+                cVal += oneMinusRhoPl * sA * sA;
+            }
+            if (stA == meta[j].station) {
+                cVal += rhoSt * sA * sB;
+            }
+            if (pgA == meta[j].plateGroup) {
+                cVal += rhoPlMinusSt * sA * sB;
+            }
+            if (hasBoard) {
+                const int boardB = evt.channels[j].isDigitizer2 ? 1 : 0;
+                if (boardA == boardB) {
+                    cVal += sigBoardSq;
+                }
+            }
+            if (hasTrack) {
+                cVal += (*ouPtr)[static_cast<std::size_t>(i * kNumChannels + j)];
+            }
+            if (hasGlobal) {
+                cVal += sigGlobalSq;
+            }
+            cache.cov[static_cast<std::size_t>(i * kNumChannels + j)] = cVal;
+            cache.cov[static_cast<std::size_t>(j * kNumChannels + i)] = cVal;
+        }
+    }
+    return cache;
+}
+
 double TimingCalibrator::computeChannelCovariance(
     int chA,
     int chB,
@@ -1961,14 +2566,29 @@ double TimingCalibrator::computeChannelCovariance(
         }
     }
     if (cov.sigmaTrackExtrapNs > 0.0) {
-        const double Lz = std::max(0.05, cov.trackCorrLengthM);
-        const double dz = std::abs(meta[chA].zMeters - meta[chB].zMeters);
-        c += (cov.sigmaTrackExtrapNs * cov.sigmaTrackExtrapNs) * std::exp(-dz / Lz);
+        const auto& ou = getOuTable(cov);
+        c += ou[static_cast<std::size_t>(chA * kNumChannels + chB)];
     }
     if (cov.sigmaGlobalCommonNs > 0.0) {
         c += cov.sigmaGlobalCommonNs * cov.sigmaGlobalCommonNs;
     }
     return c;
+}
+
+double TimingCalibrator::computeDeltaTSigmaCached(
+    const EventTimingOutput& evt,
+    const EventCovCache& cache,
+    const DownstreamRefResult& down,
+    int targetCh) {
+
+    if (!down.valid || targetCh < 0 || targetCh >= kNumChannels) return kNaN;
+    if (!evt.channels[targetCh].valid || !(evt.channels[targetCh].sigmaCalNs > 0.0)) return kNaN;
+
+    std::array<double, kNumChannels> wTarget{};
+    wTarget[static_cast<std::size_t>(targetCh)] = 1.0;
+    const double varDt = computeWeightedDiffVarianceFromCov(
+        (1u << targetCh), wTarget, down.usedMask, down.glsWeights, cache);
+    return std::sqrt(varDt);
 }
 
 double TimingCalibrator::computeDeltaTSigma(
@@ -1980,11 +2600,19 @@ double TimingCalibrator::computeDeltaTSigma(
     if (!down.valid || targetCh < 0 || targetCh >= kNumChannels) return kNaN;
     if (!evt.channels[targetCh].valid || !(evt.channels[targetCh].sigmaCalNs > 0.0)) return kNaN;
 
-    std::array<double, kNumChannels> wTarget{};
-    wTarget[static_cast<std::size_t>(targetCh)] = 1.0;
-    const double varDt = computeWeightedDiffVariance(
-        evt, (1u << targetCh), wTarget, down.usedMask, down.glsWeights, cov);
-    return std::sqrt(varDt);
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return computeDeltaTSigmaCached(evt, cache, down, targetCh);
+}
+
+DownstreamRefResult TimingCalibrator::fitDownstreamReferenceCached(
+    const EventTimingOutput& evt,
+    const EventCovCache& cache,
+    uint32_t allowedMask,
+    uint32_t excludeMask) {
+
+    const uint32_t effMask = allowedMask & ~excludeMask;
+    const GlsCoreFit core = solveGlsSubsetFromCov(evt, effMask, cache);
+    return buildDownstreamRefFromCore(evt, core, cache, true);
 }
 
 DownstreamRefResult TimingCalibrator::fitDownstreamReference(
@@ -1993,70 +2621,387 @@ DownstreamRefResult TimingCalibrator::fitDownstreamReference(
     uint32_t excludeMask,
     const TimingCovarianceModel& cov) {
 
-    DownstreamRefResult res;
-    const uint32_t effMask = allowedMask & ~excludeMask;
-    const GlsCoreFit core = solveGlsSubset(evt, effMask, cov);
-    if (!core.valid) return res;
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return fitDownstreamReferenceCached(evt, cache, allowedMask, excludeMask);
+}
 
-    res.valid = true;
-    res.nUsed = core.nUsed;
-    res.t0Ns = core.t0Ns;
-    res.sigmaT0Ns = core.sigmaT0Ns;
-    res.chi2 = core.chi2;
-    res.ndof = core.ndof;
-    res.usedMask = core.usedMask;
-    res.stationUsedMask = stationMaskFromChannelMask(core.usedMask);
-    res.nStationsUsed = __builtin_popcount(res.stationUsedMask);
-    res.usedGls = core.usedGls;
-    res.glsWeights = core.weights;
+DownstreamRefResult TimingCalibrator::fitDownstreamReferenceModeCached(
+    const EventTimingOutput& evt,
+    const EventCovCache& cache,
+    DownstreamMode mode,
+    double leadYAtTrigMm,
+    const std::array<RawChannelInput, kNumChannels>* inputs,
+    uint32_t allowedMask,
+    uint32_t excludeMask) {
 
-    // Untrimmed fields equal self for single-pass fit
-    res.nUsedUntrimmed = res.nUsed;
-    res.nStationsUntrimmed = res.nStationsUsed;
-    res.nTrimmed = 0;
-    res.untrimmedMask = res.usedMask;
-    res.trimmedMask = 0u;
-    res.t0UntrimmedNs = res.t0Ns;
-    res.sigmaT0UntrimmedNs = res.sigmaT0Ns;
-    res.chi2Untrimmed = res.chi2;
-    res.ndofUntrimmed = res.ndof;
-    res.trimShiftNs = 0.0;
+    const uint32_t effExclude = computeEffectiveExcludeMask(
+        evt, mode, leadYAtTrigMm, inputs, allowedMask, excludeMask);
+    const uint32_t effMask = allowedMask & ~effExclude;
 
-    computeSpreads(evt, res.usedMask, cov, res.maxStationSpreadNs, res.maxChannelSpreadNs);
-    res.maxStationSpreadUntrimmedNs = res.maxStationSpreadNs;
-
-    // Independent Front ({Veto1,Veto2,Timing}) vs Back ({Preshower,Muon}) split-station diagnostic
-    const uint32_t frontMask = res.usedMask & frontDownstreamMask();
-    const uint32_t backMask = res.usedMask & backDownstreamMask(true);
-    const GlsCoreFit frontFit = solveGlsSubset(evt, frontMask, cov);
-    const GlsCoreFit backFit = solveGlsSubset(evt, backMask, cov);
-    if (frontFit.valid) {
-        res.t0FrontNs = frontFit.t0Ns;
-        res.sigmaT0FrontNs = frontFit.sigmaT0Ns;
+    if (mode != DownstreamMode::Trimmed3Sigma) {
+        return fitDownstreamReferenceCached(evt, cache, allowedMask, effExclude);
     }
-    if (backFit.valid) {
-        res.t0BackNs = backFit.t0Ns;
-        res.sigmaT0BackNs = backFit.sigmaT0Ns;
-    }
-    if (frontFit.valid && backFit.valid) {
-        res.splitValid = true;
-        res.splitDiffNs = frontFit.t0Ns - backFit.t0Ns;
-        const double varSplit = computeWeightedDiffVariance(
-            evt, frontFit.usedMask, frontFit.weights, backFit.usedMask, backFit.weights, cov);
-        res.splitSigmaNs = std::sqrt(varSplit);
-        res.splitPull = std::abs(res.splitDiffNs) / res.splitSigmaNs;
-    }
-    res.splitUntrimmedValid = res.splitValid;
-    res.splitDiffUntrimmedNs = res.splitDiffNs;
-    res.splitPullUntrimmed = res.splitPull;
 
-    const PostTrimUnwrapFlags ptFlags = computePostTrimUnwrapFlags(evt, res.usedMask);
-    res.postTrimUnwrapAnomaly = ptFlags.postTrimUnwrapAnomaly;
-    res.postTrimSuspect16Ns = ptFlags.postTrimSuspect16Ns;
-    res.postTrimUnwrapAnomalyPhaseFree = ptFlags.postTrimUnwrapAnomalyPhaseFree;
+    // Collect valid active channels in strictly ascending channel index order
+    std::array<int, kNumChannels> idx{};
+    std::array<double, kNumChannels> t{};
+    std::array<double, kNumChannels> cDiag{};
+    uint32_t curMask = 0u;
+    int m = 0;
+    const uint32_t candMask = effMask & cache.validMask;
+    for (int c = 0; c < kNumChannels; ++c) {
+        if ((candMask & (1u << c)) == 0u) continue;
+        const auto& cr = evt.channels[c];
+        if (!cr.valid || !std::isfinite(cr.tCalNs)) continue;
+        idx[static_cast<std::size_t>(m)] = c;
+        t[static_cast<std::size_t>(m)] = cr.tCalNs;
+        cDiag[static_cast<std::size_t>(m)] = cache.at(c, c);
+        curMask |= (1u << c);
+        ++m;
+    }
+    if (m == 0) return DownstreamRefResult{};
 
-    res.passesStationGuard = passesDownstreamRefGuard(res, &evt);
-    return res;
+    const int initNStations = countDistinctStations(curMask);
+    if (m < 3 || initNStations < 2) {
+        return buildDownstreamRefFromCore(evt, solveGlsSubsetFromCov(evt, curMask, cache), cache, true);
+    }
+
+    // Single Cholesky on initial subset produces exact untrimmedCore, cancellation-free
+    // L-derived (W, u, r, g), and Linv = L^{-1}; full P = Linv^T Linv is deferred unless trimmed.
+    GlsCoreFit untrimmedCore;
+    GlsCholeskyState cholState;
+    std::array<double, kNumChannels * kNumChannels> Linv{};
+    std::array<double, kNumChannels> pDiag{};
+    std::array<double, kNumChannels * kNumChannels> P{};
+    bool useSchur = false;
+    bool hasFullP = false;
+    bool useDiagFast = false;
+
+    if (!cache.useCov) {
+        untrimmedCore = solveDiagonalSubset(evt, idx, m, curMask);
+        useDiagFast = untrimmedCore.valid;
+    } else {
+        std::array<double, kNumChannels * kNumChannels> C{};
+        std::array<double, kNumChannels * kNumChannels> L{};
+        for (int i = 0; i < m; ++i) {
+            const int ci = idx[static_cast<std::size_t>(i)];
+            C[static_cast<std::size_t>(i * m + i)] = cDiag[static_cast<std::size_t>(i)];
+            for (int j = i + 1; j < m; ++j) {
+                const int cj = idx[static_cast<std::size_t>(j)];
+                const double v = cache.at(ci, cj);
+                C[static_cast<std::size_t>(i * m + j)] = v;
+                C[static_cast<std::size_t>(j * m + i)] = v;
+            }
+        }
+        if (choleskyDecompose(m, C, L) &&
+            solveGlsFromCholeskyFactor(evt, idx, m, curMask, L, untrimmedCore, &cholState)) {
+            computeCholeskyInverseFactor(m, L, Linv);
+            computePrecisionDiagFromLinv(m, Linv, pDiag);
+            useSchur = true;
+        } else {
+            untrimmedCore = solveDiagonalSubset(evt, idx, m, curMask);
+        }
+    }
+
+    if (!untrimmedCore.valid) return DownstreamRefResult{};
+
+    // Iterative single-worst > 3.5 sigma GLS LOO outlier removal with strict
+    // station-independence preservation (NEVER trims below 2 distinct physical stations).
+    uint32_t trimmedMask = 0u;
+    int nTrimmed = 0;
+    constexpr double kPullThresh = 3.5;
+    constexpr double kBorderlineTol = 1e-9;
+
+    for (int step = 0; step < 3 && m >= 3; ++step) {
+        int worstC = -1;
+        int worstA = -1;
+        double worstPull = kPullThresh;
+        bool worstExact = true;
+
+        if (useSchur) {
+            double W = 0.0;
+            std::array<double, kNumChannels> u{};
+            std::array<double, kNumChannels> r{};
+            std::array<double, kNumChannels> g{};
+            bool stepSchurOk = false;
+
+            if (!hasFullP) {
+                // step == 0 (>95% of events): use exact cancellation-free L-derived state & pDiag
+                W = cholState.W;
+                u = cholState.u;
+                r = cholState.r;
+                g = cholState.g;
+                stepSchurOk = (W > 0.0 && std::isfinite(W) && std::isfinite(untrimmedCore.t0Ns));
+            } else {
+                // step >= 1: use downdated precision matrix P with cancellation guard against trace(P)
+                double traceP = 0.0;
+                for (int a = 0; a < m; ++a) {
+                    const double pAA = P[static_cast<std::size_t>(a * m + a)];
+                    pDiag[static_cast<std::size_t>(a)] = pAA;
+                    traceP += pAA;
+                    double sum = 0.0;
+                    for (int b = 0; b < m; ++b) {
+                        sum += P[static_cast<std::size_t>(a * m + b)];
+                    }
+                    u[static_cast<std::size_t>(a)] = sum;
+                    W += sum;
+                }
+                if (traceP > 0.0 && std::isfinite(traceP) &&
+                    W > 1e-3 * traceP && std::isfinite(W)) {
+                    const double tRef = t[0];
+                    double uDt = 0.0;
+                    for (int a = 0; a < m; ++a) {
+                        uDt += u[static_cast<std::size_t>(a)] * (t[static_cast<std::size_t>(a)] - tRef);
+                    }
+                    const double t0 = tRef + uDt / W;
+                    if (std::isfinite(t0)) {
+                        for (int a = 0; a < m; ++a) {
+                            r[static_cast<std::size_t>(a)] = t[static_cast<std::size_t>(a)] - t0;
+                        }
+                        for (int a = 0; a < m; ++a) {
+                            double sum = 0.0;
+                            for (int b = 0; b < m; ++b) {
+                                sum += P[static_cast<std::size_t>(a * m + b)] *
+                                       r[static_cast<std::size_t>(b)];
+                            }
+                            g[static_cast<std::size_t>(a)] = sum;
+                        }
+                        stepSchurOk = true;
+                    }
+                }
+            }
+
+            if (stepSchurOk) {
+                for (int a = 0; a < m; ++a) {
+                    const int c = idx[static_cast<std::size_t>(a)];
+                    const uint32_t remMask = curMask & ~(1u << c);
+                    // Station-preserving invariant: never collapse multi-station reference to 1 station
+                    if (countDistinctStations(remMask) < 2) continue;
+
+                    const double pAA = pDiag[static_cast<std::size_t>(a)];
+                    const double uA = u[static_cast<std::size_t>(a)];
+                    const double gA = g[static_cast<std::size_t>(a)];
+                    const double denom = W * pAA - uA * uA;
+
+                    double pull = kNaN;
+                    bool isExact = false;
+                    if (pAA > 1e-18 && std::isfinite(pAA) &&
+                        denom > 1e-4 * W * pAA && std::isfinite(denom)) {
+                        // Exact unconditional LOO GLS formulas:
+                        //   Delta_c = W * P_aa - u_a^2
+                        //   r_c     = (t_c - t0) + (u_a * g_a) / Delta_c
+                        //   Var_c   = max(1e-12, C_aa + (2 * u_a - P_aa) / Delta_c)
+                        const double resLoo = r[static_cast<std::size_t>(a)] + (uA * gA) / denom;
+                        const double cAA = cDiag[static_cast<std::size_t>(a)];
+                        const double varRaw = cAA + (2.0 * uA - pAA) / denom;
+                        if (std::isfinite(resLoo) && std::isfinite(varRaw) && varRaw > 1e-4 * cAA) {
+                            const double sigLoo = std::sqrt(std::max(1e-12, varRaw));
+                            if (sigLoo > 0.0 && std::isfinite(sigLoo)) {
+                                pull = std::abs(resLoo) / sigLoo;
+                            }
+                        }
+                    }
+
+                    if (!std::isfinite(pull) || std::abs(pull - kPullThresh) < kBorderlineTol) {
+                        pull = computeExactLooPullFromCov(evt, remMask, c, cache);
+                        isExact = true;
+                    }
+                    if (!std::isfinite(pull)) continue;
+
+                    if (worstC >= 0 && std::abs(pull - worstPull) < kBorderlineTol) {
+                        if (!worstExact) {
+                            const uint32_t worstRem = curMask & ~(1u << worstC);
+                            const double exW = computeExactLooPullFromCov(evt, worstRem, worstC, cache);
+                            if (std::isfinite(exW)) {
+                                worstPull = exW;
+                                worstExact = true;
+                            }
+                        }
+                        if (!isExact) {
+                            pull = computeExactLooPullFromCov(evt, remMask, c, cache);
+                            isExact = true;
+                        }
+                        if (!std::isfinite(pull)) continue;
+                    }
+
+                    if (pull > worstPull) {
+                        worstPull = pull;
+                        worstC = c;
+                        worstA = a;
+                        worstExact = isExact;
+                    }
+                }
+            } else {
+                useSchur = false;
+            }
+        }
+
+        if (!useSchur && useDiagFast) {
+            std::array<double, kNumChannels> w{};
+            double sumW = 0.0;
+            const double tRef = t[0];
+            double sumWDt = 0.0;
+            for (int a = 0; a < m; ++a) {
+                const double s2 = cDiag[static_cast<std::size_t>(a)];
+                const double wi = 1.0 / s2;
+                w[static_cast<std::size_t>(a)] = wi;
+                sumW += wi;
+                sumWDt += wi * (t[static_cast<std::size_t>(a)] - tRef);
+            }
+            const double t0 = (sumW > 0.0 && std::isfinite(sumW)) ? (tRef + sumWDt / sumW) : kNaN;
+            for (int a = 0; a < m; ++a) {
+                const int c = idx[static_cast<std::size_t>(a)];
+                const uint32_t remMask = curMask & ~(1u << c);
+                if (countDistinctStations(remMask) < 2) continue;
+
+                const double wA = w[static_cast<std::size_t>(a)];
+                const double wRem = sumW - wA;
+                double pull = kNaN;
+                bool isExact = false;
+                if (std::isfinite(t0) && wRem > 1e-4 * sumW && std::isfinite(wRem)) {
+                    const double dt = t[static_cast<std::size_t>(a)] - t0;
+                    const double shift = (wA * dt) / wRem;
+                    const double resLoo = dt + shift;
+                    const double varRaw = cDiag[static_cast<std::size_t>(a)] + 1.0 / wRem;
+                    if (std::isfinite(resLoo) && std::isfinite(varRaw)) {
+                        const double sigLoo = std::sqrt(std::max(1e-12, varRaw));
+                        if (sigLoo > 0.0 && std::isfinite(sigLoo)) {
+                            pull = std::abs(resLoo) / sigLoo;
+                        }
+                    }
+                }
+                if (!std::isfinite(pull) || std::abs(pull - kPullThresh) < kBorderlineTol) {
+                    pull = computeExactLooPullFromCov(evt, remMask, c, cache);
+                    isExact = true;
+                }
+                if (!std::isfinite(pull)) continue;
+
+                if (worstC >= 0 && std::abs(pull - worstPull) < kBorderlineTol) {
+                    if (!worstExact) {
+                        const uint32_t worstRem = curMask & ~(1u << worstC);
+                        const double exW = computeExactLooPullFromCov(evt, worstRem, worstC, cache);
+                        if (std::isfinite(exW)) {
+                            worstPull = exW;
+                            worstExact = true;
+                        }
+                    }
+                    if (!isExact) {
+                        pull = computeExactLooPullFromCov(evt, remMask, c, cache);
+                        isExact = true;
+                    }
+                    if (!std::isfinite(pull)) continue;
+                }
+
+                if (pull > worstPull) {
+                    worstPull = pull;
+                    worstC = c;
+                    worstA = a;
+                    worstExact = isExact;
+                }
+            }
+        } else if (!useSchur) {
+            for (int a = 0; a < m; ++a) {
+                const int c = idx[static_cast<std::size_t>(a)];
+                const uint32_t remMask = curMask & ~(1u << c);
+                if (countDistinctStations(remMask) < 2) continue;
+                const double pull = computeExactLooPullFromCov(evt, remMask, c, cache);
+                if (!std::isfinite(pull)) continue;
+                if (pull > worstPull) {
+                    worstPull = pull;
+                    worstC = c;
+                    worstA = a;
+                }
+            }
+        }
+
+        if (worstC < 0) break;
+
+        curMask &= ~(1u << worstC);
+        trimmedMask |= (1u << worstC);
+        ++nTrimmed;
+
+        if (step + 1 < 3 && m - 1 >= 3) {
+            if (useSchur) {
+                if (!hasFullP) {
+                    computePrecisionFromLinv(m, Linv, P);
+                    hasFullP = true;
+                }
+                const double pAA = P[static_cast<std::size_t>(worstA * m + worstA)];
+                if (pAA > 1e-18 && std::isfinite(pAA)) {
+                    const int mNew = m - 1;
+                    std::array<double, kNumChannels * kNumChannels> Pnew{};
+                    int rNew = 0;
+                    for (int i = 0; i < m; ++i) {
+                        if (i == worstA) continue;
+                        const double pIA = P[static_cast<std::size_t>(i * m + worstA)];
+                        int cNew = rNew;
+                        for (int j = i; j < m; ++j) {
+                            if (j == worstA) continue;
+                            const double pJA = P[static_cast<std::size_t>(j * m + worstA)];
+                            const double val = P[static_cast<std::size_t>(i * m + j)] - (pIA * pJA) / pAA;
+                            Pnew[static_cast<std::size_t>(rNew * mNew + cNew)] = val;
+                            Pnew[static_cast<std::size_t>(cNew * mNew + rNew)] = val;
+                            ++cNew;
+                        }
+                        ++rNew;
+                    }
+                    P = Pnew;
+                } else {
+                    useSchur = false;
+                }
+            }
+            for (int k = worstA; k + 1 < m; ++k) {
+                idx[static_cast<std::size_t>(k)] = idx[static_cast<std::size_t>(k + 1)];
+                t[static_cast<std::size_t>(k)] = t[static_cast<std::size_t>(k + 1)];
+                cDiag[static_cast<std::size_t>(k)] = cDiag[static_cast<std::size_t>(k + 1)];
+            }
+        }
+        --m;
+    }
+
+    // Fast path (>95% of events): 0 channels trimmed -> build diagnostics ONCE from untrimmedCore
+    if (nTrimmed == 0) {
+        return buildDownstreamRefFromCore(evt, untrimmedCore, cache, true);
+    }
+
+    // Trimmed path (<5% of events): exact Cholesky on final curMask for bit-identical final fit
+    const GlsCoreFit finalCore = solveGlsSubsetFromCov(evt, curMask, cache);
+    DownstreamRefResult cur = buildDownstreamRefFromCore(evt, finalCore, cache, false);
+
+    // Preserve full untrimmed diagnostics alongside final trimmed fit
+    cur.nUsedUntrimmed = untrimmedCore.nUsed;
+    cur.nStationsUntrimmed = initNStations;
+    cur.nTrimmed = nTrimmed;
+    cur.untrimmedMask = untrimmedCore.usedMask;
+    cur.trimmedMask = trimmedMask;
+    cur.t0UntrimmedNs = untrimmedCore.t0Ns;
+    cur.sigmaT0UntrimmedNs = untrimmedCore.sigmaT0Ns;
+    cur.chi2Untrimmed = untrimmedCore.chi2;
+    cur.ndofUntrimmed = untrimmedCore.ndof;
+    cur.trimShiftNs = cur.t0Ns - untrimmedCore.t0Ns;
+
+    double untrimmedChSpreadDummy = 0.0;
+    computeSpreadsFromCov(
+        evt, untrimmedCore.usedMask, cache, cur.maxStationSpreadUntrimmedNs, untrimmedChSpreadDummy);
+
+    const uint32_t uFrontMask = untrimmedCore.usedMask & frontDownstreamMask();
+    const uint32_t uBackMask = untrimmedCore.usedMask & backDownstreamMask(true);
+    const GlsCoreFit uFrontFit = solveGlsSubsetFromCov(evt, uFrontMask, cache);
+    const GlsCoreFit uBackFit = solveGlsSubsetFromCov(evt, uBackMask, cache);
+    if (uFrontFit.valid && uBackFit.valid) {
+        cur.splitUntrimmedValid = true;
+        cur.splitDiffUntrimmedNs = uFrontFit.t0Ns - uBackFit.t0Ns;
+        const double varUSplit = computeWeightedDiffVarianceFromCov(
+            uFrontFit.usedMask, uFrontFit.weights, uBackFit.usedMask, uBackFit.weights, cache);
+        cur.splitPullUntrimmed = std::abs(cur.splitDiffUntrimmedNs) / std::sqrt(varUSplit);
+    } else {
+        cur.splitUntrimmedValid = false;
+        cur.splitDiffUntrimmedNs = kNaN;
+        cur.splitPullUntrimmed = kNaN;
+    }
+
+    cur.passesStationGuard = passesDownstreamRefGuard(cur, &evt);
+    return cur;
 }
 
 DownstreamRefResult TimingCalibrator::fitDownstreamReferenceMode(
@@ -2068,35 +3013,29 @@ DownstreamRefResult TimingCalibrator::fitDownstreamReferenceMode(
     uint32_t excludeMask,
     const TimingCovarianceModel& cov) {
 
-    uint32_t effExclude = excludeMask;
-    const int iT01 = static_cast<int>(TimingChannel::Timing01);
-    const int iT23 = static_cast<int>(TimingChannel::Timing23);
-    if (mode != DownstreamMode::AllValid) {
-        const bool has01 = evt.channels[iT01].valid && ((allowedMask & (1u << iT01)) != 0u);
-        const bool has23 = evt.channels[iT23].valid && ((allowedMask & (1u << iT23)) != 0u);
-        if (has01 && has23) {
-            if (std::isfinite(leadYAtTrigMm) && leadYAtTrigMm > 20.0) {
-                effExclude |= (1u << iT01);
-            } else if (std::isfinite(leadYAtTrigMm) && leadYAtTrigMm < -20.0) {
-                effExclude |= (1u << iT23);
-            } else if (inputs != nullptr) {
-                if ((*inputs)[iT23].rawCharge >= (*inputs)[iT01].rawCharge) {
-                    effExclude |= (1u << iT01);
-                } else {
-                    effExclude |= (1u << iT23);
-                }
-            }
-        }
-    }
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return fitDownstreamReferenceModeCached(
+        evt, cache, mode, leadYAtTrigMm, inputs, allowedMask, excludeMask);
+}
 
-    const DownstreamRefResult untrimmed = fitDownstreamReference(evt, allowedMask, effExclude, cov);
+DownstreamRefResult TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+    const EventTimingOutput& evt,
+    DownstreamMode mode,
+    double leadYAtTrigMm,
+    const std::array<RawChannelInput, kNumChannels>* inputs,
+    uint32_t allowedMask,
+    uint32_t excludeMask,
+    const TimingCovarianceModel& cov) {
+
+    uint32_t effExclude = computeEffectiveExcludeMask(
+        evt, mode, leadYAtTrigMm, inputs, allowedMask, excludeMask);
+
+    const DownstreamRefResult untrimmed = fitDownstreamReferenceBruteForce(evt, allowedMask, effExclude, cov);
     if (mode != DownstreamMode::Trimmed3Sigma || !untrimmed.valid ||
         untrimmed.nUsed < 3 || untrimmed.nStationsUsed < 2) {
         return untrimmed;
     }
 
-    // Iterative single-worst > 3.5 sigma GLS LOO outlier removal with strict
-    // station-independence preservation (NEVER trims below 2 distinct physical stations).
     DownstreamRefResult cur = untrimmed;
     uint32_t trimmedMask = 0u;
     int nTrimmed = 0;
@@ -2107,12 +3046,15 @@ DownstreamRefResult TimingCalibrator::fitDownstreamReferenceMode(
         for (int c = 0; c < kNumChannels; ++c) {
             if ((cur.usedMask & (1u << c)) == 0u) continue;
             const uint32_t remMask = cur.usedMask & ~(1u << c);
-            // Station-preserving invariant: never collapse multi-station reference to 1 station
             if (countDistinctStations(remMask) < 2) continue;
 
-            const auto loo = fitDownstreamReference(evt, allowedMask, effExclude | (1u << c), cov);
+            const auto loo = fitDownstreamReferenceBruteForce(evt, allowedMask, effExclude | (1u << c), cov);
             if (!loo.valid) continue;
-            const double sigLoo = computeDeltaTSigma(evt, loo, c, cov);
+            std::array<double, kNumChannels> wTarget{};
+            wTarget[static_cast<std::size_t>(c)] = 1.0;
+            const double varLoo = computeWeightedDiffVarianceBruteForce(
+                evt, (1u << c), wTarget, loo.usedMask, loo.glsWeights, cov);
+            const double sigLoo = std::sqrt(varLoo);
             if (!(sigLoo > 0.0) || !std::isfinite(sigLoo)) continue;
             const double pull = std::abs(evt.channels[c].tCalNs - loo.t0Ns) / sigLoo;
             if (pull > worstPull) {
@@ -2124,10 +3066,9 @@ DownstreamRefResult TimingCalibrator::fitDownstreamReferenceMode(
         effExclude |= (1u << worstC);
         trimmedMask |= (1u << worstC);
         ++nTrimmed;
-        cur = fitDownstreamReference(evt, allowedMask, effExclude, cov);
+        cur = fitDownstreamReferenceBruteForce(evt, allowedMask, effExclude, cov);
     }
 
-    // Preserve full untrimmed diagnostics alongside final trimmed fit
     cur.nUsedUntrimmed = untrimmed.nUsed;
     cur.nStationsUntrimmed = untrimmed.nStationsUsed;
     cur.nTrimmed = nTrimmed;
@@ -2146,19 +3087,19 @@ DownstreamRefResult TimingCalibrator::fitDownstreamReferenceMode(
     return cur;
 }
 
-PairedDownstreamAB TimingCalibrator::fitDownstreamReferencePairedAB(
+PairedDownstreamAB TimingCalibrator::fitDownstreamReferencePairedABCached(
     const EventTimingOutput& evt,
+    const EventCovCache& cache,
     DownstreamMode mode,
     double leadYAtTrigMm,
     const std::array<RawChannelInput, kNumChannels>* inputs,
-    uint32_t excludeMask,
-    const TimingCovarianceModel& cov) {
+    uint32_t excludeMask) {
 
     PairedDownstreamAB ab;
-    ab.withPS23 = fitDownstreamReferenceMode(
-        evt, mode, leadYAtTrigMm, inputs, defaultDownstreamMask(), excludeMask, cov);
-    ab.legacyNoPS23 = fitDownstreamReferenceMode(
-        evt, mode, leadYAtTrigMm, inputs, legacyNoPreshower23DownstreamMask(), excludeMask, cov);
+    ab.withPS23 = fitDownstreamReferenceModeCached(
+        evt, cache, mode, leadYAtTrigMm, inputs, defaultDownstreamMask(), excludeMask);
+    ab.legacyNoPS23 = fitDownstreamReferenceModeCached(
+        evt, cache, mode, leadYAtTrigMm, inputs, legacyNoPreshower23DownstreamMask(), excludeMask);
     ab.bothValid = ab.withPS23.valid && ab.legacyNoPS23.valid;
     ab.deltaNUsed = ab.withPS23.nUsed - ab.legacyNoPS23.nUsed;
     ab.deltaNStations = ab.withPS23.nStationsUsed - ab.legacyNoPS23.nStationsUsed;
@@ -2167,6 +3108,19 @@ PairedDownstreamAB TimingCalibrator::fitDownstreamReferencePairedAB(
         ab.deltaSigmaT0Ns = ab.withPS23.sigmaT0Ns - ab.legacyNoPS23.sigmaT0Ns;
     }
     return ab;
+}
+
+PairedDownstreamAB TimingCalibrator::fitDownstreamReferencePairedAB(
+    const EventTimingOutput& evt,
+    DownstreamMode mode,
+    double leadYAtTrigMm,
+    const std::array<RawChannelInput, kNumChannels>* inputs,
+    uint32_t excludeMask,
+    const TimingCovarianceModel& cov) {
+
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return fitDownstreamReferencePairedABCached(
+        evt, cache, mode, leadYAtTrigMm, inputs, excludeMask);
 }
 
 bool TimingCalibrator::passesDownstreamRefGuard(
@@ -2243,12 +3197,12 @@ bool TimingCalibrator::passesDownstreamRefGuard(
     return true;
 }
 
-BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesis(
+BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesisCached(
     const EventTimingOutput& evt,
+    const EventCovCache& cache,
     const DownstreamRefResult& down,
     bool active0,
-    bool active1,
-    const TimingCovarianceModel& cov) {
+    bool active1) {
 
     BackwardHypoResult res;
     res.dtCombNs = kNaN;
@@ -2265,8 +3219,8 @@ BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesis(
     if (c0.valid && c1.valid && std::isfinite(c0.tCalNs) && std::isfinite(c1.tCalNs)) {
         res.dt10Ns = c1.tCalNs - c0.tCalNs;
     }
-    if (down.valid && c0.valid) res.sigmaDt0Ns = computeDeltaTSigma(evt, down, i0, cov);
-    if (down.valid && c1.valid) res.sigmaDt1Ns = computeDeltaTSigma(evt, down, i1, cov);
+    if (down.valid && c0.valid) res.sigmaDt0Ns = computeDeltaTSigmaCached(evt, cache, down, i0);
+    if (down.valid && c1.valid) res.sigmaDt1Ns = computeDeltaTSigmaCached(evt, cache, down, i1);
 
     res.nActiveLayers = (active0 ? 1 : 0) + (active1 ? 1 : 0);
     if (!down.valid || down.sigmaT0Ns <= 0.0 || res.nActiveLayers == 0) {
@@ -2283,12 +3237,12 @@ BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesis(
     uint32_t vnMask = 0u;
     if (use0) vnMask |= (1u << i0);
     if (use1) vnMask |= (1u << i1);
-    const GlsCoreFit vnFit = solveGlsSubset(evt, vnMask, cov);
+    const GlsCoreFit vnFit = solveGlsSubsetFromCov(evt, vnMask, cache);
     if (!vnFit.valid) return res;
 
     const double dtComb = vnFit.t0Ns - down.t0Ns;
-    const double varComb = computeWeightedDiffVariance(
-        evt, vnFit.usedMask, vnFit.weights, down.usedMask, down.glsWeights, cov);
+    const double varComb = computeWeightedDiffVarianceFromCov(
+        vnFit.usedMask, vnFit.weights, down.usedMask, down.glsWeights, cache);
     const double sigComb = std::sqrt(varComb);
     const double zComb = dtComb / sigComb;
 
@@ -2304,6 +3258,17 @@ BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesis(
     res.chi2NuBack = chi2NuBack;
     res.deltaChi2Back = std::max(0.0, chi2Mu - chi2NuBack);
     return res;
+}
+
+BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesis(
+    const EventTimingOutput& evt,
+    const DownstreamRefResult& down,
+    bool active0,
+    bool active1,
+    const TimingCovarianceModel& cov) {
+
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return evaluateBackwardHypothesisCached(evt, cache, down, active0, active1);
 }
 
 BackwardHypoResult TimingCalibrator::evaluateBackwardHypothesisCone(
@@ -2354,21 +3319,227 @@ DownstreamRefResult TimingCalibrator::fitLeaveOneOutArrival(
     return fitDownstreamReference(evt, allowedMask, (1u << targetCh), cov);
 }
 
-SpeedFitResult TimingCalibrator::fitSpeedAndArrival(
+std::array<LeaveOneOutChannelResult, kNumChannels> TimingCalibrator::fitAllLeaveOneOutPullsCached(
+    const EventTimingOutput& evt,
+    const EventCovCache& cache,
+    uint32_t allowedMask) {
+
+    std::array<LeaveOneOutChannelResult, kNumChannels> out{};
+    std::array<int, kNumChannels> idx{};
+    std::array<double, kNumChannels> t{};
+    std::array<double, kNumChannels> cDiag{};
+    uint32_t activeMask = 0u;
+    int m = 0;
+    const uint32_t candMask = allowedMask & cache.validMask;
+    for (int c = 0; c < kNumChannels; ++c) {
+        if ((candMask & (1u << c)) == 0u) continue;
+        const auto& cr = evt.channels[c];
+        if (!cr.valid || !std::isfinite(cr.tCalNs)) continue;
+        idx[static_cast<std::size_t>(m)] = c;
+        t[static_cast<std::size_t>(m)] = cr.tCalNs;
+        cDiag[static_cast<std::size_t>(m)] = cache.at(c, c);
+        activeMask |= (1u << c);
+        ++m;
+    }
+    if (m == 0) return out;
+
+    auto populateFromFit = [&](int c, const GlsCoreFit& loo) {
+        LeaveOneOutChannelResult& item = out[static_cast<std::size_t>(c)];
+        if (!loo.valid) return;
+        item.valid = true;
+        item.nUsed = loo.nUsed;
+        item.t0LooNs = loo.t0Ns;
+        item.sigmaT0LooNs = loo.sigmaT0Ns;
+        const auto& cr = evt.channels[c];
+        if (cr.valid && std::isfinite(cr.tCalNs) && cr.sigmaCalNs > 0.0) {
+            std::array<double, kNumChannels> wTarget{};
+            wTarget[static_cast<std::size_t>(c)] = 1.0;
+            const double varDiff = computeWeightedDiffVarianceFromCov(
+                (1u << c), wTarget, loo.usedMask, loo.weights, cache);
+            const double sigDiff = std::sqrt(varDiff);
+            item.residualNs = cr.tCalNs - loo.t0Ns;
+            item.sigmaDiffNs = sigDiff;
+            if (sigDiff > 0.0 && std::isfinite(sigDiff)) {
+                item.pull = item.residualNs / sigDiff;
+            }
+        }
+    };
+
+    auto fillExactChannel = [&](int c) {
+        const GlsCoreFit loo = solveGlsSubsetFromCov(evt, activeMask & ~(1u << c), cache);
+        populateFromFit(c, loo);
+    };
+
+    GlsCoreFit fullCore;
+    if (m == 1) {
+        fullCore = solveGlsSubsetFromCov(evt, activeMask, cache);
+    } else if (m == 2) {
+        fullCore = solveGlsSubsetFromCov(evt, activeMask, cache);
+        for (int a = 0; a < 2; ++a) {
+            const int c = idx[static_cast<std::size_t>(a)];
+            const int other = idx[static_cast<std::size_t>(1 - a)];
+            LeaveOneOutChannelResult& item = out[static_cast<std::size_t>(c)];
+            item.valid = true;
+            item.nUsed = 1;
+            item.t0LooNs = t[static_cast<std::size_t>(1 - a)];
+            item.sigmaT0LooNs = std::sqrt(std::max(1e-12, cDiag[static_cast<std::size_t>(1 - a)]));
+            item.residualNs = t[static_cast<std::size_t>(a)] - item.t0LooNs;
+            const double cOff = cache.at(c, other);
+            const double varDiff = std::max(
+                1e-12,
+                (cDiag[static_cast<std::size_t>(a)] - cOff) +
+                    (cDiag[static_cast<std::size_t>(1 - a)] - cOff));
+            item.sigmaDiffNs = std::sqrt(varDiff);
+            if (item.sigmaDiffNs > 0.0 && std::isfinite(item.sigmaDiffNs)) {
+                item.pull = item.residualNs / item.sigmaDiffNs;
+            }
+        }
+    } else if (!cache.useCov) {
+        fullCore = solveDiagonalSubset(evt, idx, m, activeMask);
+        std::array<double, kNumChannels> w{};
+        double sumW = 0.0;
+        const double tRef = t[0];
+        double sumWDt = 0.0;
+        for (int a = 0; a < m; ++a) {
+            const double wi = 1.0 / cDiag[static_cast<std::size_t>(a)];
+            w[static_cast<std::size_t>(a)] = wi;
+            sumW += wi;
+            sumWDt += wi * (t[static_cast<std::size_t>(a)] - tRef);
+        }
+        const double t0 = (sumW > 0.0 && std::isfinite(sumW)) ? (tRef + sumWDt / sumW) : kNaN;
+        for (int a = 0; a < m; ++a) {
+            const int c = idx[static_cast<std::size_t>(a)];
+            const double wA = w[static_cast<std::size_t>(a)];
+            const double wRem = sumW - wA;
+            if (std::isfinite(t0) && wRem > 1e-4 * sumW && std::isfinite(wRem)) {
+                const double dt = t[static_cast<std::size_t>(a)] - t0;
+                const double shift = (wA * dt) / wRem;
+                const double t0Loo = t0 - shift;
+                const double sigT0Loo = 1.0 / std::sqrt(wRem);
+                const double resLoo = dt + shift;
+                const double varRaw = cDiag[static_cast<std::size_t>(a)] + 1.0 / wRem;
+                if (std::isfinite(t0Loo) && std::isfinite(sigT0Loo) &&
+                    std::isfinite(resLoo) && std::isfinite(varRaw)) {
+                    const double sigDiff = std::sqrt(std::max(1e-12, varRaw));
+                    if (sigDiff > 0.0 && std::isfinite(sigDiff)) {
+                        LeaveOneOutChannelResult& item = out[static_cast<std::size_t>(c)];
+                        item.valid = true;
+                        item.nUsed = m - 1;
+                        item.t0LooNs = t0Loo;
+                        item.sigmaT0LooNs = sigT0Loo;
+                        item.residualNs = resLoo;
+                        item.sigmaDiffNs = sigDiff;
+                        item.pull = resLoo / sigDiff;
+                        continue;
+                    }
+                }
+            }
+            fillExactChannel(c);
+        }
+    } else {
+        std::array<double, kNumChannels * kNumChannels> C{};
+        std::array<double, kNumChannels * kNumChannels> L{};
+        for (int i = 0; i < m; ++i) {
+            const int ci = idx[static_cast<std::size_t>(i)];
+            C[static_cast<std::size_t>(i * m + i)] = cDiag[static_cast<std::size_t>(i)];
+            for (int j = i + 1; j < m; ++j) {
+                const int cj = idx[static_cast<std::size_t>(j)];
+                const double v = cache.at(ci, cj);
+                C[static_cast<std::size_t>(i * m + j)] = v;
+                C[static_cast<std::size_t>(j * m + i)] = v;
+            }
+        }
+        bool schurReady = false;
+        GlsCholeskyState cholState;
+        std::array<double, kNumChannels> pDiag{};
+        if (choleskyDecompose(m, C, L) &&
+            solveGlsFromCholeskyFactor(evt, idx, m, activeMask, L, fullCore, &cholState)) {
+            std::array<double, kNumChannels * kNumChannels> Linv{};
+            computeCholeskyInverseFactor(m, L, Linv);
+            computePrecisionDiagFromLinv(m, Linv, pDiag);
+            schurReady = (cholState.W > 0.0 && std::isfinite(cholState.W) &&
+                          std::isfinite(fullCore.t0Ns));
+        } else {
+            fullCore = solveDiagonalSubset(evt, idx, m, activeMask);
+        }
+
+        if (schurReady) {
+            const double W = cholState.W;
+            const double t0 = fullCore.t0Ns;
+            for (int a = 0; a < m; ++a) {
+                const int c = idx[static_cast<std::size_t>(a)];
+                const double pAA = pDiag[static_cast<std::size_t>(a)];
+                const double uA = cholState.u[static_cast<std::size_t>(a)];
+                const double gA = cholState.g[static_cast<std::size_t>(a)];
+                const double denom = W * pAA - uA * uA;
+                if (pAA > 1e-18 && std::isfinite(pAA) &&
+                    denom > 1e-4 * W * pAA && std::isfinite(denom)) {
+                    const double shift = (uA * gA) / denom;
+                    const double t0Loo = t0 - shift;
+                    const double sigT0Loo = std::sqrt(pAA / denom);
+                    const double resLoo = cholState.r[static_cast<std::size_t>(a)] + shift;
+                    const double cAA = cDiag[static_cast<std::size_t>(a)];
+                    const double varRaw = cAA + (2.0 * uA - pAA) / denom;
+                    if (std::isfinite(t0Loo) && std::isfinite(sigT0Loo) &&
+                        std::isfinite(resLoo) && std::isfinite(varRaw) &&
+                        varRaw > 1e-4 * cAA) {
+                        const double sigDiff = std::sqrt(std::max(1e-12, varRaw));
+                        if (sigDiff > 0.0 && std::isfinite(sigDiff)) {
+                            LeaveOneOutChannelResult& item = out[static_cast<std::size_t>(c)];
+                            item.valid = true;
+                            item.nUsed = m - 1;
+                            item.t0LooNs = t0Loo;
+                            item.sigmaT0LooNs = sigT0Loo;
+                            item.residualNs = resLoo;
+                            item.sigmaDiffNs = sigDiff;
+                            item.pull = resLoo / sigDiff;
+                            continue;
+                        }
+                    }
+                }
+                fillExactChannel(c);
+            }
+        } else {
+            for (int a = 0; a < m; ++a) {
+                fillExactChannel(idx[static_cast<std::size_t>(a)]);
+            }
+        }
+    }
+
+    // For channels outside activeMask, LOO subset equals activeMask itself (reuse fullCore)
+    if (fullCore.valid) {
+        for (int c = 0; c < kNumChannels; ++c) {
+            if ((activeMask & (1u << c)) != 0u) continue;
+            populateFromFit(c, fullCore);
+        }
+    }
+    return out;
+}
+
+std::array<LeaveOneOutChannelResult, kNumChannels> TimingCalibrator::fitAllLeaveOneOutPulls(
     const EventTimingOutput& evt,
     uint32_t allowedMask,
     const TimingCovarianceModel& cov) {
+
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return fitAllLeaveOneOutPullsCached(evt, cache, allowedMask);
+}
+
+SpeedFitResult TimingCalibrator::fitSpeedAndArrivalCached(
+    const EventTimingOutput& evt,
+    const EventCovCache& cache,
+    uint32_t allowedMask) {
 
     SpeedFitResult res;
     const auto& meta = channelMetadata();
     std::array<int, kNumChannels> idx{};
     int m = 0;
 
+    const uint32_t candMask = allowedMask & cache.validMask;
     for (int c = 0; c < kNumChannels; ++c) {
-        if ((allowedMask & (1u << c)) == 0u) continue;
+        if ((candMask & (1u << c)) == 0u) continue;
         const auto& cr = evt.channels[c];
-        if (!cr.valid || !cr.aboveMip || !std::isfinite(cr.tCalNs) ||
-            !std::isfinite(cr.sigmaCalNs) || cr.sigmaCalNs <= 0.0) {
+        if (!cr.valid || !cr.aboveMip || !std::isfinite(cr.tCalNs)) {
             continue;
         }
         idx[static_cast<std::size_t>(m++)] = c;
@@ -2380,16 +3551,18 @@ SpeedFitResult TimingCalibrator::fitSpeedAndArrival(
     std::array<double, kNumChannels> yz{};
     std::array<double, kNumChannels> yt{};
 
-    bool useCholesky = !cov.isDiagonal();
+    bool useCholesky = cache.useCov;
     if (useCholesky) {
         std::array<double, kNumChannels * kNumChannels> C{};
         std::array<double, kNumChannels * kNumChannels> L{};
         for (int a = 0; a < m; ++a) {
-            for (int b = 0; b < m; ++b) {
-                C[static_cast<std::size_t>(a * m + b)] =
-                    computeChannelCovariance(idx[static_cast<std::size_t>(a)],
-                                             idx[static_cast<std::size_t>(b)],
-                                             evt, cov);
+            const int ca = idx[static_cast<std::size_t>(a)];
+            C[static_cast<std::size_t>(a * m + a)] = cache.at(ca, ca);
+            for (int b = a + 1; b < m; ++b) {
+                const int cb = idx[static_cast<std::size_t>(b)];
+                const double v = cache.at(ca, cb);
+                C[static_cast<std::size_t>(a * m + b)] = v;
+                C[static_cast<std::size_t>(b * m + a)] = v;
             }
         }
         if (choleskyDecompose(m, C, L)) {
@@ -2466,6 +3639,15 @@ SpeedFitResult TimingCalibrator::fitSpeedAndArrival(
     res.chi2 = chi2;
     res.ndof = m - 2;
     return res;
+}
+
+SpeedFitResult TimingCalibrator::fitSpeedAndArrival(
+    const EventTimingOutput& evt,
+    uint32_t allowedMask,
+    const TimingCovarianceModel& cov) {
+
+    const EventCovCache cache = buildEventCovarianceCache(evt, cov);
+    return fitSpeedAndArrivalCached(evt, cache, allowedMask);
 }
 
 double TimingCalibrator::deterministicNormal(int run, int64_t eventID, int chIdx, double sigmaNs) {

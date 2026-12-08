@@ -14,6 +14,8 @@
 #include "ConfigUtils.h"
 #include "TimingCalibration.h"
 #include "TimingBlindingGuard.h"
+#include "ScannerIoUtils.h"
+#include "AuxReducedChargeLoader.h"
 #include <memory>
 #include <stdexcept>
 
@@ -48,6 +50,15 @@ class Analysis {
         // If false, the reduced VetoNu charge is not used at all: no aux files are loaded
         // and the VetoNu veto is applied on the raw charge instead (see Run()).
         bool useReducedCharge{true};
+
+        // Controls generation of the per-event `eventID_pass` tree:
+        //   Full      (default): independent pass flag per cut for every unblinded event (100% legacy-compatible).
+        //   Cascading: cumulative pass flags short-circuiting heavy timing compute on failed prior cuts,
+        //              preserving len(eventID_pass) == n_open_events.
+        //   Off:       skips eventID_pass entirely so RDataFrame prunes heavy columns on longTracks == 0 events.
+        enum class EventIdPassMode { Full, Cascading, Off };
+        EventIdPassMode eventIdPassMode{EventIdPassMode::Full};
+        void setEventIdPassMode(EventIdPassMode mode) { eventIdPassMode = mode; }
 
         // Run numbers this job was asked to process. Used to fill the meta tree (lumi),
         // independently of whether any events pass the cuts.
@@ -219,5 +230,18 @@ class Analysis {
         std::vector<std::string> m_internalTimingColumns;
         void setupMCTimingCompatibility();
         void defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPreshower23, bool hasMuon);
+
+        // Lock-free per-rdfslot cache eliminating double calibration between applyDataBlindingGuard()
+        // and _timing_event_out / _timing_down_ref on unblinded CR-Prompt events (ZERO blinding leakage).
+        struct alignas(64) SlotTimingCache {
+            bool valid{false};
+            uint32_t run{0u};
+            uint64_t eventID{0ull};
+            TimingCalib::EventTimingOutput evt{};
+            TimingCalib::DownstreamRefResult down{};
+        };
+        std::shared_ptr<std::vector<SlotTimingCache>> m_timingSlotCache;
+        std::shared_ptr<const AuxReducedCharge::AuxLookupTable> m_auxTable;
+        std::string m_prevEventIdPassCol;
 
 };

@@ -1,5 +1,6 @@
 #include "TimingBlindingGuard.h"
 #include "TimingCalibration.h"
+#include "ScannerIoUtils.h"
 #include "GRLUtils.h"
 #include "ConfigUtils.h"
 #include "MessageService.hpp"
@@ -125,7 +126,8 @@ struct SchemaSignature {
 };
 
 SchemaSignature probeFileSchema(const std::string& fpath) {
-    std::unique_ptr<TFile> tf(TFile::Open(fpath.c_str(), "READ"));
+    const std::string openPath = ScannerIo::normalizeEosToXrootd(fpath);
+    std::unique_ptr<TFile> tf(TFile::Open(openPath.c_str(), "READ"));
     if (!tf || tf->IsZombie()) {
         throw std::runtime_error("Cannot open ROOT file: " + fpath);
     }
@@ -133,27 +135,68 @@ SchemaSignature probeFileSchema(const std::string& fpath) {
     if (!tree) {
         throw std::runtime_error("Missing 'nt' tree in file: " + fpath);
     }
-    std::unordered_set<std::string> br;
-    if (auto* blist = tree->GetListOfBranches()) {
-        for (int i = 0; i < blist->GetEntries(); ++i) {
-            br.insert(blist->At(i)->GetName());
-        }
-    }
+    const auto probe = ScannerIo::probeSchemaFast(tree, {"eventTime", "Track_nLayers"});
     SchemaSignature sig;
-    sig.hasVetoSt = br.count("VetoSt10_raw_charge") > 0;
-    sig.hasTimeNotLocaltime = (br.count("VetoNu0_localtime") == 0) && (br.count("VetoNu0_time") > 0);
-    sig.hasNativeVeto11 = (br.count("Veto11_raw_charge") > 0) || (br.count("VetoSt11_raw_charge") > 0);
-    sig.hasPreshower23 = (br.count("Preshower2_raw_charge") > 0) && (br.count("Preshower3_raw_charge") > 0);
-    sig.hasMuon = (br.count("Muon0_raw_charge") > 0) && (br.count("Muon1_raw_charge") > 0) &&
-                  (br.count("Track_X_atMuon1") > 0) && (br.count("Track_X_atMuon2") > 0);
-    sig.hasBcidTrig = (br.count("VetoNu0_bcidtime") > 0) && (br.count("VetoNu0_triggertime") > 0);
-    sig.hasReducedCharge = (br.count("VetoNu0_reduced_charge") > 0) && (br.count("VetoNu1_reduced_charge") > 0);
-
-    ROOT::RDataFrame probeDf(*tree);
-    sig.eventTimeType = br.count("eventTime") ? probeDf.GetColumnType("eventTime") : "UInt_t";
-    sig.nLayersType = probeDf.GetColumnType("Track_nLayers");
+    sig.hasVetoSt = probe.has("VetoSt10_raw_charge");
+    sig.hasTimeNotLocaltime = !probe.has("VetoNu0_localtime") && probe.has("VetoNu0_time");
+    sig.hasNativeVeto11 = probe.has("Veto11_raw_charge") || probe.has("VetoSt11_raw_charge");
+    sig.hasPreshower23 = probe.has("Preshower2_raw_charge") && probe.has("Preshower3_raw_charge");
+    sig.hasMuon = probe.has("Muon0_raw_charge") && probe.has("Muon1_raw_charge") &&
+                  probe.has("Track_X_atMuon1") && probe.has("Track_X_atMuon2");
+    sig.hasBcidTrig = probe.has("VetoNu0_bcidtime") && probe.has("VetoNu0_triggertime");
+    sig.hasReducedCharge = probe.has("VetoNu0_reduced_charge") && probe.has("VetoNu1_reduced_charge");
+    sig.eventTimeType = probe.has("eventTime") ? probe.typeOf("eventTime", "UInt_t") : "UInt_t";
+    sig.nLayersType = probe.typeOf("Track_nLayers", "ROOT::VecOps::RVec<unsigned int>");
     return sig;
 }
+
+std::vector<std::string> collectMcScannerActiveBranches(const SchemaSignature& sig, bool isMC) {
+    std::vector<std::string> branches = {
+        "run", "eventID", "distanceToCollidingBCID", "longTracks",
+        "Track_pz0", "Track_px0", "Track_py0", "Track_nLayers", "Track_nDoF", "Track_Chi2", "Track_r_atMaxRadius",
+        "Track_X_atVetoNu", "Track_Y_atVetoNu",
+        "Track_X_atVetoStation1", "Track_Y_atVetoStation1",
+        "Track_X_atVetoStation2", "Track_Y_atVetoStation2",
+        "Track_X_atTrig", "Track_Y_atTrig",
+        "Track_X_atPreshower1", "Track_Y_atPreshower1",
+        "Track_X_atPreshower2", "Track_Y_atPreshower2",
+        "Track_X_atMuon1", "Track_Y_atMuon1",
+        "Track_X_atMuon2", "Track_Y_atMuon2",
+        "Timing0_charge", "Timing1_charge", "Timing2_charge", "Timing3_charge",
+        "Preshower0_charge", "Preshower1_charge",
+        "VetoNu0_reduced_charge", "VetoNu1_reduced_charge"
+    };
+    if (!isMC) branches.emplace_back("eventTime");
+    const std::string v20 = sig.hasVetoSt ? "VetoSt20" : "Veto20";
+    const std::string v21 = sig.hasVetoSt ? "VetoSt21" : "Veto21";
+    branches.push_back(v20 + "_charge");
+    branches.push_back(v21 + "_charge");
+    const std::string timeSuf = sig.hasTimeNotLocaltime ? "_time" : "_localtime";
+    const std::array<std::string, 16> pfxs = {{
+        "VetoNu0", "VetoNu1",
+        sig.hasVetoSt ? "VetoSt10" : "Veto10",
+        sig.hasVetoSt ? "VetoSt11" : "Veto11",
+        v20, v21,
+        "Timing0", "Timing1", "Timing2", "Timing3",
+        "Preshower0", "Preshower1", "Preshower2", "Preshower3",
+        "Muon0", "Muon1"
+    }};
+    for (const auto& p : pfxs) {
+        branches.push_back(p + "_status");
+        branches.push_back(p + "_bcidtime");
+        branches.push_back(p + "_triggertime");
+        branches.push_back(p + timeSuf);
+        branches.push_back(p + "_raw_charge");
+        branches.push_back(p + "_width");
+    }
+    return branches;
+}
+
+struct T2PreStats {
+    uint64_t nTotal{0};
+    uint64_t nGrlFail{0};
+    uint64_t nNonColliding{0};
+};
 
 struct ScannerTrackData {
     int nTracks{0};
@@ -746,11 +789,10 @@ TimingBlinding::EventKinematicsAndVeto buildBlindStruct(
     return ev;
 }
 
-ROOT::RDF::RNode prepareNode(
+ROOT::RDF::RNode prepareBaseNode(
     TChain& chain,
     const SchemaSignature& sig,
     const std::shared_ptr<const GRLUtils::GRLTimes>& grl,
-    const std::shared_ptr<const TimingCalibrator>& calib,
     bool isMC) {
 
     ROOT::RDF::RNode df = ROOT::RDataFrame(chain);
@@ -822,7 +864,16 @@ ROOT::RDF::RNode prepareNode(
         df = attachGrlGoodColumn<ULong64_t>(df, grl, isMC);
     }
 
-    if (sig.nLayersType.find("unsigned") != std::string::npos || sig.nLayersType.find("uint") != std::string::npos) {
+    return df;
+}
+
+ROOT::RDF::RNode attachEventColumns(
+    ROOT::RDF::RNode df,
+    const SchemaSignature& sig,
+    const std::shared_ptr<const TimingCalibrator>& calib,
+    bool isMC) {
+
+    if (ScannerIo::isUnsignedTypeName(sig.nLayersType)) {
         df = attachTrackDataColumn<unsigned int>(df);
     } else {
         df = attachTrackDataColumn<int>(df);
@@ -1034,10 +1085,7 @@ void writeMcScanOutput(const std::string& outputPath,
         return a.eventID < b.eventID;
     });
 
-    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE"));
-    if (!outFile || outFile->IsZombie()) {
-        throw std::runtime_error("Cannot create mc-scan output: " + outputPath);
-    }
+    std::unique_ptr<TFile> outFile = ScannerIo::openOutputRootZstd3(outputPath);
 
     TTree* sum = new TTree("mc_summary", "MC timing scan per-run summary");
     int run = 0;
@@ -1135,10 +1183,7 @@ void writeMcScanOutput(const std::string& outputPath,
         } else {
             const auto dParent = std::filesystem::path(dctrOutputPath).parent_path();
             if (!dParent.empty()) std::filesystem::create_directories(dParent);
-            std::unique_ptr<TFile> dfOut(TFile::Open(dctrOutputPath.c_str(), "RECREATE"));
-            if (!dfOut || dfOut->IsZombie()) {
-                throw std::runtime_error("Cannot create DCTR output: " + dctrOutputPath);
-            }
+            std::unique_ptr<TFile> dfOut = ScannerIo::openOutputRootZstd3(dctrOutputPath);
             writeDctrTreeToFile(dfOut.get(), "dctr_tree", *dctrRecs);
             if (dctrEmuRecs && !dctrEmuRecs->empty()) {
                 writeDctrTreeToFile(dfOut.get(), "dctr_tree_emu", *dctrEmuRecs);
@@ -1157,10 +1202,7 @@ void writeClosureOutput(const std::string& outputPath,
                         const std::string& dctrOutputPath,
                         std::vector<DctrRecord>& dctrRecs,
                         std::vector<DctrRecord>& dctrEmuRecs) {
-    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE"));
-    if (!outFile || outFile->IsZombie()) {
-        throw std::runtime_error("Cannot create closure-eval output: " + outputPath);
-    }
+    std::unique_ptr<TFile> outFile = ScannerIo::openOutputRootZstd3(outputPath);
 
     TTree* sum = new TTree("closure_summary", "Data/MC closure scan summary");
     int run = 0;
@@ -1335,10 +1377,7 @@ void writeClosureOutput(const std::string& outputPath,
         } else {
             const auto dParent = std::filesystem::path(dctrOutputPath).parent_path();
             if (!dParent.empty()) std::filesystem::create_directories(dParent);
-            std::unique_ptr<TFile> dfOut(TFile::Open(dctrOutputPath.c_str(), "RECREATE"));
-            if (!dfOut || dfOut->IsZombie()) {
-                throw std::runtime_error("Cannot create DCTR output: " + dctrOutputPath);
-            }
+            std::unique_ptr<TFile> dfOut = ScannerIo::openOutputRootZstd3(dctrOutputPath);
             writeDctrTreeToFile(dfOut.get(), "dctr_tree", dctrRecs);
             if (emulateDataHw && !dctrEmuRecs.empty()) {
                 writeDctrTreeToFile(dfOut.get(), "dctr_tree_emu", dctrEmuRecs);
@@ -1363,6 +1402,7 @@ void printUsage(const char* argv0) {
 
 int main(int argc, char* argv[]) {
     ROOT::EnableThreadSafety();
+    ScannerIo::configureOptimalXrootdIo();
     TH1::AddDirectory(false);
 
     std::string mode;
@@ -1495,13 +1535,25 @@ int main(int argc, char* argv[]) {
 
     for (const auto& [skey, grp] : groups) {
         TChain chain("nt");
-        for (const auto& f : grp.files) chain.Add(f.c_str());
+        for (const auto& f : grp.files) chain.Add(ScannerIo::normalizeEosToXrootd(f).c_str());
+        ScannerIo::configureTreeCache(&chain, collectMcScannerActiveBranches(grp.sig, isMC));
         INFO("MC/Closure scanner group (", skey, "): ", grp.files.size(), " files, slots=", nSlots, ", mode=", mode);
 
-        ROOT::RDF::RNode df = prepareNode(chain, grp.sig, grlTimes, calib, isMC);
+        ROOT::RDF::RNode df = prepareBaseNode(chain, grp.sig, grlTimes, isMC);
         if (maxEvents > 0) df = df.Range(static_cast<ULong64_t>(maxEvents));
 
+        std::vector<std::unordered_map<int, T2PreStats>> slotPre(nSlots);
+
         if (mode == "mc-scan") {
+            df = df.Filter(
+                [&](unsigned int slot, Int_t run, Int_t longTracks) -> bool {
+                    auto& ps = slotPre[slot][run];
+                    ++ps.nTotal;
+                    return longTracks >= 1;
+                },
+                {"rdfslot_", "run", "longTracks"}, "t2_pre_mc");
+            df = attachEventColumns(df, grp.sig, calib, isMC);
+
             std::vector<std::unordered_map<int, McScanRunData>> slotMaps(nSlots);
             std::vector<std::vector<McMuonRecord>> slotRecs(nSlots);
             std::vector<std::unordered_map<std::string, ClosurePeriodHists>> slotEmuPers(nSlots);
@@ -1526,7 +1578,6 @@ int main(int argc, char* argv[]) {
                         rd.hasMuon = grp.sig.hasMuon;
                         rd.hasReducedCharge = grp.sig.hasReducedCharge;
                     }
-                    ++rd.nTotal;
                     if (longTracks == 1) ++rd.nLt1;
 
                     const auto blindEv = buildBlindStruct(true, run, grp.sig.hasReducedCharge, distBCID, longTracks, tk, raw, chg);
@@ -1582,10 +1633,11 @@ int main(int argc, char* argv[]) {
                         const auto covModel = useDiagCov
                             ? TimingCalib::TimingCovarianceModel::diagonal()
                             : calib->periodCovarianceModel(per);
+                        const auto covCache = TimingCalibrator::buildEventCovarianceCache(evt, covModel);
                         const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
-                        const auto down = TimingCalibrator::fitDownstreamReferenceMode(
-                            evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
-                            TimingCalibrator::defaultDownstreamMask(), 0u, covModel);
+                        const auto down = TimingCalibrator::fitDownstreamReferenceModeCached(
+                            evt, covCache, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
+                            TimingCalibrator::defaultDownstreamMask(), 0u);
                         const int i0 = static_cast<int>(TimingChannel::VetoNu0);
                         const int i1 = static_cast<int>(TimingChannel::VetoNu1);
                         const double dt0 = (down.valid && evt.channels[i0].valid) ? (evt.channels[i0].tCalNs - down.t0Ns) : kNaN;
@@ -1630,9 +1682,10 @@ int main(int argc, char* argv[]) {
                                 const auto covModelEmu = useDiagCov
                                     ? TimingCalib::TimingCovarianceModel::diagonal()
                                     : calib->periodCovarianceModel(perEmu);
-                                const auto downEmu = TimingCalibrator::fitDownstreamReferenceMode(
-                                    evtEmu, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &emuRaw,
-                                    TimingCalibrator::defaultDownstreamMask(), 0u, covModelEmu);
+                                const auto covCacheEmu = TimingCalibrator::buildEventCovarianceCache(evtEmu, covModelEmu);
+                                const auto downEmu = TimingCalibrator::fitDownstreamReferenceModeCached(
+                                    evtEmu, covCacheEmu, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &emuRaw,
+                                    TimingCalibrator::defaultDownstreamMask(), 0u);
                                 auto& eh = slotEmuPers[slot][per];
                                 if (!eh.initialized) eh.init(per);
                                 const bool dirPass = down.valid && down.passesStationGuard && !down.postTrimUnwrapAnomaly;
@@ -1725,6 +1778,17 @@ int main(int argc, char* argv[]) {
 
             totalLoops += df.GetNRuns();
             for (unsigned int s = 0; s < nSlots; ++s) {
+                for (const auto& [r, ps] : slotPre[s]) {
+                    auto& dst = mergedMc[r];
+                    if (!dst.initialized) {
+                        dst.init(r);
+                        dst.hasVeto11 = grp.sig.hasNativeVeto11;
+                        dst.hasPreshower23 = grp.sig.hasPreshower23;
+                        dst.hasMuon = grp.sig.hasMuon;
+                        dst.hasReducedCharge = grp.sig.hasReducedCharge;
+                    }
+                    dst.nTotal += ps.nTotal;
+                }
                 for (const auto& [r, sd] : slotMaps[s]) mergedMc[r].mergeFrom(sd);
                 mergedMcRecs.insert(mergedMcRecs.end(), slotRecs[s].begin(), slotRecs[s].end());
                 for (const auto& [p, pd] : slotEmuPers[s]) mergedClosurePers[p].mergeFrom(pd);
@@ -1732,7 +1796,18 @@ int main(int argc, char* argv[]) {
                 mergedDctrEmuRecs.insert(mergedDctrEmuRecs.end(), slotDctrEmu[s].begin(), slotDctrEmu[s].end());
             }
         } else {
-            // closure-eval
+            // closure-eval: Stage-1 scalar pre-filter BEFORE heavy track/waveform branches
+            df = df.Filter(
+                [&](unsigned int slot, Int_t run, Int_t distBCID, Int_t longTracks, bool grlGood) -> bool {
+                    auto& ps = slotPre[slot][run];
+                    ++ps.nTotal;
+                    if (!grlGood) { ++ps.nGrlFail; return false; }
+                    if (!isMC && distBCID != 0) { ++ps.nNonColliding; return false; }
+                    return longTracks >= 1;
+                },
+                {"rdfslot_", "run", "distanceToCollidingBCID", "longTracks", "_grl_good"}, "t2_pre_closure");
+            df = attachEventColumns(df, grp.sig, calib, isMC);
+
             std::vector<std::unordered_map<int, ClosureSummaryStats>> slotRuns(nSlots);
             std::vector<std::unordered_map<std::string, ClosurePeriodHists>> slotPers(nSlots);
             std::vector<std::vector<DctrRecord>> slotDctr(nSlots);
@@ -1744,16 +1819,12 @@ int main(int argc, char* argv[]) {
                     Int_t eventID,
                     Int_t distBCID,
                     Int_t longTracks,
-                    bool grlGood,
                     const ScannerTrackData& tk,
                     const RawInputArray& raw,
                     const ScannerBlindCharges& chg,
                     const TimingPmtsRaw& tpmts) {
                     auto& rs = slotRuns[slot][run];
                     if (!rs.initialized) rs.init(run, isMC);
-                    ++rs.nTotal;
-                    if (!grlGood) { ++rs.nGrlFail; return; }
-                    if (!isMC && distBCID != 0) { ++rs.nNonColliding; return; }
 
                     const auto evt = isMC
                         ? calib->calibrateMCEvent(run, static_cast<int64_t>(eventID), raw, applySmearing, true, eraPolicy, applyCommonMode)
@@ -1765,13 +1836,12 @@ int main(int argc, char* argv[]) {
                     const auto covModel = useDiagCov
                         ? TimingCalib::TimingCovarianceModel::diagonal()
                         : calib->periodCovarianceModel(per);
+                    const auto covCache = TimingCalibrator::buildEventCovarianceCache(evt, covModel);
 
                     const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
-                    const auto pairedAB = TimingCalibrator::fitDownstreamReferencePairedAB(
-                        evt, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, 0u, covModel);
+                    const auto pairedAB = TimingCalibrator::fitDownstreamReferencePairedABCached(
+                        evt, covCache, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, 0u);
                     const auto& down = pairedAB.withPS23;
-                    const auto speed = TimingCalibrator::fitSpeedAndArrival(
-                        evt, TimingCalibrator::defaultPrimaryMask(), covModel);
 
                     const int i0 = static_cast<int>(TimingChannel::VetoNu0);
                     const int i1 = static_cast<int>(TimingChannel::VetoNu1);
@@ -1892,9 +1962,10 @@ int main(int argc, char* argv[]) {
                             const auto covModelEmu = useDiagCov
                                 ? TimingCalib::TimingCovarianceModel::diagonal()
                                 : calib->periodCovarianceModel(perEmu);
-                            downEmu = TimingCalibrator::fitDownstreamReferenceMode(
-                                evtEmu, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &emuRaw,
-                                TimingCalibrator::defaultDownstreamMask(), 0u, covModelEmu);
+                            const auto covCacheEmu = TimingCalibrator::buildEventCovarianceCache(evtEmu, covModelEmu);
+                            downEmu = TimingCalibrator::fitDownstreamReferenceModeCached(
+                                evtEmu, covCacheEmu, TimingCalib::DownstreamMode::Trimmed3Sigma, leadYTrig, &emuRaw,
+                                TimingCalibrator::defaultDownstreamMask(), 0u);
                             const bool dirPass = down.valid && down.passesStationGuard && !down.postTrimUnwrapAnomaly;
                             const bool emuPass = downEmu.valid && downEmu.passesStationGuard && !downEmu.postTrimUnwrapAnomaly;
                             if (dirPass) { ++rs.nDirectPass; ++ph.nEmuDirectPass; }
@@ -2023,6 +2094,9 @@ int main(int argc, char* argv[]) {
                     if (!isClean1Trk) return;
                     ++rs.nClean1Trk;
 
+                    const auto speed = TimingCalibrator::fitSpeedAndArrivalCached(
+                        evt, covCache, TimingCalibrator::defaultPrimaryMask());
+
                     if (down.valid) {
                         ph.hT0DownAll.fill(down.t0Ns);
                         ph.hSigmaT0Down.fill(down.sigmaT0Ns);
@@ -2053,12 +2127,12 @@ int main(int argc, char* argv[]) {
                         if (down.ndof >= 1) ph.hChi2NdofGeomSb.fill(down.chi2 / static_cast<double>(down.ndof));
                         if (evt.channels[i0].valid && evt.channels[i0].aboveMip) {
                             ph.hVn0DtGeom.fill(dt0);
-                            const double s0 = TimingCalibrator::computeDeltaTSigma(evt, down, i0, covModel);
+                            const double s0 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, down, i0);
                             if (std::isfinite(s0) && s0 > 0.0) ph.hVn0PullGeom.fill(dt0 / s0);
                         }
                         if (evt.channels[i1].valid && evt.channels[i1].aboveMip) {
                             ph.hVn1DtGeom.fill(dt1);
-                            const double s1 = TimingCalibrator::computeDeltaTSigma(evt, down, i1, covModel);
+                            const double s1 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, down, i1);
                             if (std::isfinite(s1) && s1 > 0.0) ph.hVn1PullGeom.fill(dt1 / s1);
                         }
                     }
@@ -2078,17 +2152,19 @@ int main(int argc, char* argv[]) {
                         }
                         if (p0Ok) {
                             ph.hVn0DtPrompt.fill(dt0);
-                            const double s0 = TimingCalibrator::computeDeltaTSigma(evt, down, i0, covModel);
+                            const double s0 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, down, i0);
                             if (std::isfinite(s0) && s0 > 0.0) ph.hVn0PullPrompt.fill(dt0 / s0);
                         }
                         if (p1Ok) {
                             ph.hVn1DtPrompt.fill(dt1);
-                            const double s1 = TimingCalibrator::computeDeltaTSigma(evt, down, i1, covModel);
+                            const double s1 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, down, i1);
                             if (std::isfinite(s1) && s1 > 0.0) ph.hVn1PullPrompt.fill(dt1 / s1);
                         }
                     }
 
-                    // Downstream LOO residuals across all valid MIP hits
+                    // Downstream LOO residuals across all valid MIP hits (single Schur-complement factorization)
+                    const auto allLoo = TimingCalibrator::fitAllLeaveOneOutPullsCached(
+                        evt, covCache, TimingCalibrator::defaultPrimaryMask());
                     for (int c = 2; c < kNumChannels; ++c) {
                         const auto& cr = evt.channels[c];
                         if (!cr.valid || !cr.aboveMip) continue;
@@ -2096,18 +2172,23 @@ int main(int argc, char* argv[]) {
                         if (!tk.validPos[pIdx] || std::abs(raw[c].xMm) >= 120.0 || std::abs(raw[c].yMm) >= 120.0) continue;
                         if (c == static_cast<int>(TimingChannel::Timing01) && raw[c].yMm >= -5.0) continue;
                         if (c == static_cast<int>(TimingChannel::Timing23) && raw[c].yMm <= 5.0) continue;
-                        const auto loo = TimingCalibrator::fitLeaveOneOutArrival(evt, c, TimingCalibrator::defaultPrimaryMask(), covModel);
+                        const auto& loo = allLoo[c];
                         if (!loo.valid || loo.nUsed < 2) continue;
-                        const double r = cr.tCalNs - loo.t0Ns;
-                        const double sTot = TimingCalibrator::computeDeltaTSigma(evt, loo, c, covModel);
-                        ph.hLooRes[c].fill(r);
-                        if (std::isfinite(sTot) && sTot > 0.0) ph.hLooPull[c].fill(r / sTot);
+                        ph.hLooRes[c].fill(loo.residualNs);
+                        if (std::isfinite(loo.sigmaDiffNs) && loo.sigmaDiffNs > 0.0) ph.hLooPull[c].fill(loo.pull);
                     }
                 },
-                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_grl_good", "_tk", "_raw", "_chg", "_tpmts"});
+                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_tk", "_raw", "_chg", "_tpmts"});
 
             totalLoops += df.GetNRuns();
             for (unsigned int s = 0; s < nSlots; ++s) {
+                for (const auto& [r, ps] : slotPre[s]) {
+                    auto& dst = mergedClosureRuns[r];
+                    if (!dst.initialized) dst.init(r, isMC);
+                    dst.nTotal += ps.nTotal;
+                    dst.nGrlFail += ps.nGrlFail;
+                    dst.nNonColliding += ps.nNonColliding;
+                }
                 for (const auto& [r, sd] : slotRuns[s]) mergedClosureRuns[r].mergeFrom(sd);
                 for (const auto& [p, pd] : slotPers[s]) mergedClosurePers[p].mergeFrom(pd);
                 mergedDctrRecs.insert(mergedDctrRecs.end(), slotDctr[s].begin(), slotDctr[s].end());

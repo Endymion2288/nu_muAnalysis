@@ -29,6 +29,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+from scipy import special, stats
 import torch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -36,6 +37,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import timing_bkg_likelihood as tbl
+import timing_bkg_likelihood_fast as tbl_fast
 import timing_bkg_likelihood_gpu as tbl_gpu
 
 TEST_DEVICE_REQUEST = os.environ.get("TEST_GPU_LIKELIHOOD_DEVICE", "auto")
@@ -489,6 +491,244 @@ class TestTimingBkgLikelihoodGPU(unittest.TestCase):
             self.assertGreaterEqual(r["median_UL95"], r["median_UL90"])
             self.assertGreaterEqual(r["cov90"], 0.85, f"Low 90% coverage at mu={r['mu_B_true']}: {r['cov90']}")
             self.assertGreaterEqual(r["cov95"], 0.90, f"Low 95% coverage at mu={r['mu_B_true']}: {r['cov95']}")
+
+    def test_native_special_functions_accuracy(self) -> None:
+        """Verify C++17 FP64 special functions against SciPy (< 1e-13) across [1, 1e8]."""
+        if not tbl_fast.native_available():
+            self.skipTest("Native C++17 library libtiming_bkg_likelihood.so unavailable.")
+
+        rc, max_self_err, n_checks = tbl_fast.special_selftest_native()
+        self.assertEqual(rc, 0, f"tbl_special_selftest failed: max_err={max_self_err:.3e}, n={n_checks}")
+        self.assertGreater(n_checks, 100)
+        self.assertLess(max_self_err, 1e-12)
+
+        # 1. ndtri
+        p_norm = np.array(
+            [1e-9, 1e-6, 1e-3, 0.02425, 0.1, 0.25, 0.5, 0.75, 0.8413447460685429,
+             0.90, 0.95, 0.97575, 0.999, 1.0 - 1e-6, 1.0 - 1e-9],
+            dtype=np.float64,
+        )
+        z_cpp = tbl_fast.eval_special_native(2, np.zeros_like(p_norm), p_norm)
+        z_ref = special.ndtri(p_norm)
+        rel_z = np.max(np.abs(z_cpp - z_ref) / np.maximum(1.0, np.abs(z_ref)))
+        self.assertLess(float(rel_z), 1e-14, f"ndtri max rel err {rel_z:.3e}")
+
+        # 2. gammainc_p, gammaincc_q, gammaincinv, q_garwood_critical across small, boundary, large a
+        a_grid = [1.0, 1.5, 2.0, 10.0, 53.0, 499.0, 500.0, 1001.0, 1281.0, 1291.0, 2901.0, 11605.0, 1.314e6 + 1.0, 1e8 + 1.0]
+        p_grid = [0.01, 0.5, 0.8413447460685429, 0.90, 0.95, 0.999, 0.999999999]
+        a_pairs, p_pairs = np.meshgrid(a_grid, p_grid, indexing="ij")
+        a_flat = a_pairs.ravel()
+        p_flat = p_pairs.ravel()
+
+        x_cpp = tbl_fast.eval_special_native(3, a_flat, p_flat)
+        x_ref = special.gammaincinv(a_flat, p_flat)
+        rel_inv = np.max(np.abs(x_cpp - x_ref) / np.maximum(1.0, np.abs(x_ref)))
+        self.assertLess(float(rel_inv), 1e-13, f"gammaincinv max rel err {rel_inv:.3e}")
+
+        p_cpp = tbl_fast.eval_special_native(0, a_flat, x_ref)
+        p_ref = special.gammainc(a_flat, x_ref)
+        self.assertLess(float(np.max(np.abs(p_cpp - p_ref))), 1e-13)
+
+        q_cpp = tbl_fast.eval_special_native(1, a_flat, x_ref)
+        q_ref = special.gammaincc(a_flat, x_ref)
+        rel_q = np.max(np.abs(q_cpp - q_ref) / np.maximum(1e-12, np.abs(q_ref)))
+        self.assertLess(float(rel_q), 1e-12, f"gammaincc_q max rel err {rel_q:.3e}")
+
+        # 3. q_garwood_critical (compare vs cancellation-free SciPy ref < 1e-13 AND vs frozen tbl within FP64 floor)
+        n_eff_arr = np.array([0.0, 0.25, 1.0, 5.0, 52.0, 499.0, 500.0, 1280.0, 1290.0, 2900.0, 11604.0, 1.314e6], dtype=np.float64)
+        eps_f64 = float(np.finfo(np.float64).eps)
+        for cl in (tbl_gpu.CL_68, tbl_gpu.CL_90, tbl_gpu.CL_95):
+            cl_arr = np.full_like(n_eff_arr, cl)
+            qc_cpp = tbl_fast.eval_special_native(4, n_eff_arr, cl_arr)
+            lam_u = special.gammaincinv(n_eff_arr + 1.0, cl)
+            z_sq = float(special.ndtri(cl) ** 2)
+            qc_exact = np.empty_like(n_eff_arr)
+            for idx_n, (nv, lv) in enumerate(zip(n_eff_arr, lam_u)):
+                if nv == 0.0:
+                    qv = 2.0 * float(lv)
+                else:
+                    d_v = (float(lv) - float(nv)) / float(nv)
+                    if abs(d_v) < 1e-3:
+                        poly = (
+                            (((((((-1.0 / 9.0) * d_v + 1.0 / 8.0) * d_v - 1.0 / 7.0) * d_v + 1.0 / 6.0) * d_v
+                                - 1.0 / 5.0) * d_v + 1.0 / 4.0) * d_v - 1.0 / 3.0) * d_v + 0.5
+                        )
+                        qv = 2.0 * float(nv) * (d_v * d_v * poly)
+                    else:
+                        qv = 2.0 * float(nv) * (d_v - math.log1p(d_v))
+                qc_exact[idx_n] = max(qv, z_sq)
+            rel_exact = np.max(np.abs(qc_cpp - qc_exact) / np.maximum(1.0, np.abs(qc_exact)))
+            # At n_eff = 1.314e6, d = (lam_u - n)/n ~ 1.4e-3 has condition number ~2/d ~ 1400,
+            # so a 1-ULP (~2.2e-16) rounding difference in gammaincinv propagates to ~2.1e-13.
+            self.assertLess(float(rel_exact), 5e-13, f"q_garwood_critical(cl={cl}) exact rel err {rel_exact:.3e}")
+
+            qc_tbl = np.array([tbl.q_garwood_critical(float(v), cl) for v in n_eff_arr], dtype=np.float64)
+            for nv, q_c, q_t in zip(n_eff_arr, qc_cpp, qc_tbl):
+                tol_tbl = max(1e-13, 4.0 * eps_f64 * float(nv))
+                rel_t = abs(float(q_c) - float(q_t)) / max(1.0, abs(float(q_t)))
+                self.assertLess(
+                    rel_t, tol_tbl, f"q_garwood_critical(n={nv}, cl={cl}) vs frozen tbl rel err {rel_t:.3e}"
+                )
+
+        # 4. poisson_cdf_rounded
+        n_cdf = np.array([0.0, 0.0, 1.0, 5.0, 52.0, 500.0, 1280.0], dtype=np.float64)
+        mu_cdf = np.array([0.1, 2.5, 1.5, 8.0, 58.2552, 510.0, 1301.73], dtype=np.float64)
+        cdf_cpp = tbl_fast.eval_special_native(6, n_cdf, mu_cdf)
+        cdf_ref = stats.poisson.cdf(np.rint(n_cdf).astype(np.int64), mu_cdf)
+        self.assertLess(float(np.max(np.abs(cdf_cpp - cdf_ref))), 1e-13)
+
+    def _build_t5_large_strata_case(self) -> tbl.JointBkgInput:
+        """Build a 175-strata (7 periods x 5 r x 5 Q) B1 case matching Stage T5 production scale."""
+        strata = [
+            tbl.B1StratumInput(
+                label=f"p{ip}_r{ir}_q{iq}",
+                n_sr_prompt=5e6 * (1.0 + 0.1 * ip + 0.05 * ir),
+                n_cr_prompt=3e6 * (1.0 + 0.08 * ip + 0.07 * iq),
+                n_cr_tail0=float((ip + ir + iq) % 4),
+                n_cr_tail1=float((2 * ip + ir + 3 * iq) % 5),
+            )
+            for ip in range(7)
+            for ir in range(5)
+            for iq in range(5)
+        ]
+        return tbl.JointBkgInput(
+            b1=tbl.B1Input(
+                strata=strata, kappa=1.318, sigma_ln_kappa=0.2515,
+                c_t0=1.05, sigma_ln_c_t0=0.12, genie_rel_syst=0.15, enabled=True,
+            ),
+            b2=tbl.B2Input(
+                n_sr_1hit_prompt_0=3.0, n_sr_1hit_prompt_1=1.0,
+                n_cr_1hit_prompt_0=5.0, n_cr_1hit_prompt_1=2.0,
+                n_tail0_single=2.0, n_tail1_single=1.0, n_tail_denom=2e4, enabled=True,
+            ),
+            b3_2hit=tbl.B3ChannelInput(
+                n_cr_obs=6.0, mu_cr_genie=4.2, mu_cr_genie_sumw2=0.4,
+                genie_rel_syst=0.15, transfer=1.52, sigma_ln_transfer=0.15, enabled=True,
+            ),
+            b3_1hit=tbl.B3ChannelInput(
+                n_cr_obs=12.0, mu_cr_genie=14.0, mu_cr_genie_sumw2=1.1,
+                genie_rel_syst=0.15, transfer=1.52, sigma_ln_transfer=0.15, enabled=True,
+            ),
+            b4=tbl.B4Input(
+                n_edge_obs=0.0, mu_edge_genie=0.25, mu_edge_genie_sumw2=0.02,
+                grazing_sr_za_bound=25.0, n_edge_denom=2502.0, sigma_ln_transfer=0.35, enabled=True,
+            ),
+            b5=tbl.B5Input(
+                n_sr_za_obs=1280.0, mu_sr_za_genie=1301.73, mu_sr_za_genie_sumw2=150.0,
+                mu_sr_za_genie_rel_syst=0.06, n_acc_hits_beam1=2500.0, n_acc_denom_beam1=1e6,
+                kappa_acc=1.0, sigma_ln_kappa_acc=0.30, enabled=True,
+            ),
+            genie_corr_frac=0.80,
+            transfer_corr_frac=0.50,
+        )
+
+    def test_native_cpu_backend_parity(self) -> None:
+        """Verify native C++17 OpenMP backend vs frozen CPU oracle AND vs torch (< 1e-10)."""
+        if not tbl_fast.native_available():
+            self.skipTest("Native C++17 library libtiming_bkg_likelihood.so unavailable.")
+
+        edge_cases = tbl_gpu.build_edge_case_suite()
+        t4_cases = tbl_gpu.load_stage219_t4_inputs(tbl_gpu.DEFAULT_T4_DIR)
+        t5_case = [("t5_175_strata", self._build_t5_large_strata_case())]
+        all_cases = t4_cases + edge_cases + t5_case
+        names = [nm for nm, _ in all_cases]
+        inps = [inp for _, inp in all_cases]
+
+        cpu_res = [tbl.evaluate_joint_background(inp, run_zero_genie=True) for inp in inps]
+        nat_res = tbl_gpu.evaluate_joint_background_batch(
+            inps, device="cpu", run_zero_genie=True, backend="native"
+        )
+        # Avoid 16x dense strata padding of legacy torch on the 175-strata T5 case
+        torch_res = tbl_gpu.evaluate_joint_background_batch(
+            inps[:-1], device="cpu", batch_size=16, run_zero_genie=True, backend="torch"
+        ) + tbl_gpu.evaluate_joint_background_batch(
+            inps[-1:], device="cpu", batch_size=1, run_zero_genie=True, backend="torch"
+        )
+
+        cand3_cases = {"edge06_b1_mixed_pop_empty_cand3", "t5_175_strata"}
+        b5_direct_cases = {"edge14_b5_direct_pos_emp_unp"}
+        for nm, inp, cr, nr, tr in zip(names, inps, cpu_res, nat_res, torch_res):
+            self._assert_dict_parity(cr, nr, f"native_vs_oracle:{nm}", inp=inp, tol=self.tol)
+            if nm in b5_direct_cases:
+                torch_tol = 5e-6
+            elif nm in cand3_cases:
+                torch_tol = 1e-7
+            else:
+                torch_tol = 1e-10
+            self._assert_dict_parity(tr, nr, f"native_vs_torch:{nm}", tol=torch_tol, strict_only=True)
+
+    def test_cupy_cuda_backend_parity_and_native_agreement(self) -> None:
+        """Verify CuPy RawKernel CUDA backend vs oracle AND direct < 1e-11 parity vs native CPU."""
+        if not (tbl_fast.cupy_available() and tbl_fast._load_cupy_kernels() is not None):
+            self.skipTest("CuPy CUDA RawKernel unavailable on this host.")
+
+        edge_cases = tbl_gpu.build_edge_case_suite()
+        t4_cases = tbl_gpu.load_stage219_t4_inputs(tbl_gpu.DEFAULT_T4_DIR)
+        t5_case = [("t5_175_strata", self._build_t5_large_strata_case())]
+        all_cases = t4_cases + edge_cases + t5_case
+        names = [nm for nm, _ in all_cases]
+        inps = [inp for _, inp in all_cases]
+
+        tbl_fast.reset_cupy_vram_stats()
+        cupy_res = tbl_gpu.evaluate_joint_background_batch(
+            inps, device="cuda", run_zero_genie=True, backend="cupy"
+        )
+        alloc_mb, resv_mb = tbl_fast.get_last_cupy_vram_mb()
+        self.assertLess(alloc_mb, 100.0, f"CuPy allocated VRAM unexpectedly high: {alloc_mb:.2f} MB")
+        self.assertLess(resv_mb, 256.0, f"CuPy reserved VRAM unexpectedly high: {resv_mb:.2f} MB")
+
+        cpu_res = [tbl.evaluate_joint_background(inp, run_zero_genie=True) for inp in inps]
+        for nm, inp, cr, gr in zip(names, inps, cpu_res, cupy_res):
+            self._assert_dict_parity(cr, gr, f"cupy_vs_oracle:{nm}", inp=inp, tol=self.tol)
+
+        if tbl_fast.native_available():
+            nat_res = tbl_gpu.evaluate_joint_background_batch(
+                inps, device="cpu", run_zero_genie=True, backend="native"
+            )
+            for nm, nr, gr in zip(names, nat_res, cupy_res):
+                self._assert_dict_parity(nr, gr, f"cupy_vs_native:{nm}", tol=1e-11, strict_only=True)
+
+            # Also verify GPU special-function kernel matches native CPU to < 1e-14
+            a_test = np.array([1.0, 2.0, 53.0, 499.0, 500.0, 11605.0, 1.314e6 + 1.0], dtype=np.float64)
+            p_test = np.full_like(a_test, 0.90)
+            inv_gpu = tbl_fast.eval_special_cupy(3, a_test, p_test)
+            inv_cpu = tbl_fast.eval_special_native(3, a_test, p_test)
+            rel_d = np.max(np.abs(inv_gpu - inv_cpu) / np.maximum(1.0, np.abs(inv_cpu)))
+            self.assertLess(float(rel_d), 1e-14, f"CuPy vs native gammaincinv diff {rel_d:.3e}")
+
+            n_cdf = np.array([0.0, 1.0, 52.0, 500.0, 1280.0], dtype=np.float64)
+            mu_cdf = np.array([0.1, 1.5, 58.2552, 510.0, 1301.73], dtype=np.float64)
+            cdf_gpu = tbl_fast.eval_special_cupy(6, n_cdf, mu_cdf)
+            cdf_cpu = tbl_fast.eval_special_native(6, n_cdf, mu_cdf)
+            self.assertLess(float(np.max(np.abs(cdf_gpu - cdf_cpu))), 1e-14)
+
+        # Neyman coverage smoke test on CuPy RawKernel
+        cov = tbl_gpu.run_neyman_coverage_benchmark(
+            mu_grid=(0.0, 0.25),
+            n_toys=120,
+            device="cuda",
+            seed=20261204,
+            cpu_ref_toys=2,
+            run_zero_genie=False,
+            backend="cupy",
+        )
+        self.assertEqual(cov["backend"], "cupy")
+        self.assertLess(cov["peak_vram_allocated_mb"], 40.0)
+        self.assertGreaterEqual(cov["min_cov90"], 0.85)
+        self.assertGreaterEqual(cov["min_cov95"], 0.90)
+
+    def test_backend_resolution_rules(self) -> None:
+        """Verify explicit and auto backend resolution rules."""
+        b_torch, _ = tbl_gpu.resolve_execution_backend("torch", "cpu")
+        self.assertEqual(b_torch, "torch")
+        if tbl_fast.native_available():
+            b_nat, dev_nat = tbl_gpu.resolve_execution_backend("native", "cpu")
+            self.assertEqual(b_nat, "native")
+            self.assertEqual(dev_nat.type, "cpu")
+            b_auto_cpu, _ = tbl_gpu.resolve_execution_backend("auto", "cpu")
+            self.assertEqual(b_auto_cpu, "native")
+        with self.assertRaises(ValueError):
+            tbl_gpu.resolve_execution_backend("invalid_backend", "cpu")
 
 
 if __name__ == "__main__":

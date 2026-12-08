@@ -29,7 +29,7 @@ std::vector<TString> Analysis::ExpandAndSort(TString pattern) {
 }
 
 Analysis::Analysis() {
-    // Default constructor
+    ScannerIo::configureOptimalXrootdIo();
 }
 
 Analysis::Analysis(TString mainFileTreeName, const std::vector<TString>& mainFiles) 
@@ -66,14 +66,17 @@ Analysis::Analysis(TString mainFileTreeName, TString auxFileTreeName, TString ma
 
 void Analysis::addMainFiles(TString mainFileTreeName, std::vector<TString> mainFiles) 
 {
+    ScannerIo::configureOptimalXrootdIo();
     m_mainFileTreeName = mainFileTreeName;
     m_mainFileNames = mainFiles;
     m_mainChain = new TChain(mainFileTreeName);
     INFO("Adding ", mainFiles.size(), " main files to chain:");
     for (const auto& file : mainFiles) {
+        const std::string normalized = ScannerIo::normalizeEosToXrootd(file.Data());
         INFO("Adding main file: ", file);
-        m_mainChain->Add(file);
+        m_mainChain->Add(normalized.c_str());
     }
+    ScannerIo::configureTreeCache(m_mainChain, {}, ScannerIo::kDefaultTreeCacheBytes);
     m_mainChainSet = true;
 }
 
@@ -102,13 +105,13 @@ void Analysis::addAuxFiles(TString auxFileTreeName, std::vector<TString> auxFile
         return;
     }
 
-    TChain* auxChain = new TChain(auxFileTreeName);
-    INFO("Adding ", auxFiles.size(), " aux files to chain:");
+    m_auxFileTreeName = auxFileTreeName;
+    m_auxFileNames = auxFiles;
+    INFO("Registered ", auxFiles.size(), " aux files (tree=", auxFileTreeName, "):");
     for (const auto& file : auxFiles) {
         INFO("Adding aux file: ", file);
-        auxChain->Add(file);
     }
-    m_auxChain = auxChain;
+    m_auxChain = nullptr;
     m_auxChainSet = true;   
 }
 
@@ -654,135 +657,45 @@ void Analysis::BuildDataFrame() {
 
     // This needs to go AFTER all definitions AND AFTER applyDataBlindingGuard() so
     // eventID_pass inherits the blinding filter and never contains blinded SR-ZoneB rows.
-    m_eventIDNode = m_node;
+    m_prevEventIdPassCol.clear();
+    if (eventIdPassMode != EventIdPassMode::Off) {
+        m_eventIDNode = m_node;
+    } else {
+        m_eventIDNode.reset();
+    }
 }
 
-// Load the reduced VetoNu charge from the aux (waveform) NTuples via a full 96-bit
-// (uint32_t run, uint64_t eventID) lookup, detect duplicate keys fail-closed,
-// cross-check BCID when available, and evaluate the unified ReducedChargePolicy state machine.
+// Load the reduced VetoNu charge from the aux (waveform) NTuples via the shared
+// multi-threaded flat sorted 96-bit (uint32_t run, uint64_t eventID) table, detect
+// duplicate keys fail-closed, cross-check BCID when available, and evaluate the
+// unified ReducedChargePolicy state machine.
 void Analysis::defineReducedChargeFromAux(bool hasNativeRedQ) {
-    struct AuxData {
-        float charge35_nu0{std::numeric_limits<float>::quiet_NaN()};
-        float charge35_nu1{std::numeric_limits<float>::quiet_NaN()};
-        uint16_t bcid{0xFFFFu};
-        uint32_t flags0{0u};
-        uint32_t flags1{0u};
-        bool hasMetaFlags{false};
-        bool duplicateConflict{false};
-    };
+    std::vector<std::string> auxPaths;
+    auxPaths.reserve(m_auxFileNames.size());
+    for (const auto& f : m_auxFileNames) {
+        auxPaths.emplace_back(f.Data());
+    }
+    const int nAuxThreads = static_cast<int>(std::max(1u, ROOT::GetThreadPoolSize()));
+    const std::string auxTreeName = m_auxFileTreeName.Length() > 0 ? std::string(m_auxFileTreeName.Data()) : std::string("tree");
 
-    auto auxMap = std::make_shared<std::unordered_map<
-        ReducedChargePolicy::EventKey, AuxData, ReducedChargePolicy::EventKeyHash>>();
-
-    Long64_t nAux = m_auxChain->GetEntries();
-    if (nAux == 0) {
+    auto auxTable = std::make_shared<AuxReducedCharge::AuxLookupTable>(
+        AuxReducedCharge::AuxLookupTable::load(auxPaths, nAuxThreads, auxTreeName, ScannerIo::kDefaultTreeCacheBytes));
+    if (auxTable->nTotalEntriesRead == 0) {
         ERROR("Warning: Aux chain has no entries. Check aux file paths and tree name.");
         throw std::runtime_error("Unable to open aux files.");
     }
-    m_auxChain->LoadTree(0);
+    m_auxTable = auxTable;
+    m_nAuxDuplicateKeysLoaded = auxTable->nDuplicateKeys;
 
-    TLeaf* runLeaf = m_auxChain->GetLeaf("run");
-    TLeaf* evtLeaf = m_auxChain->GetLeaf("event");
-    if (!runLeaf || !evtLeaf) {
-        throw std::runtime_error("Aux tree is missing required 'run' or 'event' branch.");
-    }
-    const std::string runType = runLeaf->GetTypeName();
-    const std::string evtType = evtLeaf->GetTypeName();
-
-    Int_t runI32 = 0;
-    UInt_t runU32 = 0;
-    const bool runIsU32 = (runType == "UInt_t" || runType == "unsigned int");
-
-    Int_t evtI32 = 0;
-    UInt_t evtU32 = 0;
-    Long64_t evtI64 = 0;
-    ULong64_t evtU64 = 0;
-    enum class EvtKind { I32, U32, I64, U64 } evtKind = EvtKind::I32;
-    if      (evtType == "ULong64_t" || evtType == "unsigned long long" || evtType == "ULong_t") evtKind = EvtKind::U64;
-    else if (evtType == "Long64_t"  || evtType == "long long"          || evtType == "Long_t")  evtKind = EvtKind::I64;
-    else if (evtType == "UInt_t"    || evtType == "unsigned int")                               evtKind = EvtKind::U32;
-    else if (evtType == "Int_t"     || evtType == "int")                                        evtKind = EvtKind::I32;
-    else throw std::runtime_error("Unsupported aux 'event' branch type: " + evtType);
-
-    Float_t charge35_nu0 = std::numeric_limits<Float_t>::quiet_NaN();
-    Float_t charge35_nu1 = std::numeric_limits<Float_t>::quiet_NaN();
-    UShort_t auxBcid = 0xFFFFu;
-    UInt_t auxFlags0 = 0u, auxFlags1 = 0u;
-    const bool hasAuxBcid = (m_auxChain->GetBranch("rc_bcid") != nullptr);
-    const bool hasAuxFlags = (m_auxChain->GetBranch("rc_flags_vn0") != nullptr &&
-                              m_auxChain->GetBranch("rc_flags_vn1") != nullptr);
-
-    // Only read the branches we need (GetEntry would otherwise decompress every branch)
-    m_auxChain->SetBranchStatus("*", false);
-    for (const char* b : {"run", "event", "myVetoNu0_rawCharge35", "myVetoNu1_rawCharge35"}) {
-        m_auxChain->SetBranchStatus(b, true);
-    }
-    if (runIsU32) m_auxChain->SetBranchAddress("run", &runU32);
-    else          m_auxChain->SetBranchAddress("run", &runI32);
-
-    switch (evtKind) {
-        case EvtKind::U64: m_auxChain->SetBranchAddress("event", &evtU64); break;
-        case EvtKind::I64: m_auxChain->SetBranchAddress("event", &evtI64); break;
-        case EvtKind::U32: m_auxChain->SetBranchAddress("event", &evtU32); break;
-        case EvtKind::I32: m_auxChain->SetBranchAddress("event", &evtI32); break;
-    }
-    m_auxChain->SetBranchAddress("myVetoNu0_rawCharge35", &charge35_nu0);
-    m_auxChain->SetBranchAddress("myVetoNu1_rawCharge35", &charge35_nu1);
-
-    if (hasAuxBcid) {
-        m_auxChain->SetBranchStatus("rc_bcid", true);
-        m_auxChain->SetBranchAddress("rc_bcid", &auxBcid);
-    }
-    if (hasAuxFlags) {
-        m_auxChain->SetBranchStatus("rc_flags_vn0", true);
-        m_auxChain->SetBranchStatus("rc_flags_vn1", true);
-        m_auxChain->SetBranchAddress("rc_flags_vn0", &auxFlags0);
-        m_auxChain->SetBranchAddress("rc_flags_vn1", &auxFlags1);
-    }
-
-    auxMap->reserve(static_cast<size_t>(nAux));
-    m_nAuxDuplicateKeysLoaded = 0;
-    INFO("Loading ", nAux, " aux entries into 64-bit (run, eventID) lookup map (event type=", evtType,
-         ", has_bcid=", (hasAuxBcid ? 1 : 0), ", has_flags=", (hasAuxFlags ? 1 : 0), ")...");
-    for (Long64_t i = 0; i < nAux; ++i) {
-        m_auxChain->GetEntry(i);
-        const uint32_t rKey = runIsU32 ? static_cast<uint32_t>(runU32) : static_cast<uint32_t>(runI32);
-        uint64_t eKey = 0ull;
-        switch (evtKind) {
-            case EvtKind::U64: eKey = static_cast<uint64_t>(evtU64); break;
-            case EvtKind::I64: eKey = static_cast<uint64_t>(evtI64); break;
-            case EvtKind::U32: eKey = static_cast<uint64_t>(evtU32); break;
-            case EvtKind::I32: eKey = static_cast<uint64_t>(static_cast<uint32_t>(evtI32)); break;
-        }
-        const ReducedChargePolicy::EventKey key = makeEventKey(rKey, eKey);
-
-        AuxData row;
-        row.charge35_nu0 = charge35_nu0;
-        row.charge35_nu1 = charge35_nu1;
-        row.bcid = hasAuxBcid ? static_cast<uint16_t>(auxBcid) : 0xFFFFu;
-        row.flags0 = hasAuxFlags ? static_cast<uint32_t>(auxFlags0) : 0u;
-        row.flags1 = hasAuxFlags ? static_cast<uint32_t>(auxFlags1) : 0u;
-        row.hasMetaFlags = hasAuxFlags;
-        row.duplicateConflict = false;
-
-        auto [it, inserted] = auxMap->emplace(key, row);
-        if (!inserted) {
-            // Fail-closed: NEVER silently overwrite duplicate (run, eventID) aux keys
-            ++m_nAuxDuplicateKeysLoaded;
-            it->second.duplicateConflict = true;
-            it->second.charge35_nu0 = std::numeric_limits<float>::quiet_NaN();
-            it->second.charge35_nu1 = std::numeric_limits<float>::quiet_NaN();
-            it->second.flags0 |= ReducedChargePolicy::kDuplicateKey;
-            it->second.flags1 |= ReducedChargePolicy::kDuplicateKey;
-        }
-    }
-
-    INFO("Loaded ", auxMap->size(), " unique 64-bit (run, eventID) aux keys.");
+    INFO("Loaded ", auxTable->size(), " unique 64-bit (run, eventID) aux keys from ", auxTable->nTotalEntriesRead,
+         " entries (event type=", auxTable->firstEventType,
+         ", has_bcid=", (auxTable->anyHasBcid ? 1 : 0),
+         ", has_flags=", (auxTable->anyHasMetaFlags ? 1 : 0),
+         ", threads=", nAuxThreads, ").");
     if (m_nAuxDuplicateKeysLoaded > 0) {
         ERROR("Detected ", m_nAuxDuplicateKeysLoaded,
               " duplicate (run, eventID) entries in aux chain! All conflicting keys marked FAIL-CLOSED.");
     }
-    m_auxChain->ResetBranchAddresses(); // the addresses above point to local variables
 
     // Strict reference waveform status: passes ONLY 0 and 512 (rejects bit 4 = 16 GFIT_FAILED,
     // bit 1 = 2 SECONDARY, bit 2 = 4 WAVE_OVERFLOW, negative sentinels, unknown bits).
@@ -806,23 +719,18 @@ void Analysis::defineReducedChargeFromAux(bool hasNativeRedQ) {
 
     Define("TimingOK",
         [hasNativeRedQ](UInt_t runNum, bool v20, bool v21, bool ps0, bool ps1, bool trig) -> bool {
-            if (runNum < 18500u) {
-                // 2022-2024 Ben Wilson waveform files use Veto2 and Preshower0/1 only
-                return v20 || v21 || ps0 || ps1;
-            }
-            // 2025-2026 raw_reduced_charge_dumper uses Veto2 -> Preshower0/1 -> Timing0..3,
-            // skipping broken Preshower localtime on 2025/p0013 runs 19413..20142.
             const bool brokenP0013PS = (!hasNativeRedQ) && (runNum >= 19413u && runNum <= 20142u);
-            return v20 || v21 || trig || (!brokenP0013PS && (ps0 || ps1));
+            return AuxReducedCharge::AuxLookupTable::evaluateTimingOK(
+                static_cast<uint32_t>(runNum), brokenP0013PS, v20, v21, ps0, ps1, trig);
         },
         {"_run_u32", "GoodVeto20Hit", "GoodVeto21Hit", "GoodPreshower0Hit", "GoodPreshower1Hit", "GoodTimingHit"});
     if (!isMC) Define("GoodScintillatorStatus", "TimingOK && GoodVetoNuStatus && !BadVetoStatus", DATA);
 
     const bool sampleIsMC = isMC;
-    auto makeEvalFn = [auxMap, sampleIsMC](bool isLayer0) {
-        return [auxMap, sampleIsMC, isLayer0](UInt_t runNum, ULong64_t eventID64, Int_t physBcid,
-                                              Int_t longTracks, bool timingOK, Int_t vnStatus,
-                                              Float_t rawCharge) -> ReducedChargePolicy::LayerEvaluation {
+    auto makeEvalFn = [auxTable, sampleIsMC](bool isLayer0) {
+        return [auxTable, sampleIsMC, isLayer0](UInt_t runNum, ULong64_t eventID64, Int_t physBcid,
+                                                Int_t longTracks, bool timingOK, Int_t vnStatus,
+                                                Float_t rawCharge) -> ReducedChargePolicy::LayerEvaluation {
             ReducedChargePolicy::LayerInput in;
             in.useReducedCharge = true;
             in.isAuxSource = true;
@@ -832,17 +740,15 @@ void Analysis::defineReducedChargeFromAux(bool hasNativeRedQ) {
             in.vnStatus = vnStatus;
             in.qRaw = rawCharge;
 
-            const auto key = Analysis::makeEventKey(static_cast<uint32_t>(runNum), static_cast<uint64_t>(eventID64));
-            const auto it = auxMap->find(key);
-            if (it != auxMap->end()) {
+            const AuxReducedCharge::AuxLookupRow* row =
+                auxTable->find(static_cast<uint32_t>(runNum), static_cast<uint64_t>(eventID64));
+            if (row != nullptr) {
                 in.auxFound = true;
-                in.auxDuplicateConflict = it->second.duplicateConflict;
-                in.hasAuxMetaFlags = it->second.hasMetaFlags;
-                in.auxMetaFlags = isLayer0 ? it->second.flags0 : it->second.flags1;
-                in.qRedIn = isLayer0 ? it->second.charge35_nu0 : it->second.charge35_nu1;
-                if (physBcid >= 0 && physBcid < 3564 && it->second.bcid != 0xFFFFu) {
-                    in.auxBcidMismatch = (static_cast<uint16_t>(physBcid) != it->second.bcid);
-                }
+                in.auxDuplicateConflict = row->duplicateConflict;
+                in.hasAuxMetaFlags = row->hasMetaFlags;
+                in.auxMetaFlags = isLayer0 ? row->flags0 : row->flags1;
+                in.qRedIn = isLayer0 ? row->q0 : row->q1;
+                in.auxBcidMismatch = AuxReducedCharge::AuxLookupTable::isBcidMismatch(physBcid, *row);
             } else {
                 in.auxFound = false;
                 in.qRedIn = std::numeric_limits<float>::quiet_NaN();
@@ -874,15 +780,13 @@ void Analysis::defineReducedChargeFromAux(bool hasNativeRedQ) {
                      {"_rc_eval_vn1"});
 
     Define("AuxLookupSuccess",
-        [auxMap](UInt_t runNum, ULong64_t eventID64, Int_t physBcid, Int_t longTracks) -> bool {
+        [auxTable](UInt_t runNum, ULong64_t eventID64, Int_t physBcid, Int_t longTracks) -> bool {
             if (longTracks <= 0) return true;
-            const auto it = auxMap->find(Analysis::makeEventKey(static_cast<uint32_t>(runNum), static_cast<uint64_t>(eventID64)));
-            if (it == auxMap->end()) return false;
-            if (it->second.duplicateConflict) return false;
-            if (physBcid >= 0 && physBcid < 3564 && it->second.bcid != 0xFFFFu &&
-                static_cast<uint16_t>(physBcid) != it->second.bcid) {
-                return false;
-            }
+            const AuxReducedCharge::AuxLookupRow* row =
+                auxTable->find(static_cast<uint32_t>(runNum), static_cast<uint64_t>(eventID64));
+            if (row == nullptr) return false;
+            if (row->duplicateConflict) return false;
+            if (AuxReducedCharge::AuxLookupTable::isBcidMismatch(physBcid, *row)) return false;
             return true;
         },
         {"_run_u32", "_eventID_u64", "_bcid_i32", "_longTracks_i32"}, ALL, "aux reduced charge");
@@ -1205,7 +1109,15 @@ void Analysis::applyCut(std::string cutExpression, std::string cutName, DataType
                                  "', which is already used by another cut. Please rename one of the cuts.");
     }
     m_passedCutColNames.push_back(pass_cut_name);
-    m_eventIDNode = m_eventIDNode->Define(pass_cut_name, cutExpression);
+    if (eventIdPassMode == EventIdPassMode::Full) {
+        m_eventIDNode = m_eventIDNode->Define(pass_cut_name, cutExpression);
+    } else if (eventIdPassMode == EventIdPassMode::Cascading) {
+        const std::string cascExpr = m_prevEventIdPassCol.empty()
+            ? ("static_cast<bool>(" + cutExpression + ")")
+            : (m_prevEventIdPassCol + " && static_cast<bool>(" + cutExpression + ")");
+        m_eventIDNode = m_eventIDNode->Define(pass_cut_name, cascExpr);
+        m_prevEventIdPassCol = pass_cut_name;
+    }
     
     m_node = m_node->Filter(cutExpression, cutName);
 
@@ -1760,61 +1672,110 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
     const bool hasRedQ = (m_reducedChargeSource != ReducedChargeSource::None);
     const std::string q0Col = hasRedQ ? "VetoNu0_reduced_charge" : "_vn0_raw_f32";
     const std::string q1Col = hasRedQ ? "VetoNu1_reduced_charge" : "_vn1_raw_f32";
+    const bool cascadingShortCircuit = (eventIdPassMode == EventIdPassMode::Cascading);
+    const unsigned int nSlots = std::max(1u, ROOT::GetThreadPoolSize());
+    m_timingSlotCache = std::make_shared<std::vector<SlotTimingCache>>(nSlots);
+    const auto slotCache = m_timingSlotCache;
 
     if (!sampleIsMC) {
         Define("_timing_event_out",
-            [calib](UInt_t run, const RawInputArray& inputs) -> TimingCalib::EventTimingOutput {
+            [calib, slotCache, cascadingShortCircuit](unsigned int slot,
+                                                      UInt_t run,
+                                                      ULong64_t eventID64,
+                                                      Int_t longTracks,
+                                                      const RawInputArray& inputs) -> TimingCalib::EventTimingOutput {
+                if (slotCache && slot < slotCache->size()) {
+                    const auto& sc = (*slotCache)[slot];
+                    if (sc.valid && sc.run == static_cast<uint32_t>(run) &&
+                        sc.eventID == static_cast<uint64_t>(eventID64)) {
+                        return sc.evt;
+                    }
+                }
+                if (cascadingShortCircuit && longTracks <= 0) {
+                    return TimingCalib::EventTimingOutput{};
+                }
                 return calib->calibrateDataEvent(static_cast<int>(run), inputs, calib->hasTofMaps(), true);
             },
-            {"_run_u32", "_timing_raw_inputs"}, ALL, origin);
+            {"rdfslot_", "_run_u32", "_eventID_u64", "_longTracks_i32", "_timing_raw_inputs"}, ALL, origin);
     } else {
         Define("_timing_event_out",
-            [calib](UInt_t run, ULong64_t eventID64, const RawInputArray& inputs) -> TimingCalib::EventTimingOutput {
+            [calib, cascadingShortCircuit](UInt_t run,
+                                           ULong64_t eventID64,
+                                           Int_t longTracks,
+                                           const RawInputArray& inputs) -> TimingCalib::EventTimingOutput {
+                if (cascadingShortCircuit && longTracks <= 0) {
+                    return TimingCalib::EventTimingOutput{};
+                }
                 return calib->calibrateMCEvent(static_cast<int>(run), static_cast<int64_t>(eventID64), inputs, true, true);
             },
-            {"_run_u32", "_eventID_u64", "_timing_raw_inputs"}, ALL, origin);
+            {"_run_u32", "_eventID_u64", "_longTracks_i32", "_timing_raw_inputs"}, ALL, origin);
     }
     m_internalTimingColumns.push_back("_timing_event_out");
 
     Define("_timing_down_ref",
-        [calib, sampleIsMC](UInt_t run,
-                            const TimingCalib::EventTimingOutput& evt,
-                            const RawInputArray& inputs) -> TimingCalib::DownstreamRefResult {
+        [calib, slotCache, sampleIsMC, cascadingShortCircuit](unsigned int slot,
+                                                              UInt_t run,
+                                                              ULong64_t eventID64,
+                                                              Int_t longTracks,
+                                                              const TimingCalib::EventTimingOutput& evt,
+                                                              const RawInputArray& inputs) -> TimingCalib::DownstreamRefResult {
+            if (!sampleIsMC && slotCache && slot < slotCache->size()) {
+                const auto& sc = (*slotCache)[slot];
+                if (sc.valid && sc.run == static_cast<uint32_t>(run) &&
+                    sc.eventID == static_cast<uint64_t>(eventID64)) {
+                    return sc.down;
+                }
+            }
+            if (cascadingShortCircuit && longTracks <= 0) {
+                return TimingCalib::DownstreamRefResult{};
+            }
             return fitDownstreamRefFromEvt(*calib, run, sampleIsMC, evt, inputs);
         },
-        {"_run_u32", "_timing_event_out", "_timing_raw_inputs"}, ALL, origin);
+        {"rdfslot_", "_run_u32", "_eventID_u64", "_longTracks_i32", "_timing_event_out", "_timing_raw_inputs"}, ALL, origin);
     m_internalTimingColumns.push_back("_timing_down_ref");
 
     Define("_timing_speed_fit",
-        [calib, sampleIsMC](UInt_t run,
-                            const TimingCalib::EventTimingOutput& evt) -> TimingCalib::SpeedFitResult {
+        [calib, sampleIsMC, cascadingShortCircuit](UInt_t run,
+                                                   Int_t longTracks,
+                                                   const TimingCalib::EventTimingOutput& evt) -> TimingCalib::SpeedFitResult {
+            if (cascadingShortCircuit && longTracks <= 0) {
+                return TimingCalib::SpeedFitResult{};
+            }
             const std::string period = resolveEventPeriod(evt, run, sampleIsMC);
             const TimingCalib::TimingCovarianceModel cov = calib->periodCovarianceModel(period);
             return TimingCalib::TimingCalibrator::fitSpeedAndArrival(
                 evt, TimingCalib::TimingCalibrator::defaultPrimaryMask(), cov);
         },
-        {"_run_u32", "_timing_event_out"}, ALL, origin);
+        {"_run_u32", "_longTracks_i32", "_timing_event_out"}, ALL, origin);
     m_internalTimingColumns.push_back("_timing_speed_fit");
 
     Define("_timing_back_hypo",
-        [calib, sampleIsMC](UInt_t run,
-                            const TimingCalib::EventTimingOutput& evt,
-                            const TimingCalib::DownstreamRefResult& down,
-                            bool za0, bool za1) -> TimingCalib::BackwardHypoResult {
+        [calib, sampleIsMC, cascadingShortCircuit](UInt_t run,
+                                                   Int_t longTracks,
+                                                   const TimingCalib::EventTimingOutput& evt,
+                                                   const TimingCalib::DownstreamRefResult& down,
+                                                   bool za0, bool za1) -> TimingCalib::BackwardHypoResult {
+            if (cascadingShortCircuit && longTracks <= 0) {
+                return TimingCalib::BackwardHypoResult{};
+            }
             const std::string period = resolveEventPeriod(evt, run, sampleIsMC);
             const TimingCalib::TimingCovarianceModel cov = calib->periodCovarianceModel(period);
             return TimingCalib::TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0, !za1, cov);
         },
-        {"_run_u32", "_timing_event_out", "_timing_down_ref", "VetoNu0_zone_a", "VetoNu1_zone_a"},
+        {"_run_u32", "_longTracks_i32", "_timing_event_out", "_timing_down_ref", "VetoNu0_zone_a", "VetoNu1_zone_a"},
         ALL, origin);
     m_internalTimingColumns.push_back("_timing_back_hypo");
 
     Define("_timing_back_cone",
-        [calib, sampleIsMC](UInt_t run,
-                            const TimingCalib::EventTimingOutput& evt,
-                            const TimingCalib::DownstreamRefResult& down,
-                            const RawInputArray& inputs,
-                            bool za0, bool za1) -> TimingCalib::BackwardHypoResult {
+        [calib, sampleIsMC, cascadingShortCircuit](UInt_t run,
+                                                   Int_t longTracks,
+                                                   const TimingCalib::EventTimingOutput& evt,
+                                                   const TimingCalib::DownstreamRefResult& down,
+                                                   const RawInputArray& inputs,
+                                                   bool za0, bool za1) -> TimingCalib::BackwardHypoResult {
+            if (cascadingShortCircuit && longTracks <= 0) {
+                return TimingCalib::BackwardHypoResult{};
+            }
             constexpr double kConeRadiusMm = 30.0;
             constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
             const auto& in0 = inputs[static_cast<int>(TimingCalib::TimingChannel::VetoNu0)];
@@ -1827,7 +1788,7 @@ void Analysis::defineTimingCalibrationColumns(bool hasNativeVeto11, bool hasPres
                 in1.rawCharge, in1.validPos ? in1.xMm : kNaN, in1.validPos ? in1.yMm : kNaN,
                 kConeRadiusMm, !za0, !za1, cov);
         },
-        {"_run_u32", "_timing_event_out", "_timing_down_ref", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"},
+        {"_run_u32", "_longTracks_i32", "_timing_event_out", "_timing_down_ref", "_timing_raw_inputs", "VetoNu0_zone_a", "VetoNu1_zone_a"},
         ALL, origin);
     m_internalTimingColumns.push_back("_timing_back_cone");
 
@@ -2176,13 +2137,21 @@ void Analysis::applyDataBlindingGuard() {
         INFO("Enforcing ", origin,
              " on collision DATA (calibrated timing mode: SR-ZoneB masked before all histograms, cutflow, eventID_pass, counts, and snapshots).");
         const auto calib = m_timingCalib;
+        const auto slotCache = m_timingSlotCache;
         // UNNAMED filter (no cut name string) so cutflow/Report() NEVER exposes a blinded count side-channel.
         // Algebraically identical lazy pre-check mirrors TimingBlinding::isBlindedSRZoneB() lines 124-130 so
         // calibrateDataEvent + Trimmed3Sigma GLS run ONLY on colliding kinematic-SR Zone-B candidates (<1% of events).
+        // Unblinded CR-Prompt results are stored in per-rdfslot SlotTimingCache (zero double calibration);
+        // blinded events leave slotCache[slot].valid == false and return false immediately (ZERO blinding leakage).
         m_node = m_node->Filter(
-            [calib](const TimingBlinding::EventKinematicsAndVeto& ev,
-                    UInt_t run,
-                    const RawInputArray& inputs) -> bool {
+            [calib, slotCache](unsigned int slot,
+                               const TimingBlinding::EventKinematicsAndVeto& ev,
+                               UInt_t run,
+                               ULong64_t eventID64,
+                               const RawInputArray& inputs) -> bool {
+                if (slotCache && slot < slotCache->size()) {
+                    (*slotCache)[slot].valid = false;
+                }
                 if (ev.isMC || ev.distanceToCollidingBCID != 0 || !TimingBlinding::isKinematicSignalRegion(ev)) {
                     return true;
                 }
@@ -2204,9 +2173,20 @@ void Analysis::applyDataBlindingGuard() {
                                                          : std::numeric_limits<double>::quiet_NaN();
                 const double dt1 = (validDownRef && c1V) ? (evt.channels[iVN1].tCalNs - down.t0Ns)
                                                          : std::numeric_limits<double>::quiet_NaN();
-                return !TimingBlinding::isBlindedSRZoneB(ev, true, validDownRef, c0V, dt0, c1V, dt1);
+                if (TimingBlinding::isBlindedSRZoneB(ev, true, validDownRef, c0V, dt0, c1V, dt1)) {
+                    return false;
+                }
+                if (slotCache && slot < slotCache->size()) {
+                    auto& sc = (*slotCache)[slot];
+                    sc.valid = true;
+                    sc.run = static_cast<uint32_t>(run);
+                    sc.eventID = static_cast<uint64_t>(eventID64);
+                    sc.evt = evt;
+                    sc.down = down;
+                }
+                return true;
             },
-            {"_bg_ev_kin", "_run_u32", "_timing_raw_inputs"});
+            {"rdfslot_", "_bg_ev_kin", "_run_u32", "_eventID_u64", "_timing_raw_inputs"});
     } else {
         INFO("Enforcing ", origin,
              " on collision DATA (uncalibrated/conservative mode: ALL SR-ZoneB masked before all histograms, cutflow, eventID_pass, counts, and snapshots).");
@@ -2269,19 +2249,28 @@ void Analysis::Run(TString outputFileName) {
         auto opts = ROOT::RDF::RSnapshotOptions();
         opts.fMode = "RECREATE";
         opts.fLazy = true;
+        opts.fCompressionAlgorithm = ROOT::RCompressionSetting::EAlgorithm::kZSTD;
+        opts.fCompressionLevel = 3;
         const auto columns = selectOutputColumns();
         auto ntSnapshot = m_node->Snapshot(m_mainFileTreeName, outputFileName, columns, opts);
 
+        const bool writeEventIdPass = (eventIdPassMode != EventIdPassMode::Off) && m_eventIDNode.has_value();
         const std::string eventIDTmpFile = std::string(outputFileName.Data()) + ".eventID_pass.tmp.root";
-        m_passedCutColNames.push_back("run");
-        m_passedCutColNames.push_back("eventID");
-        auto eventIDSnapshot = m_eventIDNode->Snapshot("eventID_pass", eventIDTmpFile, m_passedCutColNames, opts);
+        if (writeEventIdPass) {
+            m_passedCutColNames.push_back("run");
+            m_passedCutColNames.push_back("eventID");
+            auto eventIDSnapshot = m_eventIDNode->Snapshot("eventID_pass", eventIDTmpFile, m_passedCutColNames, opts);
 
-        // ── THE event loop ──────────────────────────────────────────────────
-        INFO("Running the event loop: writing ", columns.size(), " columns to ", m_mainFileTreeName, " and ",
-             m_passedCutColNames.size(), " columns to eventID_pass...");
-        ntSnapshot.GetValue();       // triggers the (single) event loop
-        eventIDSnapshot.GetValue();  // already filled by the same loop
+            // ── THE event loop ──────────────────────────────────────────────────
+            INFO("Running the event loop: writing ", columns.size(), " columns to ", m_mainFileTreeName, " and ",
+                 m_passedCutColNames.size(), " columns to eventID_pass...");
+            ntSnapshot.GetValue();       // triggers the (single) event loop
+            eventIDSnapshot.GetValue();  // already filled by the same loop
+        } else {
+            INFO("Running the event loop (--eventid-pass off): writing ", columns.size(), " columns to ",
+                 m_mainFileTreeName, " (skipping eventID_pass tree)...");
+            ntSnapshot.GetValue();       // triggers the (single) event loop
+        }
 
         // ── Post-processing to save metadata and cutflow info ───────────────
         TFile *file = TFile::Open(outputFileName, "UPDATE");
@@ -2373,24 +2362,26 @@ void Analysis::Run(TString outputFileName) {
         }
 
         // ── Event ID pass tree: copy from the temporary file into the output ─
-        {
-            std::unique_ptr<TFile> tmpFile(TFile::Open(eventIDTmpFile.c_str(), "READ"));
-            std::unique_ptr<TFile> outFile(TFile::Open(outputFileName, "UPDATE"));
-            if (!tmpFile || tmpFile->IsZombie() || !outFile || outFile->IsZombie()) {
-                throw std::runtime_error("Could not open " + eventIDTmpFile + " or " + std::string(outputFileName.Data()) + " to copy the eventID_pass tree");
+        if (writeEventIdPass) {
+            {
+                std::unique_ptr<TFile> tmpFile(TFile::Open(eventIDTmpFile.c_str(), "READ"));
+                std::unique_ptr<TFile> outFile(TFile::Open(outputFileName, "UPDATE"));
+                if (!tmpFile || tmpFile->IsZombie() || !outFile || outFile->IsZombie()) {
+                    throw std::runtime_error("Could not open " + eventIDTmpFile + " or " + std::string(outputFileName.Data()) + " to copy the eventID_pass tree");
+                }
+                auto* eventIDTree = tmpFile->Get<TTree>("eventID_pass");
+                if (!eventIDTree) {
+                    throw std::runtime_error("eventID_pass tree not found in " + eventIDTmpFile);
+                }
+                outFile->cd();
+                TTree* copy = eventIDTree->CloneTree(-1, "fast");
+                copy->Write();
+                INFO("Wrote eventID_pass tree with ", copy->GetEntries(), " entries.");
+                outFile->Close();
+                tmpFile->Close();
             }
-            auto* eventIDTree = tmpFile->Get<TTree>("eventID_pass");
-            if (!eventIDTree) {
-                throw std::runtime_error("eventID_pass tree not found in " + eventIDTmpFile);
-            }
-            outFile->cd();
-            TTree* copy = eventIDTree->CloneTree(-1, "fast");
-            copy->Write();
-            INFO("Wrote eventID_pass tree with ", copy->GetEntries(), " entries.");
-            outFile->Close();
-            tmpFile->Close();
+            std::filesystem::remove(eventIDTmpFile);
         }
-        std::filesystem::remove(eventIDTmpFile);
 
     } else {
         cutReport->Print();

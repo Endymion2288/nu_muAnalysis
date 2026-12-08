@@ -42,11 +42,13 @@ from calibrate_scint_timing import (
     LHC_CLOCK_PERIOD_NS,
     MIP_THRESHOLDS,
     PERIOD_ORDER,
+    PERIOD_TO_ID,
     PRIMARY_DOWNSTREAM_CH_INDICES,
     QUARTER_CLOCK_PERIOD_NS,
     active_channels_for_period,
     evaluate_spatial_flatness,
     infer_channel_resolution_split_station,
+    period_id_for_run_vec,
     split_runs_train_holdout,
     split_station_reference_groups,
     wrap_lhc_clock,
@@ -129,12 +131,21 @@ def _fit_hist_gauss(vals: np.ndarray, weights: np.ndarray | None = None, xrange:
     return mu_c, sig_c, n
 
 
-def _lookup_maps_period(pmap: dict[str, Any], period: str, trk_x: np.ndarray, trk_y: np.ndarray, q_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized 2D TOF + time-walk + floored power-law sigma lookup for N events."""
+def _lookup_maps_period(
+    pmap: dict[str, Any],
+    period: str,
+    trk_x: np.ndarray,
+    trk_y: np.ndarray,
+    q_raw: np.ndarray,
+    out_dtype: Any = np.float64,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized 2D TOF + time-walk + floored power-law sigma lookup for N events.
+    Promotes only per-channel 1D slices to float64 so inputs can stay in float32.
+    """
     n = len(q_raw)
-    t_bar_ev = np.zeros((n, len(CHANNELS)), dtype=np.float64)
-    tw_ev = np.zeros((n, len(CHANNELS)), dtype=np.float64)
-    sig_ev = np.zeros((n, len(CHANNELS)), dtype=np.float64)
+    t_bar_ev = np.zeros((n, len(CHANNELS)), dtype=out_dtype)
+    tw_ev = np.zeros((n, len(CHANNELS)), dtype=out_dtype)
+    sig_ev = np.zeros((n, len(CHANNELS)), dtype=out_dtype)
 
     ch_dict = pmap["channels"]
     for c_idx, cname in enumerate(CHANNELS):
@@ -145,8 +156,8 @@ def _lookup_maps_period(pmap: dict[str, Any], period: str, trk_x: np.ndarray, tr
             continue
         cd = ch_dict[cname]
         p_idx = CHANNEL_PLANE_IDX[c_idx]
-        px = trk_x[:, p_idx]
-        py = trk_y[:, p_idx]
+        px = trk_x[:, p_idx].astype(np.float64, copy=False)
+        py = trk_y[:, p_idx].astype(np.float64, copy=False)
         px_safe = np.where(np.isfinite(px), px, GRID_MIN_MM)
         py_safe = np.where(np.isfinite(py), py, GRID_MIN_MM)
         ix = np.clip(np.floor((px_safe - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
@@ -160,11 +171,11 @@ def _lookup_maps_period(pmap: dict[str, Any], period: str, trk_x: np.ndarray, tr
         fc_arr = np.asarray(cd["floor_c"], dtype=np.float64)
         hpl_arr = np.asarray(cd["has_power_law"], dtype=bool)
 
+        qr = q_raw[:, c_idx].astype(np.float64, copy=False)
         t_bar_ev[:, c_idx] = tb_arr[cells]
-        tw_ev[:, c_idx] = _eval_tw_vec(cd.get("time_walk_q", []), cd.get("time_walk_dt", []), q_raw[:, c_idx])
+        tw_ev[:, c_idx] = _eval_tw_vec(cd.get("time_walk_q", []), cd.get("time_walk_dt", []), qr)
 
         sig = sg_arr[cells].copy()
-        qr = q_raw[:, c_idx]
         m_pl = hpl_arr[cells] & np.isfinite(qr) & (qr > 1.0)
         if np.any(m_pl):
             pl = aa_arr[cells][m_pl] * np.power(qr[m_pl], -pa_arr[cells][m_pl])
@@ -229,46 +240,100 @@ def _circular_cone_lookup(cd: dict[str, Any], t2: np.ndarray, q_raw: np.ndarray,
     return tcal_out, sig_out
 
 
-def _fit_speed_and_down_batch(tcal: np.ndarray, sig: np.ndarray, valid: np.ndarray, down_mask: np.ndarray, all_mask: np.ndarray) -> dict[str, np.ndarray]:
-    """Vectorized weighted downstream reference (excluding VetoNu) and speed fit."""
-    w = np.where(valid, 1.0 / (sig ** 2), 0.0)
-    w_down = w * down_mask[None, :]
-    sum_wd = np.sum(w_down, axis=1)
-    sum_wtd = np.sum(w_down * np.where(valid, tcal, 0.0), axis=1)
-    n_down = np.sum(w_down > 0, axis=1)
-    t0_down = np.where((n_down >= 2) & (sum_wd > 0), sum_wtd / np.maximum(sum_wd, 1e-12), np.nan)
-    sig_t0_down = np.where((n_down >= 2) & (sum_wd > 0), 1.0 / np.sqrt(np.maximum(sum_wd, 1e-12)), np.nan)
-    res_d = np.where(w_down > 0, (tcal - t0_down[:, None]) / sig, 0.0)
-    chi2_down = np.sum(res_d ** 2, axis=1)
-    ndof_down = np.maximum(0, n_down - 1)
+def _fit_speed_and_down_batch(
+    tcal: np.ndarray,
+    sig: np.ndarray,
+    valid: np.ndarray,
+    down_mask: np.ndarray,
+    all_mask: np.ndarray,
+    return_w_down: bool = True,
+    chunk_size: int = 500_000,
+) -> dict[str, np.ndarray]:
+    """Chunked FP64 vectorized weighted downstream reference (excluding VetoNu) and speed fit.
+    Chunking avoids multi-GB transient (N, 14) float64 allocations while preserving exact FP64 math.
+    """
+    n = len(tcal)
+    n_ch = len(CHANNELS)
+    t0_down = np.full(n, np.nan, dtype=np.float64)
+    sig_t0_down = np.full(n, np.nan, dtype=np.float64)
+    chi2_down = np.zeros(n, dtype=np.float64)
+    ndof_down = np.zeros(n, dtype=np.int32)
+    n_down = np.zeros(n, dtype=np.int32)
+    t0_sp = np.full(n, np.nan, dtype=np.float64)
+    beta = np.full(n, np.nan, dtype=np.float64)
+    sig_beta = np.full(n, np.nan, dtype=np.float64)
+    chi2_sp = np.zeros(n, dtype=np.float64)
+    ndof_sp = np.zeros(n, dtype=np.int32)
+    ok_sp = np.zeros(n, dtype=bool)
+    sum_wd = np.zeros(n, dtype=np.float64)
+    sum_wtd = np.zeros(n, dtype=np.float64)
+    w_down_full = np.zeros((n, n_ch), dtype=np.float64) if return_w_down else None
 
-    # Speed fit over allowedMask (defaultPrimaryMask: 0..9 + 12..13)
-    w_sp = w * all_mask[None, :]
-    t_safe = np.where(w_sp > 0, tcal, 0.0)
-    S = np.sum(w_sp, axis=1)
-    Sd = w_sp @ CH_Z_M
-    St = np.sum(w_sp * t_safe, axis=1)
-    Sdd = w_sp @ (CH_Z_M ** 2)
-    Sdt = np.sum(w_sp * t_safe * CH_Z_M[None, :], axis=1)
-    n_sp = np.sum(w_sp > 0, axis=1)
-    det = S * Sdd - Sd * Sd
-    ok_sp = (n_sp >= 3) & (S > 0) & (det > 1e-9)
-
-    t0_sp = np.where(ok_sp, (Sdd * St - Sd * Sdt) / np.maximum(det, 1e-12), np.nan)
-    s_rel = np.where(ok_sp, (S * Sdt - Sd * St) / np.maximum(det, 1e-12), np.nan)
+    dm = down_mask[None, :]
+    am = all_mask[None, :]
     inv_c = 1.0 / C_LIGHT_M_PER_NS
-    inv_v = s_rel + inv_c
-    beta = np.where(ok_sp & (inv_v > 1e-9), inv_c / np.maximum(inv_v, 1e-9), np.nan)
-    sig_beta = np.where(ok_sp & (inv_v > 1e-9), (beta ** 2 / inv_c) * np.sqrt(np.maximum(S, 0.0) / np.maximum(det, 1e-12)), np.nan)
-    pred = t0_sp[:, None] + s_rel[:, None] * CH_Z_M[None, :]
-    chi2_sp = np.sum(np.where(w_sp > 0, ((t_safe - pred) / sig) ** 2, 0.0), axis=1)
-    ndof_sp = np.maximum(0, n_sp - 2)
+    ch_z2 = CH_Z_M ** 2
 
-    return {
+    step = max(1, int(chunk_size))
+    for s0 in range(0, n, step):
+        s1 = min(n, s0 + step)
+        tc_c = tcal[s0:s1].astype(np.float64, copy=False)
+        sg_c = sig[s0:s1].astype(np.float64, copy=False)
+        va_c = valid[s0:s1]
+
+        w = np.where(va_c, 1.0 / (sg_c ** 2), 0.0)
+        wd = w * dm
+        swd = np.sum(wd, axis=1)
+        swtd = np.sum(wd * np.where(va_c, tc_c, 0.0), axis=1)
+        nd = np.sum(wd > 0, axis=1)
+        t0d = np.where((nd >= 2) & (swd > 0), swtd / np.maximum(swd, 1e-12), np.nan)
+        st0d = np.where((nd >= 2) & (swd > 0), 1.0 / np.sqrt(np.maximum(swd, 1e-12)), np.nan)
+        res_d = np.where(wd > 0, (tc_c - t0d[:, None]) / sg_c, 0.0)
+
+        t0_down[s0:s1] = t0d
+        sig_t0_down[s0:s1] = st0d
+        chi2_down[s0:s1] = np.sum(res_d ** 2, axis=1)
+        ndof_down[s0:s1] = np.maximum(0, nd - 1)
+        n_down[s0:s1] = nd
+        sum_wd[s0:s1] = swd
+        sum_wtd[s0:s1] = swtd
+        if w_down_full is not None:
+            w_down_full[s0:s1] = wd
+
+        w_sp = w * am
+        t_safe = np.where(w_sp > 0, tc_c, 0.0)
+        S = np.sum(w_sp, axis=1)
+        Sd = w_sp @ CH_Z_M
+        St = np.sum(w_sp * t_safe, axis=1)
+        Sdd = w_sp @ ch_z2
+        Sdt = np.sum(w_sp * t_safe * CH_Z_M[None, :], axis=1)
+        n_sp = np.sum(w_sp > 0, axis=1)
+        det = S * Sdd - Sd * Sd
+        ok = (n_sp >= 3) & (S > 0) & (det > 1e-9)
+
+        t0s = np.where(ok, (Sdd * St - Sd * Sdt) / np.maximum(det, 1e-12), np.nan)
+        s_rel = np.where(ok, (S * Sdt - Sd * St) / np.maximum(det, 1e-12), np.nan)
+        inv_v = s_rel + inv_c
+        bt = np.where(ok & (inv_v > 1e-9), inv_c / np.maximum(inv_v, 1e-9), np.nan)
+        sbt = np.where(ok & (inv_v > 1e-9), (bt ** 2 / inv_c) * np.sqrt(np.maximum(S, 0.0) / np.maximum(det, 1e-12)), np.nan)
+        pred = t0s[:, None] + s_rel[:, None] * CH_Z_M[None, :]
+        c2s = np.sum(np.where(w_sp > 0, ((t_safe - pred) / sg_c) ** 2, 0.0), axis=1)
+
+        t0_sp[s0:s1] = t0s
+        beta[s0:s1] = bt
+        sig_beta[s0:s1] = sbt
+        chi2_sp[s0:s1] = c2s
+        ndof_sp[s0:s1] = np.maximum(0, n_sp - 2)
+        ok_sp[s0:s1] = ok
+
+    out: dict[str, np.ndarray] = {
         "t0_down": t0_down, "sig_t0_down": sig_t0_down, "chi2_down": chi2_down, "ndof_down": ndof_down, "n_down": n_down,
         "t0_sp": t0_sp, "beta": beta, "sig_beta": sig_beta, "chi2_sp": chi2_sp, "ndof_sp": ndof_sp, "ok_sp": ok_sp,
-        "sum_wd": sum_wd, "sum_wtd": sum_wtd, "w_down": w_down,
+        "sum_wd": sum_wd, "sum_wtd": sum_wtd,
     }
+    if w_down_full is not None:
+        out["w_down"] = w_down_full
+    return out
 
 
 def _period_for_run_vec(runs: np.ndarray) -> np.ndarray:
@@ -280,6 +345,29 @@ def _period_for_run_vec(runs: np.ndarray) -> np.ndarray:
     out[runs < 14000] = "2023"
     out[runs < 10000] = "2022"
     return out
+
+
+def _period_mask(ev_periods: np.ndarray, per: str) -> np.ndarray:
+    """Match period either on compact uint8 period IDs or legacy object/string arrays."""
+    if np.issubdtype(ev_periods.dtype, np.integer):
+        return ev_periods == PERIOD_TO_ID[per]
+    return ev_periods == per
+
+
+def _get_w_down_col(
+    fits: dict[str, np.ndarray],
+    valid_mip: np.ndarray,
+    sig_all: np.ndarray,
+    down_mask: np.ndarray,
+    row_mask: np.ndarray,
+    c_idx: int,
+) -> np.ndarray | float:
+    if not down_mask[c_idx]:
+        return 0.0
+    if "w_down" in fits:
+        return fits["w_down"][row_mask, c_idx]
+    sig_c = sig_all[row_mask, c_idx].astype(np.float64, copy=False)
+    return np.where(valid_mip[row_mask, c_idx], 1.0 / (sig_c ** 2), 0.0)
 
 
 def evaluate_single_muon_split_closure(
@@ -306,19 +394,22 @@ def evaluate_single_muon_split_closure(
     base_mask = is_c0 if sample_mask is None else (is_c0 & sample_mask)
 
     for per in PERIOD_ORDER:
-        m_per = base_mask & (ev_periods == per)
+        m_per = base_mask & _period_mask(ev_periods, per)
         if not np.any(m_per):
             continue
         active = active_channels_for_period(per)
-        w_down_p = fits["w_down"][m_per]
         sum_wd_p = fits["sum_wd"][m_per]
         sum_wtd_p = fits["sum_wtd"][m_per]
         n_down_p = fits["n_down"][m_per]
-        tcal_p = tcal_all[m_per]
-        t2_p = t2_all[m_per]
-        sig_p = sig_all[m_per]
+        tcal_p = tcal_all[m_per].astype(np.float64, copy=False)
+        t2_p = t2_all[m_per].astype(np.float64, copy=False)
+        sig_p = sig_all[m_per].astype(np.float64, copy=False)
         vmip_p = valid_mip[m_per]
-        w0_p = w0[m_per]
+        w0_p = w0[m_per].astype(np.float64, copy=False)
+        if "w_down" in fits:
+            w_down_p = fits["w_down"][m_per]
+        else:
+            w_down_p = np.where(vmip_p & down_mask[None, :], 1.0 / (sig_p ** 2), 0.0)
 
         for c_idx, cname in enumerate(CHANNELS):
             if cname not in active:
@@ -399,19 +490,132 @@ def evaluate_single_muon_split_closure(
     return rows, max_abs_mu
 
 
+def validate_prebuilt_holdout_tof_maps(
+    holdout_tof_json: dict[str, Any],
+    expected_split: dict[str, dict[str, list[int]]],
+    holdout_fraction: float,
+    holdout_seed: int,
+) -> dict[str, Any]:
+    """
+    FAIL-CLOSED ZERO-LEAKAGE CHECK before reusing a prebuilt holdout TOF map JSON
+    (skipping redundant _calibrate_one_period refits).
+
+    Asserts bit-for-bit equality of:
+      - holdout_fraction (> 0 and exact match)
+      - holdout_seed (exact integer match)
+      - period keys in holdout_split
+      - set(train_runs) and set(holdout_runs) per period (and strict disjointness)
+      - presence of calibrated channel tables for every period with train_runs.
+
+    Raises ValueError on ANY mismatch or missing field.
+    """
+    if not isinstance(holdout_tof_json, dict):
+        raise ValueError("Prebuilt holdout TOF maps JSON must be a dict")
+
+    for req_key in ("holdout_fraction", "holdout_seed", "holdout_split", "periods"):
+        if req_key not in holdout_tof_json:
+            raise ValueError(f"Prebuilt holdout TOF maps JSON missing required key '{req_key}'")
+
+    json_frac_raw = holdout_tof_json["holdout_fraction"]
+    if isinstance(json_frac_raw, bool) or not isinstance(json_frac_raw, (int, float)):
+        raise ValueError(f"Invalid holdout_fraction type in prebuilt holdout JSON: {json_frac_raw!r}")
+    json_frac = float(json_frac_raw)
+    if not math.isfinite(json_frac) or json_frac <= 0.0:
+        raise ValueError(
+            f"Prebuilt holdout TOF maps JSON has holdout_fraction={json_frac} <= 0 "
+            "(cannot reuse a 100% map for zero-leakage holdout validation!)"
+        )
+    exp_frac = float(holdout_fraction)
+    if not math.isfinite(exp_frac) or exp_frac <= 0.0:
+        raise ValueError(f"Expected holdout_fraction must be finite and > 0, got {holdout_fraction!r}")
+    if abs(json_frac - exp_frac) > 1e-12:
+        raise ValueError(
+            f"Holdout fraction mismatch: prebuilt JSON has {json_frac}, expected {holdout_fraction}"
+        )
+
+    json_seed_raw = holdout_tof_json["holdout_seed"]
+    if isinstance(json_seed_raw, bool) or not isinstance(json_seed_raw, int):
+        raise ValueError(f"Invalid holdout_seed type in prebuilt holdout JSON: {json_seed_raw!r}")
+    if int(json_seed_raw) != int(holdout_seed):
+        raise ValueError(
+            f"Holdout seed mismatch: prebuilt JSON has {json_seed_raw}, expected {holdout_seed}"
+        )
+
+    json_split = holdout_tof_json["holdout_split"]
+    json_periods = holdout_tof_json["periods"]
+    if not isinstance(json_split, dict) or not isinstance(json_periods, dict):
+        raise ValueError("Prebuilt holdout JSON 'holdout_split' and 'periods' must be dicts")
+
+    if set(json_split.keys()) != set(expected_split.keys()):
+        raise ValueError(
+            f"Holdout split period keys mismatch: prebuilt JSON has {sorted(json_split.keys())}, "
+            f"expected {sorted(expected_split.keys())}"
+        )
+
+    train_maps: dict[str, Any] = {}
+    for per, exp_info in expected_split.items():
+        j_info = json_split[per]
+        if not isinstance(j_info, dict) or "train_runs" not in j_info or "holdout_runs" not in j_info:
+            raise ValueError(f"Prebuilt holdout JSON split entry for period '{per}' is malformed")
+        if not isinstance(j_info["train_runs"], list) or not isinstance(j_info["holdout_runs"], list):
+            raise ValueError(f"Prebuilt holdout JSON train_runs/holdout_runs for period '{per}' must be lists")
+        if any(isinstance(r, bool) or not isinstance(r, int) for r in j_info["train_runs"]) or any(
+            isinstance(r, bool) or not isinstance(r, int) for r in j_info["holdout_runs"]
+        ):
+            raise ValueError(f"Non-integer run IDs in prebuilt holdout JSON for period '{per}'")
+        j_tr = {int(r) for r in j_info["train_runs"]}
+        j_ho = {int(r) for r in j_info["holdout_runs"]}
+
+        exp_tr = {int(r) for r in exp_info["train_runs"]}
+        exp_ho = {int(r) for r in exp_info["holdout_runs"]}
+
+        if not j_tr.isdisjoint(j_ho):
+            overlap = sorted(j_tr & j_ho)
+            raise ValueError(
+                f"ZERO-LEAKAGE VIOLATION in prebuilt holdout JSON for period '{per}': "
+                f"runs present in BOTH train_runs and holdout_runs: {overlap[:10]}"
+            )
+        if j_tr != exp_tr:
+            raise ValueError(
+                f"train_runs mismatch for period '{per}': "
+                f"extra_in_json={sorted(j_tr - exp_tr)[:10]}, missing_in_json={sorted(exp_tr - j_tr)[:10]}"
+            )
+        if j_ho != exp_ho:
+            raise ValueError(
+                f"holdout_runs mismatch for period '{per}': "
+                f"extra_in_json={sorted(j_ho - exp_ho)[:10]}, missing_in_json={sorted(exp_ho - j_ho)[:10]}"
+            )
+        if exp_tr:
+            if (
+                per not in json_periods
+                or not isinstance(json_periods[per], dict)
+                or not isinstance(json_periods[per].get("channels"), dict)
+                or len(json_periods[per]["channels"]) == 0
+            ):
+                raise ValueError(f"Prebuilt holdout JSON missing calibrated period table for '{per}'")
+            train_maps[per] = json_periods[per]
+
+    return train_maps
+
+
 def run_independent_run_holdout_validation(
     ev: dict[str, np.ndarray],
     holdout_fraction: float = 0.25,
     holdout_seed: int = 20261120,
     min_events: int = 50,
+    holdout_tof_json: dict[str, Any] | None = None,
+    strict_holdout_tof: bool = True,
 ) -> dict[str, Any]:
     """
     Independent run-level holdout validation: splits runs within each period into
-    strictly disjoint train vs holdout sets, fits Pass-2 maps on train_runs ONLY,
-    and evaluates LOSO + split-station closure strictly on unseen holdout_runs.
+    strictly disjoint train vs holdout sets, obtains train-only Pass-2 maps
+    (either from a fail-closed bit-for-bit verified prebuilt holdout JSON or by
+    fitting _calibrate_one_period strictly on train_runs), and evaluates LOSO +
+    split-station closure + spatial flatness strictly on unseen holdout_runs,
+    one period at a time for minimal memory footprint.
     """
     runs = ev["run"]
-    ev_periods = _period_for_run_vec(runs)
+    ev_period_ids = period_id_for_run_vec(runs)
     split = split_runs_train_holdout(runs, holdout_fraction=holdout_fraction, seed=holdout_seed)
 
     train_runs = {r for pinfo in split.values() for r in pinfo["train_runs"]}
@@ -421,95 +625,108 @@ def run_independent_run_holdout_validation(
     is_train = np.isin(runs, list(train_runs))
     is_hold = np.isin(runs, list(hold_runs))
 
-    # Calibrate each period strictly on train runs
+    # Obtain train-only maps: reuse prebuilt holdout JSON ONLY after fail-closed verification
     train_maps: dict[str, Any] = {}
-    branch_keys = list(ev.keys())
-    for per in PERIOD_ORDER:
-        m_tr = (ev_periods == per) & is_train
-        if not np.any(m_tr):
-            continue
-        sub_tr = {k: ev[k][m_tr] for k in branch_keys}
-        if "is_cat1" not in sub_tr:
-            sub_tr["is_cat1"] = np.zeros(len(sub_tr["run"]), dtype=np.uint8)
-        if "w1" not in sub_tr:
-            sub_tr["w1"] = np.ones(len(sub_tr["run"]), dtype=np.float32)
-        _, pmap = _calibrate_one_period(per, sub_tr)
-        train_maps[per] = pmap
+    holdout_maps_source = "refit_from_events"
+    if holdout_tof_json is not None:
+        try:
+            train_maps = validate_prebuilt_holdout_tof_maps(
+                holdout_tof_json, split, holdout_fraction=holdout_fraction, holdout_seed=holdout_seed
+            )
+            holdout_maps_source = "prebuilt_verified"
+        except ValueError:
+            if strict_holdout_tof:
+                raise
+            train_maps = {}
 
-    # Evaluate calibrated times strictly on holdout runs using train-only maps
-    n_tot = len(runs)
-    t2_all = ev["t2"].astype(np.float64)
-    q_all = ev["q_raw"].astype(np.float64)
-    trk_x_all = ev["trk_x"].astype(np.float64)
-    trk_y_all = ev["trk_y"].astype(np.float64)
-    valid_mask_all = ev["valid_mask"]
-    above_mip_all = ev["above_mip_mask"]
+    if holdout_maps_source != "prebuilt_verified":
+        branch_keys = list(ev.keys())
+        for pid, per in enumerate(PERIOD_ORDER):
+            m_tr = (ev_period_ids == pid) & is_train
+            if not np.any(m_tr):
+                continue
+            sub_tr = {k: ev[k][m_tr] for k in branch_keys}
+            if "is_cat1" not in sub_tr:
+                sub_tr["is_cat1"] = np.zeros(len(sub_tr["run"]), dtype=np.uint8)
+            if "w1" not in sub_tr:
+                sub_tr["w1"] = np.ones(len(sub_tr["run"]), dtype=np.float32)
+            _, pmap = _calibrate_one_period(per, sub_tr)
+            train_maps[per] = pmap
 
-    tcal_hold = np.full_like(t2_all, np.nan)
-    sig_hold = np.full_like(t2_all, 0.35)
-    for per, pmap in train_maps.items():
-        m_h = (ev_periods == per) & is_hold
-        if not np.any(m_h):
-            continue
-        tb_p, tw_p, sg_p = _lookup_maps_period(pmap, per, trk_x_all[m_h], trk_y_all[m_h], q_all[m_h])
-        tcal_hold[m_h] = t2_all[m_h] - tb_p - tw_p
-        sig_hold[m_h] = sg_p
-
-    valid_mip = np.zeros((n_tot, len(CHANNELS)), dtype=bool)
-    for c_idx, cname in enumerate(CHANNELS):
-        p_idx = CHANNEL_PLANE_IDX[c_idx]
-        px, py = trk_x_all[:, p_idx], trk_y_all[:, p_idx]
-        pos_ok = np.isfinite(px) & np.isfinite(py) & (np.abs(px) < 150.0) & (np.abs(py) < 150.0)
-        if cname == "Timing01":
-            pos_ok &= py < 10.0
-        elif cname == "Timing23":
-            pos_ok &= py > -10.0
-        v_bit = ((valid_mask_all & (1 << c_idx)) != 0) & np.isfinite(tcal_hold[:, c_idx]) & pos_ok
-        valid_mip[:, c_idx] = v_bit & ((above_mip_all & (1 << c_idx)) != 0)
-
+    # Evaluate calibrated times strictly on holdout runs, ONE period at a time (lean memory, full FP64!)
     down_mask = np.zeros(len(CHANNELS), dtype=bool)
     down_mask[PRIMARY_DOWNSTREAM_CH_INDICES] = True
     prim_mask = down_mask.copy()
     prim_mask[[0, 1]] = True
-    fits_hold = _fit_speed_and_down_batch(tcal_hold, sig_hold, valid_mip, down_mask, prim_mask)
 
-    is_c0_all = ev["is_cat0"] == 1
-    w0_all = ev["w0"].astype(np.float64)
-    hold_rows, max_abs_hold_mu = evaluate_single_muon_split_closure(
-        ev_periods,
-        t2_all,
-        tcal_hold,
-        sig_hold,
-        valid_mip,
-        fits_hold,
-        is_c0_all,
-        w0_all,
-        down_mask,
-        sample_mask=is_hold,
-        split_label="run_holdout",
-        min_events=min_events,
-    )
-
-    # Stage 220 (BUG-3-ROOT): Per-channel y-slope & peak-to-valley flatness diagnostics
-    # strictly on the unseen 25%-holdout split (zero leakage from train calibration!)
+    hold_rows: list[dict[str, Any]] = []
+    max_abs_hold_mu = 0.0
     flatness_rows: list[dict[str, Any]] = []
     max_abs_hold_y_slope = 0.0
     max_hold_ptv = 0.0
     holdout_t0_down_by_period: dict[str, dict[str, float]] = {}
     max_abs_hold_mu_t0_down = 0.0
-    v2_ok_all = np.isfinite(trk_x_all[:, 2]) & np.isfinite(trk_y_all[:, 2]) & (np.abs(trk_x_all[:, 2]) < 150.0) & (np.abs(trk_y_all[:, 2]) < 150.0)
-    tr_ok_all = np.isfinite(trk_x_all[:, 3]) & np.isfinite(trk_y_all[:, 3]) & (np.abs(trk_x_all[:, 3]) < 150.0) & (np.abs(trk_y_all[:, 3]) < 150.0)
-    r_v2_all = np.where(v2_ok_all, np.hypot(trk_x_all[:, 2], trk_y_all[:, 2]), np.nan)
-    r_trig_all = np.where(tr_ok_all, np.hypot(trk_x_all[:, 3], trk_y_all[:, 3]), np.nan)
-    r_fid_all = np.where(np.isfinite(r_v2_all), r_v2_all, r_trig_all)
 
-    for per in PERIOD_ORDER:
-        m_hp = is_hold & is_c0_all & (ev_periods == per)
-        if not np.any(m_hp):
+    for pid, per in enumerate(PERIOD_ORDER):
+        pmap = train_maps.get(per)
+        if pmap is None:
+            continue
+        m_h = (ev_period_ids == pid) & is_hold
+        if not np.any(m_h):
+            continue
+
+        t2_h = ev["t2"][m_h].astype(np.float64)
+        q_h = ev["q_raw"][m_h].astype(np.float64)
+        tx_h = ev["trk_x"][m_h].astype(np.float64)
+        ty_h = ev["trk_y"][m_h].astype(np.float64)
+        vm_h = ev["valid_mask"][m_h]
+        am_h = ev["above_mip_mask"][m_h]
+        is_c0_h = ev["is_cat0"][m_h] == 1
+        w0_h = ev["w0"][m_h].astype(np.float64)
+        n_h = len(w0_h)
+
+        tb_p, tw_p, sg_p = _lookup_maps_period(pmap, per, tx_h, ty_h, q_h, out_dtype=np.float64)
+        tcal_h = t2_h - tb_p - tw_p
+        sig_h = sg_p
+
+        valid_mip_h = np.zeros((n_h, len(CHANNELS)), dtype=bool)
+        for c_idx, cname in enumerate(CHANNELS):
+            p_idx = CHANNEL_PLANE_IDX[c_idx]
+            px, py = tx_h[:, p_idx], ty_h[:, p_idx]
+            pos_ok = np.isfinite(px) & np.isfinite(py) & (np.abs(px) < 150.0) & (np.abs(py) < 150.0)
+            if cname == "Timing01":
+                pos_ok &= py < 10.0
+            elif cname == "Timing23":
+                pos_ok &= py > -10.0
+            v_bit = ((vm_h & (1 << c_idx)) != 0) & np.isfinite(tcal_h[:, c_idx]) & pos_ok
+            valid_mip_h[:, c_idx] = v_bit & ((am_h & (1 << c_idx)) != 0)
+
+        fits_h = _fit_speed_and_down_batch(tcal_h, sig_h, valid_mip_h, down_mask, prim_mask, return_w_down=False)
+        per_id_h = np.full(n_h, pid, dtype=np.uint8)
+        rows_p, max_mu_p = evaluate_single_muon_split_closure(
+            per_id_h,
+            t2_h,
+            tcal_h,
+            sig_h,
+            valid_mip_h,
+            fits_h,
+            is_c0_h,
+            w0_h,
+            down_mask,
+            sample_mask=None,
+            split_label="run_holdout",
+            min_events=min_events,
+        )
+        hold_rows.extend(rows_p)
+        max_abs_hold_mu = max(max_abs_hold_mu, max_mu_p)
+
+        # Stage 220 (BUG-3-ROOT): Per-channel y-slope & peak-to-valley flatness diagnostics
+        # strictly on the unseen 25%-holdout split (zero leakage from train calibration!)
+        if not np.any(is_c0_h):
             continue
         active_p = active_channels_for_period(per)
         flat_map = evaluate_spatial_flatness(
-            tcal_hold[m_hp], trk_y_all[m_hp], valid_mip[m_hp], w0_all[m_hp], active_p
+            tcal_h[is_c0_h], ty_h[is_c0_h], valid_mip_h[is_c0_h], w0_h[is_c0_h], active_p
         )
         for cname, fdict in flat_map.items():
             if math.isfinite(fdict["y_slope_ns_per_mm"]):
@@ -527,11 +744,18 @@ def run_independent_run_holdout_validation(
                 "peak_to_valley_ns": f"{fdict['peak_to_valley_ns']:.5f}",
                 "max_abs_bin_mu_ns": f"{fdict['max_abs_bin_mu_ns']:.5f}",
             })
-        m_fid = m_hp & np.isfinite(fits_hold["t0_down"]) & np.isfinite(r_fid_all) & (r_fid_all < 95.0)
+
+        v2_ok_h = np.isfinite(tx_h[:, 2]) & np.isfinite(ty_h[:, 2]) & (np.abs(tx_h[:, 2]) < 150.0) & (np.abs(ty_h[:, 2]) < 150.0)
+        tr_ok_h = np.isfinite(tx_h[:, 3]) & np.isfinite(ty_h[:, 3]) & (np.abs(tx_h[:, 3]) < 150.0) & (np.abs(ty_h[:, 3]) < 150.0)
+        r_v2_h = np.where(v2_ok_h, np.hypot(tx_h[:, 2], ty_h[:, 2]), np.nan)
+        r_tr_h = np.where(tr_ok_h, np.hypot(tx_h[:, 3], ty_h[:, 3]), np.nan)
+        r_fid_h = np.where(np.isfinite(r_v2_h), r_v2_h, r_tr_h)
+
+        m_fid = is_c0_h & np.isfinite(fits_h["t0_down"]) & np.isfinite(r_fid_h) & (r_fid_h < 95.0)
         if int(np.count_nonzero(m_fid)) < 20:
-            m_fid = m_hp & np.isfinite(fits_hold["t0_down"])
+            m_fid = is_c0_h & np.isfinite(fits_h["t0_down"])
         if int(np.count_nonzero(m_fid)) >= 20:
-            mu_t0, sig_t0, _ = _weighted_core_gauss(fits_hold["t0_down"][m_fid], w0_all[m_fid])
+            mu_t0, sig_t0, _ = _weighted_core_gauss(fits_h["t0_down"][m_fid], w0_h[m_fid])
             if math.isfinite(mu_t0):
                 max_abs_hold_mu_t0_down = max(max_abs_hold_mu_t0_down, abs(mu_t0))
                 holdout_t0_down_by_period[per] = {
@@ -541,6 +765,7 @@ def run_independent_run_holdout_validation(
                 }
 
     return {
+        "holdout_maps_source": holdout_maps_source,
         "holdout_split": split,
         "n_train_runs": len(train_runs),
         "n_holdout_runs": len(hold_runs),
@@ -563,7 +788,9 @@ def evaluate_paired_ps23_ab(
     is_c0: np.ndarray,
     ev_periods: np.ndarray,
 ) -> list[dict[str, Any]]:
-    """Paired A/B comparison of legacy (no PS2/3) vs default (with PS2/3) downstream masks on identical events."""
+    """Paired A/B comparison of legacy (no PS2/3) vs default (with PS2/3) downstream masks on identical events.
+    Evaluates one period at a time without storing (N, 14) w_down to keep RSS minimal.
+    """
     mask_leg = np.zeros(len(CHANNELS), dtype=bool)
     mask_leg[[2, 3, 4, 5, 6, 7, 8, 9, 12, 13]] = True
     mask_ps23 = mask_leg.copy()
@@ -573,18 +800,21 @@ def evaluate_paired_ps23_ab(
     prim_ps23 = mask_ps23.copy()
     prim_ps23[[0, 1]] = True
 
-    f_leg = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, mask_leg, prim_leg)
-    f_ps = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, mask_ps23, prim_ps23)
-
     ab_rows: list[dict[str, Any]] = []
     for per in PERIOD_ORDER:
-        m = is_c0 & (ev_periods == per)
-        if not np.any(m):
-            continue
-        ok_leg = m & np.isfinite(f_leg["t0_down"])
-        ok_ps = m & np.isfinite(f_ps["t0_down"])
-        both = ok_leg & ok_ps
+        m = is_c0 & _period_mask(ev_periods, per)
         n_m = int(np.count_nonzero(m))
+        if n_m == 0:
+            continue
+        f_leg = _fit_speed_and_down_batch(
+            tcal_all[m], sig_all[m], valid_mip[m], mask_leg, prim_leg, return_w_down=False
+        )
+        f_ps = _fit_speed_and_down_batch(
+            tcal_all[m], sig_all[m], valid_mip[m], mask_ps23, prim_ps23, return_w_down=False
+        )
+        ok_leg = np.isfinite(f_leg["t0_down"])
+        ok_ps = np.isfinite(f_ps["t0_down"])
+        both = ok_leg & ok_ps
         dt0 = f_ps["t0_down"][both] - f_leg["t0_down"][both]
         dsig = f_ps["sig_t0_down"][both] - f_leg["sig_t0_down"][both]
         ab_rows.append({
@@ -606,6 +836,14 @@ def main() -> None:
     parser.add_argument("--ref-offsets", default="AnalysisZipFramework/config/timing_calib/ref_offsets_run3.json")
     parser.add_argument("--pass1-tsv", default="workbook/stage212_timing_t1/pass1_run_offsets_summary.tsv")
     parser.add_argument("--tof-maps", default="AnalysisZipFramework/config/timing_calib/tof_maps_run3.json")
+    parser.add_argument(
+        "--holdout-tof-maps",
+        default="",
+        help=(
+            "Optional prebuilt holdout TOF maps JSON (e.g. tof_maps_run3_holdout75.json). "
+            "Verified fail-closed bit-for-bit against split_runs_train_holdout() before skipping refit."
+        ),
+    )
     parser.add_argument("--merged-calib", default="ntuples/timing_stage212/pass2_merged_calib_events.root")
     parser.add_argument("--unwrap-tsv", default="workbook/stage212_timing_t1/pass2_unwrap_audit.tsv")
     parser.add_argument("--out-dir", default="workbook/stage212_timing_t1")
@@ -628,40 +866,47 @@ def main() -> None:
     tot_calib_bytes = ref_size + tof_size
     print(f"[validate] Table sizes: ref_offsets={ref_size/1024:.1f} KB, tof_maps={tof_size/1024:.1f} KB, total={tot_calib_bytes/1024:.1f} KB")
 
-    # Load merged Pass 2 events + unwrap histograms
+    # Load merged Pass 2 events + unwrap histograms (keeping native float32 arrays)
     tf = uproot.open(args.merged_calib)
     read_cols = [
         "run", "is_cat0", "is_cat2", "is_cat3", "w0",
         "valid_mask", "above_mip_mask", "d12_trig_mm",
         "t2", "q_raw", "trk_x", "trk_y",
     ]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as decomp_ex:
-        ev = tf["calib_events"].arrays(
-            expressions=read_cols,
-            library="np",
-            decompression_executor=decomp_ex,
-        )
-    ev_periods = _period_for_run_vec(ev["run"])
+    if args.workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as decomp_ex:
+            ev = tf["calib_events"].arrays(
+                expressions=read_cols,
+                library="np",
+                decompression_executor=decomp_ex,
+            )
+    else:
+        ev = tf["calib_events"].arrays(expressions=read_cols, library="np")
 
-    # Compute calibrated t_cal and sigma_cal across all N events grouped by period
+    # Compact uint8 period IDs (16.8 MB vs 1.3 GB dtype=object strings)
+    ev_period_ids = period_id_for_run_vec(ev["run"])
+
+    # Keep bulk event arrays in native float32 (zero global float64 copies!)
     n_tot = len(ev["run"])
-    t2_all = ev["t2"].astype(np.float64)
-    q_all = ev["q_raw"].astype(np.float64)
-    trk_x_all = ev["trk_x"].astype(np.float64)
-    trk_y_all = ev["trk_y"].astype(np.float64)
+    t2_all = np.asarray(ev["t2"], dtype=np.float32)
+    q_all = np.asarray(ev["q_raw"], dtype=np.float32)
+    trk_x_all = np.asarray(ev["trk_x"], dtype=np.float32)
+    trk_y_all = np.asarray(ev["trk_y"], dtype=np.float32)
     valid_mask_all = ev["valid_mask"]
     above_mip_all = ev["above_mip_mask"]
 
-    tcal_all = np.full_like(t2_all, np.nan)
-    sig_all = np.full_like(t2_all, 0.35)
+    tcal_all = np.full((n_tot, len(CHANNELS)), np.nan, dtype=np.float32)
+    sig_all = np.full((n_tot, len(CHANNELS)), 0.35, dtype=np.float32)
 
-    for per in PERIOD_ORDER:
-        m = ev_periods == per
+    for pid, per in enumerate(PERIOD_ORDER):
+        m = ev_period_ids == pid
         if not np.any(m) or per not in tof_json["periods"]:
             continue
-        tb_p, tw_p, sg_p = _lookup_maps_period(tof_json["periods"][per], per, trk_x_all[m], trk_y_all[m], q_all[m])
-        tcal_all[m] = t2_all[m] - tb_p - tw_p
-        sig_all[m] = sg_p
+        tb_p, tw_p, sg_p = _lookup_maps_period(
+            tof_json["periods"][per], per, trk_x_all[m], trk_y_all[m], q_all[m], out_dtype=np.float64
+        )
+        tcal_all[m] = (t2_all[m].astype(np.float64) - tb_p - tw_p).astype(np.float32)
+        sig_all[m] = sg_p.astype(np.float32)
 
     # Valid & above-MIP matrix (N, 14) with fiducial/opposite-bar Timing protection
     valid_mip = np.zeros((n_tot, len(CHANNELS)), dtype=bool)
@@ -684,13 +929,13 @@ def main() -> None:
     prim_mask[0] = True
     prim_mask[1] = True
 
-    fits = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, down_mask, prim_mask)
+    fits = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, down_mask, prim_mask, return_w_down=False)
 
     # ── 1) Single-muon LOSO + Split-Station Closure & Run-Level Holdout ──────
     is_c0 = ev["is_cat0"] == 1
-    w0 = ev["w0"].astype(np.float64)
+    w0 = np.asarray(ev["w0"], dtype=np.float32)
     closure_1trk_rows, max_abs_mu = evaluate_single_muon_split_closure(
-        ev_periods, t2_all, tcal_all, sig_all, valid_mip, fits, is_c0, w0, down_mask,
+        ev_period_ids, t2_all, tcal_all, sig_all, valid_mip, fits, is_c0, w0, down_mask,
         sample_mask=None, split_label="in_sample", min_events=100,
     )
 
@@ -700,24 +945,58 @@ def main() -> None:
         writer.writerows(closure_1trk_rows)
     print(f"[validate] 1-track LOSO+split closure: max |mu_cal| across primary scintillators = {max_abs_mu:.5f} ns")
 
-    # Independent run-level holdout validation (P2 fix: no in-sample-only closure!)
+    # Independent run-level holdout validation (reuses prebuilt holdout maps ONLY after fail-closed check!)
     holdout_summary: dict[str, Any] = {"enabled": False}
     if args.holdout_fraction > 0.0:
+        prebuilt_holdout_json: dict[str, Any] | None = None
+        strict_prebuilt = True
+        need_refit_cols = True
+
+        if args.holdout_tof_maps:
+            with open(args.holdout_tof_maps) as f:
+                prebuilt_holdout_json = json.load(f)
+            strict_prebuilt = True
+            need_refit_cols = False
+        else:
+            # Auto-detect if --tof-maps itself already carries a matching holdout_split
+            expected_split_probe = split_runs_train_holdout(
+                ev["run"], holdout_fraction=args.holdout_fraction, seed=args.holdout_seed
+            )
+            try:
+                validate_prebuilt_holdout_tof_maps(
+                    tof_json, expected_split_probe,
+                    holdout_fraction=args.holdout_fraction,
+                    holdout_seed=args.holdout_seed,
+                )
+                prebuilt_holdout_json = tof_json
+                strict_prebuilt = True
+                need_refit_cols = False
+                print("[validate] Auto-detected matching holdout_split in --tof-maps; skipping redundant refit.")
+            except ValueError:
+                prebuilt_holdout_json = None
+                strict_prebuilt = False
+                need_refit_cols = True
+
         hold_ev = dict(ev)
-        # Load optional Pass-2 columns if present in merged calib file for faithful refit on train runs
-        for extra_col in (
-            "is_cat1", "w1", "dig2_mask",
-            "Timing0_bcidtime", "Timing1_bcidtime", "Timing2_bcidtime", "Timing3_bcidtime",
-            "Timing0_status", "Timing1_status", "Timing2_status", "Timing3_status",
-            "x_at_Timing",
-        ):
-            if extra_col in tf["calib_events"]:
-                hold_ev[extra_col] = tf["calib_events"][extra_col].array(library="np")
+        if need_refit_cols:
+            # Load optional Pass-2 columns only when falling back to refit on train runs
+            for extra_col in (
+                "is_cat1", "w1", "dig2_mask",
+                "Timing0_bcidtime", "Timing1_bcidtime", "Timing2_bcidtime", "Timing3_bcidtime",
+                "Timing0_status", "Timing1_status", "Timing2_status", "Timing3_status",
+                "x_at_Timing",
+            ):
+                if extra_col in tf["calib_events"]:
+                    hold_ev[extra_col] = tf["calib_events"][extra_col].array(library="np")
+
         holdout_res = run_independent_run_holdout_validation(
             hold_ev,
             holdout_fraction=args.holdout_fraction,
             holdout_seed=args.holdout_seed,
+            holdout_tof_json=prebuilt_holdout_json,
+            strict_holdout_tof=strict_prebuilt,
         )
+        del hold_ev
         if holdout_res["rows"]:
             with open(out_dir / "closure_holdout_summary.tsv", "w", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=list(holdout_res["rows"][0].keys()), delimiter="\t")
@@ -732,6 +1011,7 @@ def main() -> None:
                 writer.writerows(holdout_res["spatial_flatness_rows"])
         holdout_summary = {
             "enabled": True,
+            "holdout_maps_source": holdout_res["holdout_maps_source"],
             "holdout_fraction": args.holdout_fraction,
             "holdout_seed": args.holdout_seed,
             "n_train_runs": holdout_res["n_train_runs"],
@@ -745,7 +1025,8 @@ def main() -> None:
             "holdout_t0_down_by_period": holdout_res["holdout_t0_down_by_period"],
         }
         print(
-            f"[validate] Independent run-holdout closure: n_hold_runs={holdout_res['n_holdout_runs']} "
+            f"[validate] Independent run-holdout closure ({holdout_res['holdout_maps_source']}): "
+            f"n_hold_runs={holdout_res['n_holdout_runs']} "
             f"max |mu_holdout|={holdout_res['max_abs_holdout_mu_ns']:.5f} ns "
             f"max |y_slope|={holdout_res['max_abs_holdout_y_slope_ns_per_mm']:.6f} ns/mm "
             f"max P2V={holdout_res['max_holdout_peak_to_valley_ns']:.4f} ns "
@@ -754,12 +1035,16 @@ def main() -> None:
 
     # Also emit in-sample per-channel y-slope & peak-to-valley flatness diagnostics
     insample_flat_rows: list[dict[str, Any]] = []
-    for per in PERIOD_ORDER:
-        mp = is_c0 & (ev_periods == per)
+    for pid, per in enumerate(PERIOD_ORDER):
+        mp = is_c0 & (ev_period_ids == pid)
         if not np.any(mp):
             continue
         fmap = evaluate_spatial_flatness(
-            tcal_all[mp], trk_y_all[mp], valid_mip[mp], w0[mp], active_channels_for_period(per)
+            tcal_all[mp].astype(np.float64),
+            trk_y_all[mp].astype(np.float64),
+            valid_mip[mp],
+            w0[mp].astype(np.float64),
+            active_channels_for_period(per),
         )
         for cname, fdict in fmap.items():
             insample_flat_rows.append({
@@ -780,7 +1065,7 @@ def main() -> None:
             writer.writerows(insample_flat_rows)
 
     # Paired A/B evaluation of legacy vs PS2/3 downstream mask on identical cat0 cohort
-    ps23_ab_rows = evaluate_paired_ps23_ab(tcal_all, sig_all, valid_mip, is_c0, ev_periods)
+    ps23_ab_rows = evaluate_paired_ps23_ab(tcal_all, sig_all, valid_mip, is_c0, ev_period_ids)
     if ps23_ab_rows:
         with open(out_dir / "closure_ps23_ab_summary.tsv", "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(ps23_ab_rows[0].keys()), delimiter="\t")
@@ -795,14 +1080,16 @@ def main() -> None:
         m_nt = cat_flag & in_time
         for cname in ("VetoNu0", "VetoNu1", "Veto10", "Veto20", "Veto21", "Timing01", "Timing23", "Preshower0", "Muon0"):
             c_idx = CH_TO_IDX[cname]
-            w_c = fits["w_down"][m_nt, c_idx] if down_mask[c_idx] else 0.0
+            w_c = _get_w_down_col(fits, valid_mip, sig_all, down_mask, m_nt, c_idx)
+            tc_c = tcal_all[m_nt, c_idx].astype(np.float64, copy=False)
+            sg_c = sig_all[m_nt, c_idx].astype(np.float64, copy=False)
             sum_wl = fits["sum_wd"][m_nt] - w_c
-            sum_wtl = fits["sum_wtd"][m_nt] - (w_c * tcal_all[m_nt, c_idx] if down_mask[c_idx] else 0.0)
+            sum_wtl = fits["sum_wtd"][m_nt] - (w_c * tc_c if down_mask[c_idx] else 0.0)
             n_l = fits["n_down"][m_nt] - (1 if down_mask[c_idx] else 0) * (valid_mip[m_nt, c_idx].astype(np.int32))
             ok = valid_mip[m_nt, c_idx] & (n_l >= 2) & (sum_wl > 0)
             if np.count_nonzero(ok) < 40:
                 continue
-            pull = (tcal_all[m_nt, c_idx][ok] - sum_wtl[ok] / sum_wl[ok]) / np.sqrt(sig_all[m_nt, c_idx][ok] ** 2 + 1.0 / sum_wl[ok])
+            pull = (tc_c[ok] - sum_wtl[ok] / sum_wl[ok]) / np.sqrt(sg_c[ok] ** 2 + 1.0 / sum_wl[ok])
             mu_p, sig_p, _ = _weighted_core_gauss(pull, np.ones_like(pull))
             if ntrk == 2 and cname in ("VetoNu0", "VetoNu1", "Veto10", "Veto20", "Timing01", "Timing23") and not (0.88 <= sig_p <= 1.12):
                 mt_pulls_ok = False
@@ -820,13 +1107,15 @@ def main() -> None:
             md = (d12 >= lo) & (d12 < hi)
             for cname in ("VetoNu0", "Veto20"):
                 c_idx = CH_TO_IDX[cname]
-                w_c = fits["w_down"][m_nt, c_idx] if down_mask[c_idx] else 0.0
+                w_c = _get_w_down_col(fits, valid_mip, sig_all, down_mask, m_nt, c_idx)
+                tc_c = tcal_all[m_nt, c_idx].astype(np.float64, copy=False)
+                sg_c = sig_all[m_nt, c_idx].astype(np.float64, copy=False)
                 sum_wl = fits["sum_wd"][m_nt] - w_c
-                sum_wtl = fits["sum_wtd"][m_nt] - (w_c * tcal_all[m_nt, c_idx] if down_mask[c_idx] else 0.0)
+                sum_wtl = fits["sum_wtd"][m_nt] - (w_c * tc_c if down_mask[c_idx] else 0.0)
                 ok = md & valid_mip[m_nt, c_idx] & (sum_wl > 0)
                 if np.count_nonzero(ok) < 25:
                     continue
-                pull = (tcal_all[m_nt, c_idx][ok] - sum_wtl[ok] / sum_wl[ok]) / np.sqrt(sig_all[m_nt, c_idx][ok] ** 2 + 1.0 / sum_wl[ok])
+                pull = (tc_c[ok] - sum_wtl[ok] / sum_wl[ok]) / np.sqrt(sg_c[ok] ** 2 + 1.0 / sum_wl[ok])
                 mu_p, sig_p, _ = _weighted_core_gauss(pull, np.ones_like(pull))
                 mt_rows.append({
                     "n_long_tracks": ntrk,
@@ -849,20 +1138,22 @@ def main() -> None:
     back_mask[[2, 3, 4, 5, 6, 7, 8, 9]] = True
     back_prim_mask = back_mask.copy()
     back_prim_mask[[0, 1]] = True
-    fits_noback_mups = _fit_speed_and_down_batch(tcal_all, sig_all, valid_mip, back_mask, back_prim_mask)
+    fits_noback_mups = _fit_speed_and_down_batch(
+        tcal_all, sig_all, valid_mip, back_mask, back_prim_mask, return_w_down=False
+    )
 
     for label, mask_ev, fdict in [
         ("Run3_all_cat0", is_c0, fits),
         ("Run3_back_subset_cat0", is_c0, fits_noback_mups),
         ("Run_14647", is_c0 & (ev["run"] == 14647), fits),
         ("Run_16023", is_c0 & (ev["run"] == 16023), fits),
-        ("Period_2025", is_c0 & (ev_periods == "2025"), fits),
-        ("Period_2026", is_c0 & (ev_periods == "2026"), fits),
+        ("Period_2025", is_c0 & (ev_period_ids == PERIOD_TO_ID["2025"]), fits),
+        ("Period_2026", is_c0 & (ev_period_ids == PERIOD_TO_ID["2026"]), fits),
     ]:
         ok = mask_ev & fdict["ok_sp"] & np.isfinite(fdict["beta"]) & (fdict["beta"] > 0.7) & (fdict["beta"] < 1.3)
         if np.count_nonzero(ok) < 20:
             continue
-        mu_b, sig_b = _core_gauss_unitless(fdict["beta"][ok], w0[ok])
+        mu_b, sig_b = _core_gauss_unitless(fdict["beta"][ok], w0[ok].astype(np.float64))
         chi2_ndof = fdict["chi2_sp"][ok] / np.maximum(fdict["ndof_sp"][ok], 1)
         speed_rows.append({
             "sample": label,
@@ -875,18 +1166,22 @@ def main() -> None:
 
     # Circular cone area-weighted lookup vs point lookup on VetoNu0 (2024_CaloNu cat0)
     cone_results: dict[str, Any] = {}
-    m_vn_test = is_c0 & (ev_periods == "2024_CaloNu") & valid_mip[:, 0] & (fits["n_down"] >= 3)
-    idx_vn = np.where(m_vn_test)[0][:20000]
+    m_vn_test = is_c0 & (ev_period_ids == PERIOD_TO_ID["2024_CaloNu"]) & valid_mip[:, 0] & (fits["n_down"] >= 3)
+    idx_vn = np.flatnonzero(m_vn_test)[:20000]
     if len(idx_vn) >= 200:
         t0_vn = fits["t0_down"][idx_vn]
         s0_vn = fits["sig_t0_down"][idx_vn]
         # Point lookup pull
-        p_pt = (tcal_all[idx_vn, 0] - t0_vn) / np.sqrt(sig_all[idx_vn, 0] ** 2 + s0_vn ** 2)
+        p_pt = (tcal_all[idx_vn, 0].astype(np.float64) - t0_vn) / np.sqrt(sig_all[idx_vn, 0].astype(np.float64) ** 2 + s0_vn ** 2)
         mu_pt, sig_pt, _ = _weighted_core_gauss(p_pt, np.ones_like(p_pt))
         cone_results["point_R0"] = (round(mu_pt, 4), round(sig_pt, 4))
         cd_vn0 = tof_json["periods"]["2024_CaloNu"]["channels"]["VetoNu0"]
+        t2_vn = t2_all[idx_vn, 0].astype(np.float64)
+        q_vn = q_all[idx_vn, 0].astype(np.float64)
+        tx_vn = trk_x_all[idx_vn, 0].astype(np.float64)
+        ty_vn = trk_y_all[idx_vn, 0].astype(np.float64)
         for R_mm in (15.0, 30.0, 50.0):
-            tc_c, sc_c = _circular_cone_lookup(cd_vn0, t2_all[idx_vn, 0], q_all[idx_vn, 0], trk_x_all[idx_vn, 0], trk_y_all[idx_vn, 0], R_mm)
+            tc_c, sc_c = _circular_cone_lookup(cd_vn0, t2_vn, q_vn, tx_vn, ty_vn, R_mm)
             p_c = (tc_c - t0_vn) / np.sqrt(sc_c ** 2 + s0_vn ** 2)
             mu_c, sig_c, _ = _weighted_core_gauss(p_c, np.ones_like(p_c))
             cone_results[f"cone_R{int(R_mm)}"] = (round(mu_c, 4), round(sig_c, 4))
@@ -1088,12 +1383,14 @@ def main() -> None:
     p_edges = np.linspace(-4.0, 4.0, 41)
     for cname in ("VetoNu0", "Veto10", "Veto20", "Timing01"):
         c_idx = CH_TO_IDX[cname]
-        w_c = fits["w_down"][m2, c_idx] if down_mask[c_idx] else 0.0
+        w_c = _get_w_down_col(fits, valid_mip, sig_all, down_mask, m2, c_idx)
+        tc_c = tcal_all[m2, c_idx].astype(np.float64, copy=False)
+        sg_c = sig_all[m2, c_idx].astype(np.float64, copy=False)
         sum_wl = fits["sum_wd"][m2] - w_c
-        sum_wtl = fits["sum_wtd"][m2] - (w_c * tcal_all[m2, c_idx] if down_mask[c_idx] else 0.0)
+        sum_wtl = fits["sum_wtd"][m2] - (w_c * tc_c if down_mask[c_idx] else 0.0)
         ok = valid_mip[m2, c_idx] & (sum_wl > 0)
         if np.count_nonzero(ok) >= 40:
-            pull = (tcal_all[m2, c_idx][ok] - sum_wtl[ok] / sum_wl[ok]) / np.sqrt(sig_all[m2, c_idx][ok] ** 2 + 1.0 / sum_wl[ok])
+            pull = (tc_c[ok] - sum_wtl[ok] / sum_wl[ok]) / np.sqrt(sg_c[ok] ** 2 + 1.0 / sum_wl[ok])
             mu_p, sig_p, _ = _weighted_core_gauss(pull, np.ones_like(pull))
             axes[0].hist(pull, bins=p_edges, density=True, histtype="step", linewidth=1.6, label=f"{cname}: $\\mu={mu_p:+.2f},\\ \\sigma={sig_p:.2f}$")
     xs_u = np.linspace(-4, 4, 200)

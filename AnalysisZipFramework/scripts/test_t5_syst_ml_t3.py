@@ -910,6 +910,389 @@ class TestT5SystMlT3(unittest.TestCase):
         self.assertAlmostEqual(cat_ids_u[0], 50.0, places=6)
         self.assertEqual(sc_u["anomaly_accounting_s1_fail"]["electronic_noise_no_g4"], 2)
 
+    # ------------------------------------------------------------------
+    # (7) WP4B: Vectorized 30x30x66 Jacobian, Asimov GLS Toys, Bootstrap & Decoupled Loaders
+    # ------------------------------------------------------------------
+    def test_07_t5_vectorized_jacobian_and_toys_parity(self) -> None:
+        import importlib.util
+
+        rng = np.random.default_rng(20261208)
+
+        # Ensure use_numba=True actually compiles/uses Numba when numba is installed (no silent fallback!)
+        if importlib.util.find_spec("numba") is not None:
+            self.assertIsNotNone(t5._get_numba_jacobian_kernels())
+
+        # 7a. 30x30x66 Jacobian accumulator parity (Numba @njit & pure-NumPy fallback vs naive reference)
+        # Includes adversarial edge cases: NaN/+Inf/-Inf weights, OOB bins (< -1, >= 30), genie_class == 0
+        n_ev = 1800
+        n_wps = 5
+        n_k = 66
+        wp_bitmask = rng.integers(0, 1 << n_wps, size=n_ev, dtype=np.uint64)
+        reco_bin30 = rng.integers(-3, 33, size=n_ev, dtype=np.int32)
+        truth_bin30 = rng.integers(-3, 33, size=n_ev, dtype=np.int32)
+        genie_class = rng.choice(np.array([0, 1, 2, 3], dtype=np.int32), size=n_ev, p=[0.08, 0.64, 0.18, 0.10])
+        weights_66 = rng.uniform(-0.15, 1.85, size=(n_ev, n_k)).astype(np.float64)
+        weights_66[rng.random((n_ev, n_k)) < 0.20] = 0.0
+        # Inject NaN, +Inf, -Inf weights on active events
+        weights_66[0, 0] = np.nan
+        weights_66[1, 1] = np.inf
+        weights_66[2, 2] = -np.inf
+        weights_66[3, 5] = np.inf
+        wp_bitmask[:4] = np.uint64(0x1F)
+        reco_bin30[:4] = np.array([0, 1, 2, 3], dtype=np.int32)
+        truth_bin30[:4] = np.array([0, 1, 2, 3], dtype=np.int32)
+        genie_class[:4] = np.array([1, 1, 2, 3], dtype=np.int32)
+
+        # Naive reference loops (exact finite FP64 definition)
+        Y_ref = np.zeros((n_wps, 30, 30, n_k), dtype=np.float64)
+        B_nf_ref = np.zeros((n_wps, 30, n_k), dtype=np.float64)
+        B_ot_ref = np.zeros((n_wps, 30, n_k), dtype=np.float64)
+        Y_allcls_ref = np.zeros((n_wps, 30, 30, n_k), dtype=np.float64)
+        for i in range(n_ev):
+            bm = int(wp_bitmask[i])
+            if bm == 0:
+                continue
+            r = int(reco_bin30[i])
+            if r < 0 or r >= 30:
+                continue
+            t = int(truth_bin30[i])
+            gc = int(genie_class[i])
+            wpos = np.where(np.isfinite(weights_66[i]) & (weights_66[i] > 0.0), weights_66[i], 0.0)
+            for w in range(n_wps):
+                if (bm >> w) & 1:
+                    if 0 <= t < 30:
+                        Y_allcls_ref[w, r, t, :] += wpos
+                    if gc == 1 and 0 <= t < 30:
+                        Y_ref[w, r, t, :] += wpos
+                    elif gc == 2:
+                        B_nf_ref[w, r, :] += wpos
+                    elif gc >= 3:
+                        B_ot_ref[w, r, :] += wpos
+
+        for use_nb in (True, False):
+            Y_got, B_nf_got, B_ot_got = t5.accumulate_30bin_jacobian(
+                wp_bitmask,
+                reco_bin30,
+                truth_bin30,
+                weights_66,
+                n_wps=n_wps,
+                genie_class=genie_class,
+                use_numba=use_nb,
+            )
+            self.assertEqual(Y_got.shape, (n_wps, 30, 30, n_k))
+            self.assertTrue(np.all(np.isfinite(Y_got)))
+            self.assertTrue(np.all(np.isfinite(B_nf_got)))
+            self.assertTrue(np.all(np.isfinite(B_ot_got)))
+            self.assertLess(float(np.max(np.abs(Y_got - Y_ref))), 1e-12)
+            self.assertLess(float(np.max(np.abs(B_nf_got - B_nf_ref))), 1e-12)
+            self.assertLess(float(np.max(np.abs(B_ot_got - B_ot_ref))), 1e-12)
+
+            Y_only = t5.accumulate_30bin_jacobian(
+                wp_bitmask,
+                reco_bin30,
+                truth_bin30,
+                weights_66,
+                n_wps=n_wps,
+                genie_class=None,
+                use_numba=use_nb,
+            )
+            self.assertEqual(Y_only.shape, (n_wps, 30, 30, n_k))
+            self.assertTrue(np.all(np.isfinite(Y_only)))
+            self.assertLess(float(np.max(np.abs(Y_only - Y_allcls_ref))), 1e-12)
+
+        # High bitmask edge case: n_wps=64 with bit 63 (uint64 MSB) set
+        bm_hi = np.array([np.uint64(1) << np.uint64(63), (np.uint64(1) << np.uint64(63)) | np.uint64(1)], dtype=np.uint64)
+        rb_hi = np.array([4, 4], dtype=np.int32)
+        tb_hi = np.array([9, 9], dtype=np.int32)
+        gc_hi = np.array([1, 1], dtype=np.int32)
+        wk_hi = np.array([[1.25, 0.5], [2.75, 1.5]], dtype=np.float64)
+        for use_nb in (True, False):
+            Y_hi, _, _ = t5.accumulate_30bin_jacobian(bm_hi, rb_hi, tb_hi, wk_hi, n_wps=64, genie_class=gc_hi, use_numba=use_nb)
+            self.assertEqual(Y_hi.shape, (64, 30, 30, 2))
+            self.assertAlmostEqual(float(Y_hi[63, 4, 9, 0]), 4.0, places=12)
+            self.assertAlmostEqual(float(Y_hi[63, 4, 9, 1]), 2.0, places=12)
+            self.assertAlmostEqual(float(Y_hi[0, 4, 9, 0]), 2.75, places=12)
+            self.assertAlmostEqual(float(Y_hi[62, 4, 9, 0]), 0.0, places=12)
+
+        # 7b. Run-indexed sparse 30x30xK accumulator parity (Numba & pure-NumPy vs naive reference)
+        # Includes unused run with +Inf/NaN/-Inf weights (tests zero BLAS 0*inf NaN poisoning) & OOB run_idx!
+        n_runs = 12
+        n_k_run = 22
+        run_idx = rng.integers(0, n_runs - 1, size=n_ev, dtype=np.int32)  # run 11 unused!
+        run_idx[10] = -1
+        run_idx[11] = n_runs
+        run_idx[12] = 999
+        run_weights_rk = rng.uniform(0.0, 2.5, size=(n_runs, n_k_run)).astype(np.float64)
+        run_weights_rk[rng.random((n_runs, n_k_run)) < 0.45] = 0.0
+        run_weights_rk[n_runs - 1, :] = np.inf  # unused run poisoned with +Inf
+        run_weights_rk[0, 0] = np.inf
+        run_weights_rk[1, 1] = np.nan
+        run_weights_rk[2, 2] = -np.inf
+
+        valid_r = (run_idx >= 0) & (run_idx < n_runs)
+        dense_run_w = np.zeros((n_ev, n_k_run), dtype=np.float64)
+        dense_run_w[valid_r] = run_weights_rk[run_idx[valid_r]]
+        Y_run_ref, B_nf_run_ref, B_ot_run_ref = t5.accumulate_30bin_jacobian(
+            wp_bitmask,
+            reco_bin30,
+            truth_bin30,
+            dense_run_w,
+            n_wps=n_wps,
+            genie_class=genie_class,
+            use_numba=False,
+        )
+        for use_nb in (True, False):
+            Y_r, B_nf_r, B_ot_r = t5.accumulate_30bin_jacobian_by_run(
+                wp_bitmask,
+                reco_bin30,
+                truth_bin30,
+                genie_class,
+                run_idx,
+                run_weights_rk,
+                n_wps=n_wps,
+                use_numba=use_nb,
+            )
+            self.assertTrue(np.all(np.isfinite(Y_r)))
+            self.assertTrue(np.all(np.isfinite(B_nf_r)))
+            self.assertTrue(np.all(np.isfinite(B_ot_r)))
+            self.assertLess(float(np.max(np.abs(Y_r - Y_run_ref))), 1e-12)
+            self.assertLess(float(np.max(np.abs(B_nf_r - B_nf_run_ref))), 1e-12)
+            self.assertLess(float(np.max(np.abs(B_ot_r - B_ot_run_ref))), 1e-12)
+
+            # Empty run-weight matrix (n_runs == 0) returns exact zeros safely
+            Y_e, B_nf_e, B_ot_e = t5.accumulate_30bin_jacobian_by_run(
+                wp_bitmask,
+                reco_bin30,
+                truth_bin30,
+                genie_class,
+                run_idx,
+                np.zeros((0, n_k_run), dtype=np.float64),
+                n_wps=n_wps,
+                use_numba=use_nb,
+            )
+            self.assertEqual(float(np.max(np.abs(Y_e))), 0.0)
+            self.assertEqual(float(np.max(np.abs(B_nf_e))), 0.0)
+            self.assertEqual(float(np.max(np.abs(B_ot_e))), 0.0)
+
+        # 7c. Vectorized Asimov GLS toys (evaluate_gls_toys_batch) parity vs naive per-toy loop (<1e-12)
+        Y_nom = np.diag(np.full(30, 110.0)) + 3.5 * np.diag(np.ones(29), 1) + 3.5 * np.diag(np.ones(29), -1)
+        Y_nom[:, 7] = 0.0  # unidentifiable truth bin edge case
+        den30_tot = np.maximum(np.sum(Y_nom, axis=0) * 2.5, 1.0)
+        den30_tot[7] = 40.0
+        cov_res = t5.build_30bin_covariance_and_diagnostics(
+            Y_nom=Y_nom,
+            B_nu_nonfid=np.full(30, 4.0),
+            B_nu_other=np.full(30, 1.5),
+            B_mu_zb=np.full(30, 0.25),
+            den30_tot=den30_tot,
+            den30_box=0.90 * den30_tot,
+            den30_lead=0.10 * den30_tot,
+            nuisances=[
+                ("G4_0", "Geant4_Albedo", 0.025 * np.sum(Y_nom, axis=1)),
+                ("Timing_0", "Timing_Calib", 0.012 * np.sum(Y_nom, axis=1) * np.linspace(-1.0, 1.0, 30)),
+            ],
+        )
+        active_idx = np.flatnonzero(np.asarray(cov_res["identifiable_mask"], dtype=bool))
+        n_eff = len(active_idx)
+        Y_sub = cov_res["Y_ik"][:, active_idx]
+        J_nuis = cov_res["J_nuis"]
+        nu_nom = cov_res["nu_nom"]
+        den_id = cov_res["den30_tot"][active_idx]
+        W_inv = np.where(nu_nom > 0.0, 1.0 / np.maximum(nu_nom, 1e-9), 0.0)
+        J_full_sub = np.hstack([Y_sub, J_nuis])
+        cov_full_sub = np.linalg.pinv(cov_res["H_full_sub"], rcond=1e-12)
+        K_proj = (cov_full_sub[:n_eff, :] @ J_full_sub.T) * W_inv[None, :]
+
+        n_toys = 400
+        n_obs_30xT = rng.poisson(np.maximum(nu_nom[:, None], 0.0), size=(30, n_toys)).astype(np.float64)
+        mu_batch, S_batch = t5.evaluate_gls_toys_batch(K_proj, nu_nom, den_id, n_obs_30xT)
+        mu_loop = np.empty((n_eff, n_toys), dtype=np.float64)
+        S_loop = np.empty(n_toys, dtype=np.float64)
+        for t in range(n_toys):
+            mu_t = 1.0 + K_proj @ (n_obs_30xT[:, t] - nu_nom)
+            mu_loop[:, t] = mu_t
+            S_loop[t] = float(np.dot(den_id, mu_t))
+        self.assertLess(float(np.max(np.abs(mu_batch - mu_loop))), 1e-12)
+        self.assertLess(float(np.max(np.abs(S_batch - S_loop) / np.maximum(np.abs(S_loop), 1.0))), 1e-13)
+        self.assertLess(float(np.max(np.abs(S_batch - S_loop))), 1e-10)
+
+        # L_nuis == 0 (stat-only) GLS toys broadcasting regression test (unpaired & paired)
+        cov_res_no_nuis = t5.build_30bin_covariance_and_diagnostics(
+            Y_nom=Y_nom,
+            B_nu_nonfid=np.full(30, 4.0),
+            B_nu_other=np.full(30, 1.5),
+            B_mu_zb=np.full(30, 0.25),
+            den30_tot=den30_tot,
+            den30_box=0.90 * den30_tot,
+            den30_lead=0.10 * den30_tot,
+            nuisances=[],
+        )
+        self.assertEqual(cov_res_no_nuis["J_nuis"].shape[1], 0)
+        toys_unpaired_0 = t5.run_paired_bootstrap_and_coverage_toys(
+            cov_res=cov_res_no_nuis, n_toys=100, seed=20261210,
+        )
+        ct0 = toys_unpaired_0["coverage_toys"]
+        self.assertEqual(ct0["n_toys"], 100)
+        self.assertGreater(ct0["tot_yield_cov68_pct"], 40.0)
+        self.assertGreater(ct0["tot_yield_cov95_pct"], 75.0)
+        self.assertGreater(ct0["mean_bin_cov68_pct"], 40.0)
+        toys_paired_0 = t5.run_paired_bootstrap_and_coverage_toys(
+            cov_res=cov_res_no_nuis, cov_res_s0=cov_res_no_nuis, n_toys=100, seed=20261211,
+        )
+        self.assertEqual(toys_paired_0["paired_unfolded_toy_diff"]["delta_S_unfolded_std"], 0.0)
+        self.assertGreater(toys_paired_0["coverage_toys"]["tot_yield_cov68_pct"], 40.0)
+
+        # 7d. Chunked paired bootstrap exact RNG & statistical parity vs naive scalar loop (<1e-12)
+        n_par_tot = 450
+        p_keys = np.repeat(np.arange(n_par_tot, dtype=np.int64), 2)
+        w_mc = rng.uniform(0.4, 1.8, size=len(p_keys))
+        m_s0 = rng.random(len(p_keys)) < 0.55
+        m_s1 = m_s0 | (rng.random(len(p_keys)) < 0.18)
+        n_boot = 120
+        boot_seed = 20261209
+        total_xsec_norm = 1250.0
+        res_vec = t5.run_paired_bootstrap_and_coverage_toys(
+            parent_keys=p_keys,
+            weights_mc=w_mc,
+            mask_s0=m_s0,
+            mask_s1=m_s1,
+            total_xsec_norm=total_xsec_norm,
+            n_bootstrap=n_boot,
+            cov_res=cov_res,
+            cov_res_s0=cov_res,
+            n_toys=100,
+            seed=boot_seed,
+        )
+        # Naive scalar reference using identical seed & exact multinomial stream
+        rng_ref = np.random.default_rng(boot_seed)
+        _, inv_p = np.unique(p_keys, return_inverse=True)
+        n_par = int(np.max(inv_p)) + 1
+        s0_per_p = np.bincount(inv_p, weights=np.where(m_s0, w_mc, 0.0), minlength=n_par)
+        s1_per_p = np.bincount(inv_p, weights=np.where(m_s1, w_mc, 0.0), minlength=n_par)
+        diff_per_p = s1_per_p - s0_per_p
+        pvals = np.full(n_par, 1.0 / n_par, dtype=np.float64)
+        boot_ref = np.empty(n_boot, dtype=np.float64)
+        for b in range(n_boot):
+            mult = rng_ref.multinomial(n_par, pvals)
+            boot_ref[b] = float(np.dot(mult, diff_per_p))
+        pb = res_vec["paired_bootstrap"]
+        self.assertLess(abs(pb["delta_S_nominal"] - float(np.sum(diff_per_p))), 1e-12)
+        self.assertLess(abs(pb["delta_S_mean"] - float(np.mean(boot_ref))), 1e-12)
+        self.assertLess(abs(pb["delta_S_std"] - float(np.std(boot_ref, ddof=1))), 1e-12)
+        self.assertLess(abs(pb["delta_S_ci68"][0] - float(np.percentile(boot_ref, 16.0))), 1e-12)
+        self.assertLess(abs(pb["delta_S_ci68"][1] - float(np.percentile(boot_ref, 84.0))), 1e-12)
+        self.assertLess(abs(pb["delta_S_ci95"][0] - float(np.percentile(boot_ref, 2.5))), 1e-12)
+        self.assertLess(abs(pb["delta_S_ci95"][1] - float(np.percentile(boot_ref, 97.5))), 1e-12)
+        self.assertLess(abs(pb["delta_xsec_std"] - float(np.std(boot_ref / total_xsec_norm, ddof=1))), 1e-12)
+        self.assertEqual(res_vec["paired_unfolded_toy_diff"]["delta_S_unfolded_std"], 0.0)
+
+        # 7e. --skip-wp-scan / --frozen-wps-json & --load-f7-dir smoke & negative validation checks
+        import xgboost as xgb
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            wp_payload = {
+                "frozen_wps": {
+                    "S0": {"name": "S0_ZoneA", "strategy": "S0"},
+                    "WP_Primary": {
+                        "name": "S1_t2_2p5_t1_4p0_tmax16_w12_Qlt180",
+                        "strategy": "S1",
+                        "t2": 2.5,
+                        "t1": 4.0,
+                        "tmax": 16.0,
+                        "wmax": 12.0,
+                        "q2hit_max": 180.0,
+                    },
+                    "WP_Strict": {
+                        "name": "S1_t2_3p0_t1_inf_tmax16_w12_Qlt150",
+                        "strategy": "S1",
+                        "t2": 3.0,
+                        "t1": 999.0,
+                        "tmax": 16.0,
+                        "wmax": 12.0,
+                        "q2hit_max": 150.0,
+                    },
+                    "WP_S2": {
+                        "name": "S2_dchi2_10_z2_2p5_z1_4p0_tmax16_w12_Qlt180",
+                        "strategy": "S2",
+                        "dchi2": 10.0,
+                        "z2": 2.5,
+                        "z1": 4.0,
+                        "tmax": 16.0,
+                        "wmax": 12.0,
+                        "q2hit_max": 180.0,
+                    },
+                },
+                "s1_frontier_meets_budget": True,
+                "s1_frontier_bottleneck": "none",
+                "s3_benchmark": {"auc_delayed_support": 0.91},
+            }
+            wp_json = td_path / "t5_summary.json"
+            wp_json.write_text(json.dumps(wp_payload))
+            loaded_wps = t5.load_frozen_wps_from_json(wp_json)
+            self.assertEqual(loaded_wps["frozen_wps"]["WP_Primary"]["t2"], 2.5)
+            self.assertEqual(loaded_wps["frozen_wps"]["WP_S2"]["dchi2"], 10.0)
+            self.assertTrue(loaded_wps["s1_frontier_meets_budget"])
+            self.assertEqual(loaded_wps["s3_benchmark"]["auc_delayed_support"], 0.91)
+
+            with self.assertRaises(FileNotFoundError):
+                t5.load_frozen_wps_from_json(td_path / "does_not_exist.json")
+            bad_json = td_path / "bad_t5_summary.json"
+            bad_json.write_text(json.dumps({"frozen_wps": {"S0": {"name": "S0", "strategy": "S0"}}}))
+            with self.assertRaises(ValueError):
+                t5.load_frozen_wps_from_json(bad_json)
+            # Negative test: WP_S2 missing dchi2/z2/z1 must fail closed!
+            bad_s2_payload = json.loads(json.dumps(wp_payload))
+            bad_s2_payload["frozen_wps"]["WP_S2"] = {"name": "S2_bad", "strategy": "S2", "t2": 2.5, "t1": 4.0}
+            bad_s2_json = td_path / "bad_s2_t5_summary.json"
+            bad_s2_json.write_text(json.dumps(bad_s2_payload))
+            with self.assertRaises(ValueError):
+                t5.load_frozen_wps_from_json(bad_s2_json)
+            # Negative test: S0 with wrong strategy must fail closed!
+            bad_s0_payload = json.loads(json.dumps(wp_payload))
+            bad_s0_payload["frozen_wps"]["S0"]["strategy"] = "S1"
+            bad_s0_json = td_path / "bad_s0_t5_summary.json"
+            bad_s0_json.write_text(json.dumps(bad_s0_payload))
+            with self.assertRaises(ValueError):
+                t5.load_frozen_wps_from_json(bad_s0_json)
+
+            # Tiny 1-tree CPU F7 save/load round-trip & schema/non-finite guards
+            f62_names = [f"f62_{i}" for i in range(62)]
+            f58_names = [f"f58_{i}" for i in range(58)]
+            X62_tr = rng.normal(size=(40, 62)).astype(np.float32)
+            X58_tr = rng.normal(size=(40, 58)).astype(np.float32)
+            y_tr = rng.normal(loc=5.0, scale=0.5, size=40).astype(np.float32)
+            d62 = xgb.DMatrix(X62_tr, label=y_tr, nthread=1)
+            d58 = xgb.DMatrix(X58_tr, label=y_tr, nthread=1)
+            params_tiny = {"objective": "reg:squarederror", "max_depth": 2, "eta": 0.3, "nthread": 1, "device": "cpu", "seed": 7}
+            b62 = xgb.train(params_tiny, d62, num_boost_round=1)
+            b58 = xgb.train(params_tiny, d58, num_boost_round=1)
+            specs = [
+                {"name": "M1_F7_62_trainS0", "boosters": [b62], "seeds": [42], "feature_names": f62_names, "offset": 0.01, "init_score": 5.0, "fit_wall_s": 0.01},
+                {"name": "M2_F7_58_noVN_trainS0", "boosters": [b58], "seeds": [42], "feature_names": f58_names, "offset": -0.02, "init_score": 5.0, "fit_wall_s": 0.01},
+                {"name": "M3_F7_58_noVN_trainS1", "boosters": [b58], "seeds": [42], "feature_names": f58_names, "offset": 0.03, "init_score": 5.0, "fit_wall_s": 0.01},
+                {"name": "M4_F7_62_trainS1", "boosters": [b62], "seeds": [42], "feature_names": f62_names, "offset": -0.01, "init_score": 5.0, "fit_wall_s": 0.01},
+            ]
+            t5.save_f7_models_manifest(td_path, specs)
+            loaded_f7 = t5.load_f7_models_from_dir(td_path, f62_names, f58_names)
+            self.assertEqual(set(loaded_f7.keys()), {s["name"] for s in specs})
+            pred_ref_62 = b62.predict(d62)
+            pred_got_62 = loaded_f7["M1_F7_62_trainS0"]["boosters"][0].predict(d62)
+            self.assertLess(float(np.max(np.abs(pred_got_62 - pred_ref_62))), 1e-6)
+            # Also accept pointing directly at f7_models/ subdir
+            loaded_sub = t5.load_f7_models_from_dir(td_path / "f7_models", f62_names, f58_names)
+            self.assertAlmostEqual(loaded_sub["M3_F7_58_noVN_trainS1"]["offset"], 0.03, places=12)
+            # Fail closed on feature-schema mismatch
+            with self.assertRaises(ValueError):
+                t5.load_f7_models_from_dir(td_path, f62_names[::-1], f58_names)
+            # Fail closed on non-finite cal_offset
+            mpath = td_path / "f7_models_manifest.json"
+            mdata = json.loads(mpath.read_text())
+            mdata["models"]["M1_F7_62_trainS0"]["cal_offset"] = float("nan")
+            mpath.write_text(json.dumps(mdata))
+            with self.assertRaises(ValueError):
+                t5.load_f7_models_from_dir(td_path, f62_names, f58_names)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

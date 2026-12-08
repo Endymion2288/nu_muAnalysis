@@ -374,3 +374,11 @@ ntuples/stage221_timing_tmp/
 workbook/stage221_timing_full_rescan/t5/f7_models/*.ubj
 workbook/stage221_timing_full_rescan/t5/*.npz
 !workbook/stage221_timing_full_rescan/**/*.png
+
+# Stage222 100x performance architecture & Run3PhysicsVault: ignore local builds, disposable EOS shards, persistent Vault ROOTs, and binary models/matrices; keep compact PNG plots and JSON/TSV audit bundles.
+build_stage222/
+ntuples/stage222_*_tmp/
+ntuples/run3_physics_vault_v1/
+workbook/stage222_perf_100x/**/f7_models/*.ubj
+workbook/stage222_perf_100x/**/*.npz
+!workbook/stage222_perf_100x/**/*.png

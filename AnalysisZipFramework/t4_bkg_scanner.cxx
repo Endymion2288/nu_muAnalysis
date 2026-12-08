@@ -1,5 +1,6 @@
 #include "TimingBlindingGuard.h"
 #include "TimingCalibration.h"
+#include "ScannerIoUtils.h"
 #include "GRLUtils.h"
 #include "ConfigUtils.h"
 #include "MessageService.hpp"
@@ -677,7 +678,8 @@ struct SchemaSignature {
 };
 
 bool probeFileSchema(const std::string& fpath, SchemaSignature& sigOut) {
-    std::unique_ptr<TFile> tf(TFile::Open(fpath.c_str(), "READ"));
+    const std::string openPath = ScannerIo::normalizeEosToXrootd(fpath);
+    std::unique_ptr<TFile> tf(TFile::Open(openPath.c_str(), "READ"));
     if (!tf || tf->IsZombie()) {
         throw std::runtime_error("Cannot open ROOT file: " + fpath);
     }
@@ -688,34 +690,104 @@ bool probeFileSchema(const std::string& fpath, SchemaSignature& sigOut) {
     if (tree->GetEntries() <= 0) {
         return false;
     }
-    std::unordered_set<std::string> br;
-    if (auto* blist = tree->GetListOfBranches()) {
-        for (int i = 0; i < blist->GetEntries(); ++i) {
-            br.insert(blist->At(i)->GetName());
-        }
-    }
+    const auto probe = ScannerIo::probeSchemaFast(tree, {"eventID", "eventTime", "Track_nLayers"});
     SchemaSignature sig;
-    sig.hasVetoSt = br.count("VetoSt10_raw_charge") > 0;
-    sig.hasTimeNotLocaltime = (br.count("VetoNu0_localtime") == 0) && (br.count("VetoNu0_time") > 0);
-    sig.hasNativeVeto11 = (br.count("Veto11_raw_charge") > 0) || (br.count("VetoSt11_raw_charge") > 0);
-    sig.hasPreshower23 = (br.count("Preshower2_raw_charge") > 0) && (br.count("Preshower3_raw_charge") > 0);
-    sig.hasMuon = (br.count("Muon0_raw_charge") > 0) && (br.count("Muon1_raw_charge") > 0) &&
-                  (br.count("Track_X_atMuon1") > 0) && (br.count("Track_X_atMuon2") > 0);
-    sig.hasBcidTrig = (br.count("VetoNu0_bcidtime") > 0) && (br.count("VetoNu0_triggertime") > 0);
-    sig.hasReducedCharge = (br.count("VetoNu0_reduced_charge") > 0) && (br.count("VetoNu1_reduced_charge") > 0);
-    sig.hasVetoGm = (br.count("VetoGm0_raw_charge") > 0) && (br.count("VetoGm1_raw_charge") > 0);
-    sig.hasInboundB1 = br.count("distanceToInboundB1") > 0;
-    sig.hasUnpairedB1 = br.count("distanceToUnpairedB1") > 0;
-    sig.hasUnpairedB2 = br.count("distanceToUnpairedB2") > 0;
-    sig.hasTruth = (br.count("truth_pdg") > 0) && (br.count("truth_dec_z") > 0) && (br.count("truth_pz") > 0);
+    sig.hasVetoSt = probe.has("VetoSt10_raw_charge");
+    sig.hasTimeNotLocaltime = !probe.has("VetoNu0_localtime") && probe.has("VetoNu0_time");
+    sig.hasNativeVeto11 = probe.has("Veto11_raw_charge") || probe.has("VetoSt11_raw_charge");
+    sig.hasPreshower23 = probe.has("Preshower2_raw_charge") && probe.has("Preshower3_raw_charge");
+    sig.hasMuon = probe.has("Muon0_raw_charge") && probe.has("Muon1_raw_charge") &&
+                  probe.has("Track_X_atMuon1") && probe.has("Track_X_atMuon2");
+    sig.hasBcidTrig = probe.has("VetoNu0_bcidtime") && probe.has("VetoNu0_triggertime");
+    sig.hasReducedCharge = probe.has("VetoNu0_reduced_charge") && probe.has("VetoNu1_reduced_charge");
+    sig.hasVetoGm = probe.has("VetoGm0_raw_charge") && probe.has("VetoGm1_raw_charge");
+    sig.hasInboundB1 = probe.has("distanceToInboundB1");
+    sig.hasUnpairedB1 = probe.has("distanceToUnpairedB1");
+    sig.hasUnpairedB2 = probe.has("distanceToUnpairedB2");
+    sig.hasTruth = probe.has("truth_pdg") && probe.has("truth_dec_z") && probe.has("truth_pz");
 
-    ROOT::RDataFrame probeDf(*tree);
-    sig.eventIDType = br.count("eventID") ? probeDf.GetColumnType("eventID") : "Int_t";
-    sig.eventTimeType = br.count("eventTime") ? probeDf.GetColumnType("eventTime") : "UInt_t";
-    sig.nLayersType = probeDf.GetColumnType("Track_nLayers");
+    sig.eventIDType = probe.has("eventID") ? probe.typeOf("eventID", "Int_t") : "Int_t";
+    sig.eventTimeType = probe.has("eventTime") ? probe.typeOf("eventTime", "UInt_t") : "UInt_t";
+    sig.nLayersType = probe.typeOf("Track_nLayers", "ROOT::VecOps::RVec<unsigned int>");
     sigOut = sig;
     return true;
 }
+
+std::vector<std::string> collectT4ActiveBranches(const SchemaSignature& sig, bool bypassGrl, bool isGenie) {
+    std::vector<std::string> branches = {
+        "run", "eventID", "distanceToCollidingBCID", "inputBits", "longTracks",
+        "Track_pz0", "Track_px0", "Track_py0", "Track_nLayers", "Track_nDoF", "Track_Chi2", "Track_r_atMaxRadius",
+        "Track_X_atVetoNu", "Track_Y_atVetoNu",
+        "Track_X_atVetoStation1", "Track_Y_atVetoStation1",
+        "Track_X_atVetoStation2", "Track_Y_atVetoStation2",
+        "Track_X_atTrig", "Track_Y_atTrig",
+        "Track_X_atPreshower1", "Track_Y_atPreshower1",
+        "Track_X_atPreshower2", "Track_Y_atPreshower2",
+        "Track_X_atMuon1", "Track_Y_atMuon1",
+        "Track_X_atMuon2", "Track_Y_atMuon2",
+        "Timing0_charge", "Timing1_charge", "Timing2_charge", "Timing3_charge",
+        "Preshower0_charge", "Preshower1_charge",
+        "VetoNu0_reduced_charge", "VetoNu1_reduced_charge"
+    };
+    if (!bypassGrl) branches.emplace_back("eventTime");
+    if (sig.hasInboundB1) branches.emplace_back("distanceToInboundB1");
+    if (sig.hasUnpairedB1) branches.emplace_back("distanceToUnpairedB1");
+    if (sig.hasUnpairedB2) branches.emplace_back("distanceToUnpairedB2");
+    if (sig.hasVetoGm) {
+        branches.emplace_back("VetoGm0_raw_charge");
+        branches.emplace_back("VetoGm1_raw_charge");
+    }
+    if (isGenie && sig.hasTruth) {
+        branches.emplace_back("truth_pdg");
+        branches.emplace_back("truth_dec_x");
+        branches.emplace_back("truth_dec_y");
+        branches.emplace_back("truth_dec_z");
+        branches.emplace_back("truth_pz");
+    }
+    const std::string v20 = sig.hasVetoSt ? "VetoSt20" : "Veto20";
+    const std::string v21 = sig.hasVetoSt ? "VetoSt21" : "Veto21";
+    branches.push_back(v20 + "_charge");
+    branches.push_back(v21 + "_charge");
+    const std::string timeSuf = sig.hasTimeNotLocaltime ? "_time" : "_localtime";
+    const std::array<std::string, 16> pfxs = {{
+        "VetoNu0", "VetoNu1",
+        sig.hasVetoSt ? "VetoSt10" : "Veto10",
+        sig.hasVetoSt ? "VetoSt11" : "Veto11",
+        v20, v21,
+        "Timing0", "Timing1", "Timing2", "Timing3",
+        "Preshower0", "Preshower1", "Preshower2", "Preshower3",
+        "Muon0", "Muon1"
+    }};
+    for (const auto& p : pfxs) {
+        branches.push_back(p + "_status");
+        branches.push_back(p + "_bcidtime");
+        branches.push_back(p + "_triggertime");
+        branches.push_back(p + timeSuf);
+        branches.push_back(p + "_raw_charge");
+        branches.push_back(p + "_width");
+    }
+    return branches;
+}
+
+struct T4PreStats {
+    uint64_t nTotal{0};
+    uint64_t nGrlFail{0};
+    uint64_t nNoRunOffsets{0};
+    uint64_t nColliding{0};
+    uint64_t nCollidingPhysTrig{0};
+    uint64_t nBeam1{0};
+    uint64_t nBeam1PhysTrig{0};
+    uint64_t nUnpaired{0};
+    uint64_t nUnpairedPhysTrig{0};
+    uint64_t nEmptyBcid{0};
+    uint64_t nEmptyBcidPhysTrig{0};
+    uint64_t nAccDenomNonColl{0};
+    uint64_t nAccVn0Q30{0};
+    uint64_t nAccVn1Q30{0};
+    uint64_t nAccVnBothQ30{0};
+    uint64_t nAccVn0Q40{0};
+    uint64_t nAccVn1Q40{0};
+};
 
 struct ScannerTrackData {
     int nTracks{0};
@@ -1346,13 +1418,11 @@ ROOT::RDF::RNode attachTrackDataColumn(ROOT::RDF::RNode node) {
          "Track_X_atMuon2", "Track_Y_atMuon2"});
 }
 
-ROOT::RDF::RNode prepareNode(
+ROOT::RDF::RNode prepareBaseNode(
     TChain& chain,
     const SchemaSignature& sig,
     const std::shared_ptr<const GRLUtils::GRLTimes>& grl,
-    const std::shared_ptr<const TimingCalibrator>& calib,
     bool bypassGrl,
-    bool isMC,
     bool isGenie) {
 
     ROOT::RDF::RNode df = ROOT::RDataFrame(chain);
@@ -1427,16 +1497,6 @@ ROOT::RDF::RNode prepareNode(
     ensureRVecD("truth_dec_z");
     ensureRVecD("truth_pz");
 
-    if (sig.eventIDType == "ULong64_t" || sig.eventIDType == "unsigned long long" || sig.eventIDType == "ULong_t") {
-        df = attachEventIDColumn<ULong64_t>(df);
-    } else if (sig.eventIDType == "Long64_t" || sig.eventIDType == "long long" || sig.eventIDType == "Long_t") {
-        df = attachEventIDColumn<Long64_t>(df);
-    } else if (sig.eventIDType == "UInt_t" || sig.eventIDType == "unsigned int") {
-        df = attachEventIDColumn<UInt_t>(df);
-    } else {
-        df = attachEventIDColumn<Int_t>(df);
-    }
-
     if (sig.eventTimeType == "Int_t" || sig.eventTimeType == "int") {
         df = attachGrlGoodColumn<Int_t>(df, grl, bypassGrl);
     } else if (sig.eventTimeType == "UInt_t" || sig.eventTimeType == "unsigned int") {
@@ -1447,7 +1507,45 @@ ROOT::RDF::RNode prepareNode(
         df = attachGrlGoodColumn<ULong64_t>(df, grl, bypassGrl);
     }
 
-    if (sig.nLayersType.find("unsigned") != std::string::npos || sig.nLayersType.find("uint") != std::string::npos) {
+    if (isGenie && sig.hasTruth) {
+        df = df.Define("_genie_veto_pmt",
+            [](Int_t run,
+               const ROOT::VecOps::RVec<int>& tpdg,
+               const ROOT::VecOps::RVec<double>& tdx,
+               const ROOT::VecOps::RVec<double>& tdy,
+               const ROOT::VecOps::RVec<double>& tdz,
+               const ROOT::VecOps::RVec<double>& tpz) -> bool {
+                if (tpdg.empty() || tdx.empty() || tdy.empty() || tdz.empty() || tpz.empty()) {
+                    return false;
+                }
+                return isGenieCaloNuRun(run) && inCaloNuPMTExact(tdz[0]);
+            },
+            {"run", "truth_pdg", "truth_dec_x", "truth_dec_y", "truth_dec_z", "truth_pz"});
+    } else {
+        df = df.Define("_genie_veto_pmt", []() -> bool { return false; }, {});
+    }
+
+    return df;
+}
+
+ROOT::RDF::RNode attachHeavyColumns(
+    ROOT::RDF::RNode df,
+    const SchemaSignature& sig,
+    const std::shared_ptr<const TimingCalibrator>& calib,
+    bool isMC,
+    bool isGenie) {
+
+    if (sig.eventIDType == "ULong64_t" || sig.eventIDType == "unsigned long long" || sig.eventIDType == "ULong_t") {
+        df = attachEventIDColumn<ULong64_t>(df);
+    } else if (sig.eventIDType == "Long64_t" || sig.eventIDType == "long long" || sig.eventIDType == "Long_t") {
+        df = attachEventIDColumn<Long64_t>(df);
+    } else if (sig.eventIDType == "UInt_t" || sig.eventIDType == "unsigned int") {
+        df = attachEventIDColumn<UInt_t>(df);
+    } else {
+        df = attachEventIDColumn<Int_t>(df);
+    }
+
+    if (ScannerIo::isUnsignedTypeName(sig.nLayersType)) {
         df = attachTrackDataColumn<unsigned int>(df);
     } else {
         df = attachTrackDataColumn<int>(df);
@@ -1693,10 +1791,7 @@ void writeOutput(
         return a.region < b.region;
     });
 
-    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE"));
-    if (!outFile || outFile->IsZombie()) {
-        throw std::runtime_error("Cannot create T4 output: " + outputPath);
-    }
+    std::unique_ptr<TFile> outFile = ScannerIo::openOutputRootZstd3(outputPath);
 
     TTree* st = new TTree("t4_run_summary", "Stage T4 per-run exposure and control-region summary");
     T4RunStats row;
@@ -1941,6 +2036,7 @@ void printUsage(const char* argv0) {
 
 int main(int argc, char* argv[]) {
     ROOT::EnableThreadSafety();
+    ScannerIo::configureOptimalXrootdIo();
     TH1::AddDirectory(false);
 
     std::string outputPath;
@@ -2088,11 +2184,98 @@ int main(int argc, char* argv[]) {
 
     for (const auto& [skey, grp] : groups) {
         TChain chain("nt");
-        for (const auto& f : grp.files) chain.Add(f.c_str());
+        for (const auto& f : grp.files) chain.Add(ScannerIo::normalizeEosToXrootd(f).c_str());
+        ScannerIo::configureTreeCache(&chain, collectT4ActiveBranches(grp.sig, bypassGrl, isGenie));
         INFO("T4 group (", skey, "): ", grp.files.size(), " files, slots=", nSlots);
 
-        ROOT::RDF::RNode df = prepareNode(chain, grp.sig, grlTimes, calib, bypassGrl, isMC, isGenie);
+        ROOT::RDF::RNode df = prepareBaseNode(chain, grp.sig, grlTimes, bypassGrl, isGenie);
         if (maxEvents > 0) df = df.Range(static_cast<ULong64_t>(maxEvents));
+
+        // 3-path Stage-1 scalar pre-filter BEFORE heavy _tk/_raw/_aux branches (Trap C4):
+        //   Path 1: !isNonColl && longTracks <= 0 -> fast-reject after updating run counters
+        //   Path 2: isNonColl && longTracks <= 0  -> VetoNu raw-charge only for B5 accidental
+        //           counters; >99.5% fast-reject, rare <0.5% enters ForeachSlot ONLY for
+        //           nAccVn*DelayedT1 and returns BEFORE fitDownstreamReferenceMode!
+        //   Path 3: longTracks >= 1               -> full calibration + blinding + downstream
+        std::vector<std::unordered_map<int, T4PreStats>> slotPre(nSlots);
+        df = df.Filter(
+            [&](unsigned int slot,
+                Int_t run,
+                Int_t distColl,
+                Int_t distInB1,
+                Int_t distUnpB1,
+                Int_t distUnpB2,
+                Int_t inputBits,
+                Int_t longTracks,
+                bool grlGood,
+                bool genieVetoPmt,
+                Float_t vn0RawQ,
+                Float_t vn1RawQ) -> bool {
+                auto& ps = slotPre[slot][run];
+                ++ps.nTotal;
+                if (!bypassGrl && !grlGood) {
+                    ++ps.nGrlFail;
+                    return false;
+                }
+                if (isGenie && genieVetoPmt) {
+                    return false;
+                }
+
+                const bool hasRunOffsets = isMC || (calibratedDataRuns.count(run) > 0);
+                if (!hasRunOffsets) ++ps.nNoRunOffsets;
+
+                const bool passPhysTrig = isMC || isCosmic ||
+                    ((inputBits & 0x8) != 0) || ((inputBits & 0x10) != 0) ||
+                    ((inputBits & 0x20) != 0) || ((inputBits & 0x40) != 0);
+
+                const bool isColl = !isCosmic && (isMC || distColl == 0);
+                const bool isNonColl = !isMC && !isCosmic && (std::abs(distColl) > 1);
+                const bool isBeam1 = isNonColl && grp.sig.hasInboundB1 && (distInB1 == 0);
+                const bool isUnpaired = isNonColl && !isBeam1 &&
+                    ((grp.sig.hasUnpairedB1 && distUnpB1 == 0) || (grp.sig.hasUnpairedB2 && distUnpB2 == 0));
+                const bool isEmpty = isNonColl && !isBeam1 && !isUnpaired;
+
+                if (isColl) {
+                    ++ps.nColliding;
+                    if (passPhysTrig) ++ps.nCollidingPhysTrig;
+                } else if (isBeam1) {
+                    ++ps.nBeam1;
+                    if (passPhysTrig) ++ps.nBeam1PhysTrig;
+                } else if (isUnpaired) {
+                    ++ps.nUnpaired;
+                    if (passPhysTrig) ++ps.nUnpairedPhysTrig;
+                } else if (isEmpty) {
+                    ++ps.nEmptyBcid;
+                    if (passPhysTrig) ++ps.nEmptyBcidPhysTrig;
+                }
+
+                bool nonCollVnHit = false;
+                if (isNonColl) {
+                    ++ps.nAccDenomNonColl;
+                    const bool q0_30 = std::isfinite(vn0RawQ) && vn0RawQ >= 30.0f;
+                    const bool q1_30 = std::isfinite(vn1RawQ) && vn1RawQ >= 30.0f;
+                    if (q0_30) ++ps.nAccVn0Q30;
+                    if (q1_30) ++ps.nAccVn1Q30;
+                    if (q0_30 && q1_30) ++ps.nAccVnBothQ30;
+                    if (std::isfinite(vn0RawQ) && vn0RawQ >= 40.0f) ++ps.nAccVn0Q40;
+                    if (std::isfinite(vn1RawQ) && vn1RawQ >= 40.0f) ++ps.nAccVn1Q40;
+                    nonCollVnHit = hasRunOffsets && (q0_30 || q1_30);
+                }
+
+                if (!isColl && !isNonColl && !isCosmic) {
+                    return false;
+                }
+                if (longTracks <= 0) {
+                    return isNonColl && nonCollVnHit;
+                }
+                return true;
+            },
+            {"rdfslot_", "run", "distanceToCollidingBCID", "distanceToInboundB1",
+             "distanceToUnpairedB1", "distanceToUnpairedB2", "inputBits", "longTracks",
+             "_grl_good", "_genie_veto_pmt", "VetoNu0_raw_charge", "VetoNu1_raw_charge"},
+            "t4_stage1_pre");
+
+        df = attachHeavyColumns(df, grp.sig, calib, isMC, isGenie);
 
         std::vector<std::unordered_map<int, T4RunStats>> slotRuns(nSlots);
         std::vector<std::unordered_map<std::string, T4PeriodHists>> slotPers(nSlots);
@@ -2108,7 +2291,6 @@ int main(int argc, char* argv[]) {
                 Int_t distUnpB2,
                 Int_t inputBits,
                 Int_t longTracks,
-                bool grlGood,
                 const ScannerTrackData& tk,
                 const RawInputArray& raw,
                 const ScannerEventAux& aux) {
@@ -2118,18 +2300,8 @@ int main(int argc, char* argv[]) {
                 if (!rs.initialized) {
                     rs.init(run, isMC, isCosmic, grp.sig.hasReducedCharge, grp.sig.hasVetoGm);
                 }
-                ++rs.nTotal;
-                if (!bypassGrl && !grlGood) {
-                    ++rs.nGrlFail;
-                    return;
-                }
-                if (isGenie && aux.vetoCaloNuPmt) {
-                    return;
-                }
 
                 const bool hasRunOffsets = isMC || (calibratedDataRuns.count(run) > 0);
-                if (!hasRunOffsets) ++rs.nNoRunOffsets;
-
                 const bool passPhysTrig = isMC || isCosmic ||
                     ((inputBits & 0x8) != 0) || ((inputBits & 0x10) != 0) ||
                     ((inputBits & 0x20) != 0) || ((inputBits & 0x40) != 0);
@@ -2139,35 +2311,8 @@ int main(int argc, char* argv[]) {
                 const bool isBeam1 = isNonColl && grp.sig.hasInboundB1 && (distInB1 == 0);
                 const bool isUnpaired = isNonColl && !isBeam1 &&
                     ((grp.sig.hasUnpairedB1 && distUnpB1 == 0) || (grp.sig.hasUnpairedB2 && distUnpB2 == 0));
-                const bool isEmpty = isNonColl && !isBeam1 && !isUnpaired;
 
-                if (isColl) {
-                    ++rs.nColliding;
-                    if (passPhysTrig) ++rs.nCollidingPhysTrig;
-                } else if (isBeam1) {
-                    ++rs.nBeam1;
-                    if (passPhysTrig) ++rs.nBeam1PhysTrig;
-                } else if (isUnpaired) {
-                    ++rs.nUnpaired;
-                    if (passPhysTrig) ++rs.nUnpairedPhysTrig;
-                } else if (isEmpty) {
-                    ++rs.nEmptyBcid;
-                    if (passPhysTrig) ++rs.nEmptyBcidPhysTrig;
-                }
-
-                // Unbiased non-colliding accidental VetoNu occupancy monitor
-                if (isNonColl) {
-                    ++rs.nAccDenomNonColl;
-                    const bool q0_30 = raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 30.0;
-                    const bool q1_30 = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
-                    if (q0_30) ++rs.nAccVn0Q30;
-                    if (q1_30) ++rs.nAccVn1Q30;
-                    if (q0_30 && q1_30) ++rs.nAccVnBothQ30;
-                    if (raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 40.0) ++rs.nAccVn0Q40;
-                    if (raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 40.0) ++rs.nAccVn1Q40;
-                }
-
-                // Calibrate timing once per surviving GRL event
+                // Calibrate timing once per surviving event
                 const auto evt = isMC
                     ? calib->calibrateMCEvent(run, eventID, raw, true, true)
                     : (hasRunOffsets
@@ -2181,25 +2326,23 @@ int main(int argc, char* argv[]) {
                         std::isfinite(evt.channels[iVN1].tCalNs) && evt.channels[iVN1].tCalNs > 2.2) ++rs.nAccVn1DelayedT1;
                 }
 
+                // Path 2 exit: non-colliding lt==0 NEVER runs downstream reference GLS fits
+                if (longTracks <= 0) return;
+
                 const std::string covPeriod = !evt.resolvedTargetPeriod.empty()
                     ? evt.resolvedTargetPeriod
                     : (isMC ? TimingCalibrator::targetDataPeriodForMC(run, eventID)
                             : canonicalPeriodForDataRun(run));
                 const auto covModel = calib->periodCovarianceModel(covPeriod);
+                const auto covCache = TimingCalibrator::buildEventCovarianceCache(evt, covModel);
 
                 const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
-                const auto down = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
-                    TimingCalibrator::defaultDownstreamMask(), 0u, covModel);
-                const auto downA = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u, covModel);
-                const auto downB = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownB, 0u, covModel);
+                const auto down = TimingCalibrator::fitDownstreamReferenceModeCached(
+                    evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
+                    TimingCalibrator::defaultDownstreamMask(), 0u);
 
                 const double dt0 = (down.valid && evt.channels[iVN0].valid) ? (evt.channels[iVN0].tCalNs - down.t0Ns) : kNaN;
                 const double dt1 = (down.valid && evt.channels[iVN1].valid) ? (evt.channels[iVN1].tCalNs - down.t0Ns) : kNaN;
-                const double u0 = (downA.valid && evt.channels[iVN0].valid) ? (evt.channels[iVN0].tCalNs - downA.t0Ns) : kNaN;
-                const double u1 = (downB.valid && evt.channels[iVN1].valid) ? (evt.channels[iVN1].tCalNs - downB.t0Ns) : kNaN;
 
                 // AUDIT-006 p0013 Preshower charge_eff & AUDIT-003/004 unified reduced-charge state machine
                 const bool isBrokenPsP0013Run = !isMC && !grp.sig.hasReducedCharge && (run >= 19413 && run <= 20142);
@@ -2384,6 +2527,14 @@ int main(int argc, char* argv[]) {
                 }
 
                 if (region == 0) return;
+
+                // Gated split-station GLS fits ONLY after passCaloNuClean && passDownScint && (passLeadTrk || passRelaxedCosmic) && region != 0
+                const auto downA = TimingCalibrator::fitDownstreamReferenceModeCached(
+                    evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u);
+                const auto downB = TimingCalibrator::fitDownstreamReferenceModeCached(
+                    evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownB, 0u);
+                const double u0 = (downA.valid && evt.channels[iVN0].valid) ? (evt.channels[iVN0].tCalNs - downA.t0Ns) : kNaN;
+                const double u1 = (downB.valid && evt.channels[iVN1].valid) ? (evt.channels[iVN1].tCalNs - downB.t0Ns) : kNaN;
 
                 // Unified #12 Zone A definitions across all eras
                 const bool za0Red = eval0.zoneA;
@@ -2605,10 +2756,10 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Decide whether to persist compact POD record into t4_tail_events (strictly lean: no prompt 2-hit bulk!)
-                const double sig0 = computeDeltaTSigmaUnified(evt, down, iVN0, covModel);
-                const double sig1 = computeDeltaTSigmaUnified(evt, down, iVN1, covModel);
-                const double sigA0 = computeDeltaTSigmaUnified(evt, downA, iVN0, covModel);
-                const double sigB1 = computeDeltaTSigmaUnified(evt, downB, iVN1, covModel);
+                const double sig0 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, down, iVN0);
+                const double sig1 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, down, iVN1);
+                const double sigA0 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, downA, iVN0);
+                const double sigB1 = TimingCalibrator::computeDeltaTSigmaCached(evt, covCache, downB, iVN1);
                 const double pull0Val = (std::isfinite(sig0) && sig0 > 0.0) ? (dt0 / sig0) : kNaN;
                 const double pull1Val = (std::isfinite(sig1) && sig1 > 0.0) ? (dt1 / sig1) : kNaN;
                 const double zu0Val = (std::isfinite(sigA0) && sigA0 > 0.0) ? (u0 / sigA0) : kNaN;
@@ -2636,7 +2787,7 @@ int main(int argc, char* argv[]) {
 
                 if (!keepRec) return;
 
-                const auto back = TimingCalibrator::evaluateBackwardHypothesis(evt, down, !za0Red, !za1Red, covModel);
+                const auto back = TimingCalibrator::evaluateBackwardHypothesisCached(evt, covCache, down, !za0Red, !za1Red);
                 const auto backCone = calib->evaluateBackwardHypothesisCone(
                     evt, down, covPeriod,
                     raw[iVN0].rawCharge, raw[iVN0].xMm, raw[iVN0].yMm,
@@ -2717,10 +2868,33 @@ int main(int argc, char* argv[]) {
             },
             {"run", "_eventID_u64", "distanceToCollidingBCID", "distanceToInboundB1",
              "distanceToUnpairedB1", "distanceToUnpairedB2", "inputBits", "longTracks",
-             "_grl_good", "_tk", "_raw", "_aux"});
+             "_tk", "_raw", "_aux"});
 
         totalLoops += df.GetNRuns();
         for (unsigned int s = 0; s < nSlots; ++s) {
+            for (const auto& [r, ps] : slotPre[s]) {
+                auto& dst = mergedRuns[r];
+                if (!dst.initialized) {
+                    dst.init(r, isMC, isCosmic, grp.sig.hasReducedCharge, grp.sig.hasVetoGm);
+                }
+                dst.nTotal += ps.nTotal;
+                dst.nGrlFail += ps.nGrlFail;
+                dst.nNoRunOffsets += ps.nNoRunOffsets;
+                dst.nColliding += ps.nColliding;
+                dst.nCollidingPhysTrig += ps.nCollidingPhysTrig;
+                dst.nBeam1 += ps.nBeam1;
+                dst.nBeam1PhysTrig += ps.nBeam1PhysTrig;
+                dst.nUnpaired += ps.nUnpaired;
+                dst.nUnpairedPhysTrig += ps.nUnpairedPhysTrig;
+                dst.nEmptyBcid += ps.nEmptyBcid;
+                dst.nEmptyBcidPhysTrig += ps.nEmptyBcidPhysTrig;
+                dst.nAccDenomNonColl += ps.nAccDenomNonColl;
+                dst.nAccVn0Q30 += ps.nAccVn0Q30;
+                dst.nAccVn1Q30 += ps.nAccVn1Q30;
+                dst.nAccVnBothQ30 += ps.nAccVnBothQ30;
+                dst.nAccVn0Q40 += ps.nAccVn0Q40;
+                dst.nAccVn1Q40 += ps.nAccVn1Q40;
+            }
             for (const auto& [r, sd] : slotRuns[s]) mergedRuns[r].mergeFrom(sd);
             for (const auto& [p, pd] : slotPers[s]) mergedPers[p].mergeFrom(pd);
             mergedRecs.insert(mergedRecs.end(), slotRecs[s].begin(), slotRecs[s].end());

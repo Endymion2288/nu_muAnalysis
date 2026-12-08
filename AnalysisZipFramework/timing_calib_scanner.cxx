@@ -1,5 +1,6 @@
 #include "TimingBlindingGuard.h"
 #include "TimingCalibration.h"
+#include "ScannerIoUtils.h"
 #include "GRLUtils.h"
 #include "ConfigUtils.h"
 #include "MessageService.hpp"
@@ -480,7 +481,8 @@ SchemaSignature probeTaskSchema(const TaskSpec& task) {
     }
     std::unique_ptr<TFile> tf;
     for (const auto& fpath : task.files) {
-        tf.reset(TFile::Open(fpath.c_str(), "READ"));
+        const std::string openPath = ScannerIo::normalizeEosToXrootd(fpath);
+        tf.reset(TFile::Open(openPath.c_str(), "READ"));
         if (tf && !tf->IsZombie()) break;
     }
     if (!tf || tf->IsZombie()) {
@@ -490,22 +492,15 @@ SchemaSignature probeTaskSchema(const TaskSpec& task) {
     if (!tree) {
         throw std::runtime_error("Missing 'nt' tree in task " + task.taskId);
     }
-    std::unordered_set<std::string> branches;
-    auto* blist = tree->GetListOfBranches();
-    const int nB = blist ? blist->GetEntries() : 0;
-    for (int i = 0; i < nB; ++i) {
-        branches.insert(blist->At(i)->GetName());
-    }
-    sig.hasVetoSt = branches.count("VetoSt10_raw_charge") > 0;
-    sig.hasNativeVeto11 = (branches.count("Veto11_raw_charge") > 0) || (branches.count("VetoSt11_raw_charge") > 0);
-    sig.hasPreshower23 = (branches.count("Preshower2_raw_charge") > 0) && (branches.count("Preshower3_raw_charge") > 0);
-    sig.hasMuon = (branches.count("Muon0_raw_charge") > 0) && (branches.count("Muon1_raw_charge") > 0) &&
-                  (branches.count("Track_X_atMuon1") > 0) && (branches.count("Track_X_atMuon2") > 0);
-    sig.hasReducedCharge = (branches.count("VetoNu0_reduced_charge") > 0) && (branches.count("VetoNu1_reduced_charge") > 0);
-
-    ROOT::RDataFrame probeDf(*tree);
-    sig.eventTimeType = probeDf.GetColumnType("eventTime");
-    sig.nLayersType = probeDf.GetColumnType("Track_nLayers");
+    const auto probe = ScannerIo::probeSchemaFast(tree, {"eventTime", "Track_nLayers"});
+    sig.hasVetoSt = probe.has("VetoSt10_raw_charge");
+    sig.hasNativeVeto11 = probe.has("Veto11_raw_charge") || probe.has("VetoSt11_raw_charge");
+    sig.hasPreshower23 = probe.has("Preshower2_raw_charge") && probe.has("Preshower3_raw_charge");
+    sig.hasMuon = probe.has("Muon0_raw_charge") && probe.has("Muon1_raw_charge") &&
+                  probe.has("Track_X_atMuon1") && probe.has("Track_X_atMuon2");
+    sig.hasReducedCharge = probe.has("VetoNu0_reduced_charge") && probe.has("VetoNu1_reduced_charge");
+    sig.eventTimeType = probe.typeOf("eventTime", "UInt_t");
+    sig.nLayersType = probe.typeOf("Track_nLayers", "vector<unsigned int>");
     return sig;
 }
 
@@ -682,35 +677,119 @@ std::pair<double, double> periodPrescaleProbs(const std::string& period) {
     return {0.0018, 0.0090}; // 2026
 }
 
+struct T1PreStats {
+    uint64_t nTotal{0};
+    uint64_t nGrlFail{0};
+    uint64_t nNonColliding{0};
+};
+
+std::vector<std::string> buildT1ActiveBranches(const SchemaSignature& sig) {
+    std::vector<std::string> br = {
+        "run", "eventID", "eventTime", "distanceToCollidingBCID", "longTracks",
+        "Track_pz0", "Track_px0", "Track_py0", "Track_nLayers", "Track_nDoF", "Track_Chi2", "Track_r_atMaxRadius",
+        "Track_X_atVetoNu", "Track_Y_atVetoNu",
+        "Track_X_atVetoStation1", "Track_Y_atVetoStation1",
+        "Track_X_atVetoStation2", "Track_Y_atVetoStation2",
+        "Track_X_atTrig", "Track_Y_atTrig",
+        "Track_X_atPreshower1", "Track_Y_atPreshower1",
+        "Track_X_atPreshower2", "Track_Y_atPreshower2",
+        "Track_X_atMuon1", "Track_Y_atMuon1",
+        "Track_X_atMuon2", "Track_Y_atMuon2",
+        "VetoNu0_reduced_charge", "VetoNu1_reduced_charge"
+    };
+    const char* vPrefix = sig.hasVetoSt ? "VetoSt" : "Veto";
+    for (const std::string& pfx : {
+             std::string("VetoNu0"), std::string("VetoNu1"),
+             std::string(vPrefix) + "10", std::string(vPrefix) + "11",
+             std::string(vPrefix) + "20", std::string(vPrefix) + "21",
+             std::string("Timing0"), std::string("Timing1"), std::string("Timing2"), std::string("Timing3"),
+             std::string("Preshower0"), std::string("Preshower1"), std::string("Preshower2"), std::string("Preshower3"),
+             std::string("Muon0"), std::string("Muon1")}) {
+        br.push_back(pfx + "_status");
+        br.push_back(pfx + "_bcidtime");
+        br.push_back(pfx + "_triggertime");
+        br.push_back(pfx + "_localtime");
+        br.push_back(pfx + "_raw_charge");
+        br.push_back(pfx + "_width");
+        br.push_back(pfx + "_charge");
+    }
+    return br;
+}
+
 ROOT::RDF::RNode prepareScannerNode(
     TChain& chain,
     const SchemaSignature& sig,
-    const std::shared_ptr<const GRLUtils::GRLTimes>& grl) {
+    const std::shared_ptr<const GRLUtils::GRLTimes>& grl,
+    std::vector<std::unordered_map<int, T1PreStats>>& slotPre,
+    Long64_t maxEvents) {
 
     ROOT::RDF::RNode df = ROOT::RDataFrame(chain);
+    if (maxEvents > 0) {
+        df = df.Range(static_cast<ULong64_t>(maxEvents));
+    }
 
-    auto hasCol = [&](const std::string& name) {
-        const auto cols = df.GetColumnNames();
-        return std::find(cols.begin(), cols.end(), name) != cols.end();
-    };
+    if (sig.eventTimeType == "Int_t" || sig.eventTimeType == "int") {
+        df = attachGrlGoodColumn<Int_t>(df, grl);
+    } else if (sig.eventTimeType == "UInt_t" || sig.eventTimeType == "unsigned int") {
+        df = attachGrlGoodColumn<UInt_t>(df, grl);
+    } else if (sig.eventTimeType == "Long64_t" || sig.eventTimeType == "long long") {
+        df = attachGrlGoodColumn<Long64_t>(df, grl);
+    } else if (sig.eventTimeType == "ULong64_t" || sig.eventTimeType == "unsigned long long") {
+        df = attachGrlGoodColumn<ULong64_t>(df, grl);
+    } else {
+        throw std::runtime_error("Unsupported eventTime type: " + sig.eventTimeType);
+    }
+
+    // Stage-1 scalar pre-filter BEFORE _tk/_raw/_chg materialization (skips ~86.5% longTracks==0 & non-GRL/non-colliding)
+    df = df.Define("_keep_pre",
+        [&slotPre](unsigned int slot, Int_t run, Int_t distBCID, Int_t longTracks, bool grlGood) -> bool {
+            auto& ps = slotPre[slot][run];
+            ++ps.nTotal;
+            if (!grlGood) {
+                ++ps.nGrlFail;
+                return false;
+            }
+            if (distBCID != 0) {
+                ++ps.nNonColliding;
+                return false;
+            }
+            return (longTracks >= 1);
+        },
+        {"rdfslot_", "run", "distanceToCollidingBCID", "longTracks", "_grl_good"})
+        .Filter([](bool k) { return k; }, {"_keep_pre"});
+
+    const auto allCols = df.GetColumnNames();
+    std::unordered_set<std::string> colSet(allCols.begin(), allCols.end());
+    auto hasCol = [&](const std::string& name) { return colSet.count(name) > 0; };
 
     if (sig.hasVetoSt) {
-        const auto cols = df.GetColumnNames();
-        for (const auto& c : cols) {
+        for (const auto& c : allCols) {
             if (c.rfind("VetoSt", 0) != 0) continue;
             const std::string alias = "Veto" + c.substr(6);
-            if (!hasCol(alias)) df = df.Alias(alias, c);
+            if (!hasCol(alias)) {
+                df = df.Alias(alias, c);
+                colSet.insert(alias);
+            }
         }
     }
 
     auto ensureInt = [&](const std::string& name, Int_t val) {
-        if (!hasCol(name)) df = df.Define(name, [val]() -> Int_t { return val; }, {});
+        if (!hasCol(name)) {
+            df = df.Define(name, [val]() -> Int_t { return val; }, {});
+            colSet.insert(name);
+        }
     };
     auto ensureFloat = [&](const std::string& name, Float_t val) {
-        if (!hasCol(name)) df = df.Define(name, [val]() -> Float_t { return val; }, {});
+        if (!hasCol(name)) {
+            df = df.Define(name, [val]() -> Float_t { return val; }, {});
+            colSet.insert(name);
+        }
     };
     auto ensureRVecD = [&](const std::string& name) {
-        if (!hasCol(name)) df = df.Define(name, []() { return ROOT::VecOps::RVec<double>{}; }, {});
+        if (!hasCol(name)) {
+            df = df.Define(name, []() { return ROOT::VecOps::RVec<double>{}; }, {});
+            colSet.insert(name);
+        }
     };
     auto ensureChannel = [&](const std::string& pfx) {
         ensureInt(pfx + "_status", -1);
@@ -733,19 +812,7 @@ ROOT::RDF::RNode prepareScannerNode(
     ensureRVecD("Track_X_atMuon2");
     ensureRVecD("Track_Y_atMuon2");
 
-    if (sig.eventTimeType == "Int_t" || sig.eventTimeType == "int") {
-        df = attachGrlGoodColumn<Int_t>(df, grl);
-    } else if (sig.eventTimeType == "UInt_t" || sig.eventTimeType == "unsigned int") {
-        df = attachGrlGoodColumn<UInt_t>(df, grl);
-    } else if (sig.eventTimeType == "Long64_t" || sig.eventTimeType == "long long") {
-        df = attachGrlGoodColumn<Long64_t>(df, grl);
-    } else if (sig.eventTimeType == "ULong64_t" || sig.eventTimeType == "unsigned long long") {
-        df = attachGrlGoodColumn<ULong64_t>(df, grl);
-    } else {
-        throw std::runtime_error("Unsupported eventTime type: " + sig.eventTimeType);
-    }
-
-    if (sig.nLayersType.find("unsigned") != std::string::npos || sig.nLayersType.find("uint") != std::string::npos) {
+    if (ScannerIo::isUnsignedTypeName(sig.nLayersType)) {
         df = attachTrackDataColumn<unsigned int>(df);
     } else {
         df = attachTrackDataColumn<int>(df);
@@ -921,10 +988,7 @@ std::string formatRunDirName(int run) {
 }
 
 void writePass1Output(const std::string& outputPath, const std::map<int, Pass1RunData>& byRun) {
-    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE"));
-    if (!outFile || outFile->IsZombie()) {
-        throw std::runtime_error("Cannot create Pass 1 output file: " + outputPath);
-    }
+    std::unique_ptr<TFile> outFile = ScannerIo::openOutputRootZstd3(outputPath);
 
     TTree* summary = new TTree("pass1_summary", "Pass 1 per-run scintillator summary");
     int run = 0;
@@ -1027,10 +1091,7 @@ void writePass2Output(const std::string& outputPath,
         return a.eventID < b.eventID;
     });
 
-    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE"));
-    if (!outFile || outFile->IsZombie()) {
-        throw std::runtime_error("Cannot create Pass 2 output file: " + outputPath);
-    }
+    std::unique_ptr<TFile> outFile = ScannerIo::openOutputRootZstd3(outputPath);
 
     TTree* summary = new TTree("pass2_summary", "Pass 2 per-run unwrap summary");
     int run = 0;
@@ -1152,6 +1213,7 @@ void printUsage(const char* argv0) {
 int main(int argc, char* argv[]) {
     ROOT::EnableThreadSafety();
     TH1::AddDirectory(false);
+    ScannerIo::configureOptimalXrootdIo();
 
     std::string mode;
     std::string outputPath;
@@ -1309,17 +1371,17 @@ int main(int argc, char* argv[]) {
         int nFilesAdded = 0;
         for (const auto& ts : grp.tasks) {
             for (const auto& f : ts.files) {
-                chain.Add(f.c_str());
+                const std::string openPath = ScannerIo::normalizeEosToXrootd(f);
+                chain.Add(openPath.c_str());
                 ++nFilesAdded;
             }
         }
+        ScannerIo::configureTreeCache(&chain, buildT1ActiveBranches(grp.sig), ScannerIo::kDefaultTreeCacheBytes);
         INFO("Processing schema group (", skey, "): ", grp.tasks.size(), " tasks, ", nFilesAdded,
              " files, MT slots=", nSlots, ", mode=", mode);
 
-        ROOT::RDF::RNode df = prepareScannerNode(chain, grp.sig, grlTimes);
-        if (maxEvents > 0) {
-            df = df.Range(static_cast<ULong64_t>(maxEvents));
-        }
+        std::vector<std::unordered_map<int, T1PreStats>> slotPre(nSlots);
+        ROOT::RDF::RNode df = prepareScannerNode(chain, grp.sig, grlTimes, slotPre, maxEvents);
 
         if (mode == "pass1") {
             std::vector<std::unordered_map<int, Pass1RunData>> slotMaps(nSlots);
@@ -1329,7 +1391,6 @@ int main(int argc, char* argv[]) {
                     Int_t /*eventID*/,
                     Int_t distBCID,
                     Int_t longTracks,
-                    bool grlGood,
                     const ScannerTrackData& tk,
                     const RawInputArray& raw,
                     const ScannerBlindCharges& chg,
@@ -1343,15 +1404,7 @@ int main(int argc, char* argv[]) {
                         rd.hasPreshower23 = grp.sig.hasPreshower23;
                         rd.hasMuon = grp.sig.hasMuon;
                     }
-                    ++rd.nTotal;
-                    if (!grlGood) {
-                        ++rd.nGrlFail;
-                        return;
-                    }
-                    if (distBCID != 0) {
-                        ++rd.nNonColliding;
-                        return;
-                    }
+                    // nTotal, nGrlFail, nNonColliding already tallied in Stage-1 _keep_pre
                     if (checkBlinded(run, grp.sig.hasReducedCharge, distBCID, longTracks, tk, raw, chg)) {
                         ++rd.nBlinded;
                         return;
@@ -1455,10 +1508,22 @@ int main(int argc, char* argv[]) {
                         rd.hDtrigT23T01.fill(raw[iT23].triggerTime - raw[iT01].triggerTime);
                     }
                 },
-                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_grl_good", "_tk", "_raw", "_chg", "_st_masks"});
+                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_tk", "_raw", "_chg", "_st_masks"});
 
             totalEventLoops += df.GetNRuns();
             for (unsigned int s = 0; s < nSlots; ++s) {
+                for (const auto& [r, ps] : slotPre[s]) {
+                    auto& md = mergedPass1[r];
+                    if (!md.initialized) {
+                        md.init(r);
+                        md.hasVeto11 = grp.sig.hasNativeVeto11;
+                        md.hasPreshower23 = grp.sig.hasPreshower23;
+                        md.hasMuon = grp.sig.hasMuon;
+                    }
+                    md.nTotal += ps.nTotal;
+                    md.nGrlFail += ps.nGrlFail;
+                    md.nNonColliding += ps.nNonColliding;
+                }
                 for (const auto& [r, sd] : slotMaps[s]) {
                     mergedPass1[r].mergeFrom(sd);
                 }
@@ -1475,7 +1540,6 @@ int main(int argc, char* argv[]) {
                     Int_t eventID,
                     Int_t distBCID,
                     Int_t longTracks,
-                    bool grlGood,
                     const ScannerTrackData& tk,
                     const RawInputArray& raw,
                     const ScannerBlindCharges& chg,
@@ -1484,15 +1548,7 @@ int main(int argc, char* argv[]) {
                     auto& rmap = slotMaps[slot];
                     auto& rd = rmap[run];
                     if (!rd.initialized) rd.init(run);
-                    ++rd.nTotal;
-                    if (!grlGood) {
-                        ++rd.nGrlFail;
-                        return;
-                    }
-                    if (distBCID != 0) {
-                        ++rd.nNonColliding;
-                        return;
-                    }
+                    // nTotal, nGrlFail, nNonColliding already tallied in Stage-1 _keep_pre
                     if (checkBlinded(run, grp.sig.hasReducedCharge, distBCID, longTracks, tk, raw, chg)) {
                         ++rd.nBlinded;
                         return;
@@ -1780,10 +1836,17 @@ int main(int argc, char* argv[]) {
                     rec.x_at_Timing = tk.validPos[3] ? static_cast<float>(tk.x[3]) : static_cast<float>(kNaN);
                     slotRecs[slot].push_back(rec);
                 },
-                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_grl_good", "_tk", "_raw", "_chg", "_tpmts_p2"});
+                {"run", "eventID", "distanceToCollidingBCID", "longTracks", "_tk", "_raw", "_chg", "_tpmts_p2"});
 
             totalEventLoops += df.GetNRuns();
             for (unsigned int s = 0; s < nSlots; ++s) {
+                for (const auto& [r, ps] : slotPre[s]) {
+                    auto& md = mergedPass2[r];
+                    if (!md.initialized) md.init(r);
+                    md.nTotal += ps.nTotal;
+                    md.nGrlFail += ps.nGrlFail;
+                    md.nNonColliding += ps.nNonColliding;
+                }
                 for (const auto& [r, sd] : slotMaps[s]) {
                     mergedPass2[r].mergeFrom(sd);
                 }

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -190,6 +191,20 @@ struct TimingCovarianceModel {
     }
 };
 
+/**
+ * Per-event precomputed 14x14 symmetric covariance cache (zero std::exp() via
+ * thread_local OU table) for reuse across multiple GLS fits on the same event.
+ */
+struct EventCovCache {
+    std::array<double, kNumChannels * kNumChannels> cov{};
+    uint32_t validMask{0}; // Bitmask of channels with finite sigmaCalNs > 0
+    bool useCov{false};    // True when TimingCovarianceModel is non-diagonal
+
+    double at(int chA, int chB) const {
+        return cov[static_cast<std::size_t>(chA * kNumChannels + chB)];
+    }
+};
+
 struct DownstreamRefGuardConfig {
     int minChannels{2};
     int minStations{2};
@@ -304,6 +319,20 @@ struct SpeedFitResult {
     double sigmaBeta{0.0};
     double chi2{0.0};
     int ndof{0};
+};
+
+/**
+ * Per-channel Leave-One-Out GLS arrival & residual summary computed in O(m^2)
+ * via single precision-matrix Schur complement across all channels in an event.
+ */
+struct LeaveOneOutChannelResult {
+    bool valid{false};
+    int nUsed{0};
+    double t0LooNs{std::numeric_limits<double>::quiet_NaN()};
+    double sigmaT0LooNs{std::numeric_limits<double>::quiet_NaN()};
+    double residualNs{std::numeric_limits<double>::quiet_NaN()};
+    double sigmaDiffNs{std::numeric_limits<double>::quiet_NaN()};
+    double pull{std::numeric_limits<double>::quiet_NaN()};
 };
 
 struct RegionCalibResult {
@@ -615,6 +644,17 @@ public:
         double yCenterMm,
         double radiusMm) const;
 
+    using EventCovCache = ::TimingCalib::EventCovCache;
+    using LeaveOneOutChannelResult = ::TimingCalib::LeaveOneOutChannelResult;
+
+    /**
+     * Precompute the 14x14 per-event covariance matrix once (honoring per-event
+     * isDigitizer2 and every term of computeChannelCovariance identically).
+     */
+    static EventCovCache buildEventCovarianceCache(
+        const EventTimingOutput& evt,
+        const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
+
     /**
      * Exact covariance element C_{chA, chB} under the SPD TimingCovarianceModel.
      */
@@ -634,6 +674,12 @@ public:
         int targetCh,
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
+    static double computeDeltaTSigmaCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        const DownstreamRefResult& down,
+        int targetCh);
+
     /**
      * GLS downstream arrival time t0_down incorporating C_DD covariance,
      * physical station multiplicity, and Front-vs-Back split-station diagnostics.
@@ -644,11 +690,39 @@ public:
         uint32_t excludeMask = 0,
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
+    static DownstreamRefResult fitDownstreamReferenceCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        uint32_t allowedMask = defaultDownstreamMask(),
+        uint32_t excludeMask = 0);
+
     /**
      * Variant downstream arrival estimator supporting AllValid, TimingGeom, and
      * station-preserving Trimmed3Sigma outlier rejection with full untrimmed diagnostics.
      */
     static DownstreamRefResult fitDownstreamReferenceMode(
+        const EventTimingOutput& evt,
+        DownstreamMode mode,
+        double leadYAtTrigMm = std::numeric_limits<double>::quiet_NaN(),
+        const std::array<RawChannelInput, kNumChannels>* inputs = nullptr,
+        uint32_t allowedMask = defaultDownstreamMask(),
+        uint32_t excludeMask = 0,
+        const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
+
+    static DownstreamRefResult fitDownstreamReferenceModeCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        DownstreamMode mode,
+        double leadYAtTrigMm = std::numeric_limits<double>::quiet_NaN(),
+        const std::array<RawChannelInput, kNumChannels>* inputs = nullptr,
+        uint32_t allowedMask = defaultDownstreamMask(),
+        uint32_t excludeMask = 0);
+
+    /**
+     * Exact brute-force Cholesky reference implementation of fitDownstreamReferenceMode
+     * (test hook for randomized A/B parity verification against Schur-complement fast path).
+     */
+    static DownstreamRefResult fitDownstreamReferenceModeBruteForceForTest(
         const EventTimingOutput& evt,
         DownstreamMode mode,
         double leadYAtTrigMm = std::numeric_limits<double>::quiet_NaN(),
@@ -669,6 +743,14 @@ public:
         uint32_t excludeMask = 0,
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
+    static PairedDownstreamAB fitDownstreamReferencePairedABCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        DownstreamMode mode,
+        double leadYAtTrigMm = std::numeric_limits<double>::quiet_NaN(),
+        const std::array<RawChannelInput, kNumChannels>* inputs = nullptr,
+        uint32_t excludeMask = 0);
+
     /**
      * Anti-coherent-shift / station-independence / untrimmed-consistency / unwrap-anomaly guard.
      */
@@ -687,6 +769,13 @@ public:
         bool active0,
         bool active1,
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
+
+    static BackwardHypoResult evaluateBackwardHypothesisCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        const DownstreamRefResult& down,
+        bool active0,
+        bool active1);
 
     /**
      * Opt-in cone-lookup backward-vs-muon hypothesis replacing VetoNu0/1 calibrated
@@ -714,6 +803,21 @@ public:
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
 
     /**
+     * Single-factorization Schur-complement Leave-One-Out arrival, residual, and
+     * signed pull across all channels in allowedMask (exact match to calling
+     * fitLeaveOneOutArrival + computeDeltaTSigma per channel).
+     */
+    static std::array<LeaveOneOutChannelResult, kNumChannels> fitAllLeaveOneOutPulls(
+        const EventTimingOutput& evt,
+        uint32_t allowedMask = defaultPrimaryMask(),
+        const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
+
+    static std::array<LeaveOneOutChannelResult, kNumChannels> fitAllLeaveOneOutPullsCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        uint32_t allowedMask = defaultPrimaryMask());
+
+    /**
      * 2-parameter Cholesky GLS linear regression t_cal,i = t0 + s_rel * d_i (Quirk Eqs. 30-32).
      * Reduces algebraically to WLS when cov.isDiagonal().
      */
@@ -721,6 +825,11 @@ public:
         const EventTimingOutput& evt,
         uint32_t allowedMask = defaultPrimaryMask(),
         const TimingCovarianceModel& cov = TimingCovarianceModel::defaultGls());
+
+    static SpeedFitResult fitSpeedAndArrivalCached(
+        const EventTimingOutput& evt,
+        const EventCovCache& cache,
+        uint32_t allowedMask = defaultPrimaryMask());
 
     static constexpr uint32_t channelBit(TimingChannel ch) {
         return 1u << static_cast<int>(ch);

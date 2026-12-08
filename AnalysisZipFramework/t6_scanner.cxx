@@ -1,5 +1,7 @@
 #include "TimingBlindingGuard.h"
 #include "TimingCalibration.h"
+#include "ScannerIoUtils.h"
+#include "AuxReducedChargeLoader.h"
 #include "GRLUtils.h"
 #include "ConfigUtils.h"
 #include "MessageService.hpp"
@@ -572,14 +574,6 @@ std::vector<std::string> readListFile(const std::string& path) {
     return out;
 }
 
-std::string toXrootdUrl(const std::string& p) {
-    if (p.rfind("root://", 0) == 0) return p;
-    if (p.rfind("/eos/user/x/", 0) == 0) return "root://eoshome-x.cern.ch/" + p;
-    if (p.rfind("/eos/user/", 0) == 0) return "root://eosuser.cern.ch/" + p;
-    if (p.rfind("/eos/experiment/", 0) == 0) return "root://eospublic.cern.ch/" + p;
-    return p;
-}
-
 std::vector<std::string> expandLocalGlob(const std::string& pattern) {
     glob_t gbuf{};
     std::vector<std::string> out;
@@ -592,171 +586,6 @@ std::vector<std::string> expandLocalGlob(const std::string& pattern) {
     ::globfree(&gbuf);
     std::sort(out.begin(), out.end());
     return out;
-}
-
-struct AuxLookupRow {
-    uint32_t run{0u};
-    uint64_t eventID{0ull};
-    float q0{std::numeric_limits<float>::quiet_NaN()};
-    float q1{std::numeric_limits<float>::quiet_NaN()};
-    uint16_t bcid{0xFFFFu};
-    uint32_t flags0{0u};
-    uint32_t flags1{0u};
-    bool hasMetaFlags{false};
-    bool duplicateConflict{false};
-
-    bool operator<(const AuxLookupRow& o) const {
-        return (run != o.run) ? (run < o.run) : (eventID < o.eventID);
-    }
-};
-
-std::vector<AuxLookupRow> loadAuxRows(const std::vector<std::string>& auxFiles, int requestedThreads) {
-    std::vector<AuxLookupRow> allRows;
-    if (auxFiles.empty()) return allRows;
-    const size_t nThreads = std::min<size_t>(
-        auxFiles.size(), static_cast<size_t>(std::max(1, std::min(requestedThreads, 16))));
-    std::atomic<size_t> nextIdx{0};
-    std::vector<std::vector<AuxLookupRow>> perThread(nThreads);
-    std::exception_ptr firstErr;
-    std::mutex errMtx;
-
-    auto worker = [&](size_t tid) {
-        try {
-            auto& local = perThread[tid];
-            while (true) {
-                const size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                if (i >= auxFiles.size()) break;
-                const std::string& path = auxFiles[i];
-                std::unique_ptr<TFile> tf(TFile::Open(path.c_str(), "READ"));
-                if (!tf || tf->IsZombie()) {
-                    throw std::runtime_error("Cannot open aux ROOT file: " + path);
-                }
-                auto* tree = tf->Get<TTree>("tree");
-                if (!tree) {
-                    throw std::runtime_error("Missing 'tree' in aux ROOT file: " + path);
-                }
-                tree->SetBranchStatus("*", 0);
-                for (const char* b : {"run", "event", "myVetoNu0_rawCharge35", "myVetoNu1_rawCharge35"}) {
-                    if (!tree->GetBranch(b)) {
-                        throw std::runtime_error(std::string("Missing branch '") + b + "' in aux ROOT file: " + path);
-                    }
-                    tree->SetBranchStatus(b, 1);
-                }
-                auto leafType = [&](const char* bname) -> std::string {
-                    auto* br = tree->GetBranch(bname);
-                    if (!br) return "";
-                    if (auto* lf = br->GetLeaf(bname)) return lf->GetTypeName();
-                    if (auto* list = br->GetListOfLeaves(); list && list->GetEntries() > 0) {
-                        return static_cast<TLeaf*>(list->At(0))->GetTypeName();
-                    }
-                    return "";
-                };
-                const std::string runType = leafType("run");
-                const std::string evtType = leafType("event");
-                const bool runIsU32 = (runType == "UInt_t" || runType == "unsigned int");
-                enum class EvtKind { I32, U32, I64, U64 } evtKind = EvtKind::I32;
-                if (evtType == "ULong64_t" || evtType == "unsigned long long" || evtType == "ULong_t") evtKind = EvtKind::U64;
-                else if (evtType == "Long64_t" || evtType == "long long" || evtType == "Long_t") evtKind = EvtKind::I64;
-                else if (evtType == "UInt_t" || evtType == "unsigned int") evtKind = EvtKind::U32;
-                else if (evtType == "Int_t" || evtType == "int") evtKind = EvtKind::I32;
-                else throw std::runtime_error("Unsupported aux 'event' branch type '" + evtType + "' in: " + path);
-
-                Int_t rI32 = 0;
-                UInt_t rU32 = 0;
-                Int_t eI32 = 0;
-                UInt_t eU32 = 0;
-                Long64_t eI64 = 0;
-                ULong64_t eU64 = 0;
-                Float_t q0 = 0.0f;
-                Float_t q1 = 0.0f;
-                UShort_t auxBcid = 0xFFFFu;
-                UInt_t auxFlags0 = 0u;
-                UInt_t auxFlags1 = 0u;
-                const bool hasAuxBcid = (tree->GetBranch("rc_bcid") != nullptr);
-                const bool hasAuxFlags = (tree->GetBranch("rc_flags_vn0") != nullptr &&
-                                          tree->GetBranch("rc_flags_vn1") != nullptr);
-
-                if (runIsU32) tree->SetBranchAddress("run", &rU32);
-                else tree->SetBranchAddress("run", &rI32);
-                switch (evtKind) {
-                    case EvtKind::U64: tree->SetBranchAddress("event", &eU64); break;
-                    case EvtKind::I64: tree->SetBranchAddress("event", &eI64); break;
-                    case EvtKind::U32: tree->SetBranchAddress("event", &eU32); break;
-                    case EvtKind::I32: tree->SetBranchAddress("event", &eI32); break;
-                }
-                tree->SetBranchAddress("myVetoNu0_rawCharge35", &q0);
-                tree->SetBranchAddress("myVetoNu1_rawCharge35", &q1);
-                if (hasAuxBcid) {
-                    tree->SetBranchStatus("rc_bcid", 1);
-                    tree->SetBranchAddress("rc_bcid", &auxBcid);
-                }
-                if (hasAuxFlags) {
-                    tree->SetBranchStatus("rc_flags_vn0", 1);
-                    tree->SetBranchStatus("rc_flags_vn1", 1);
-                    tree->SetBranchAddress("rc_flags_vn0", &auxFlags0);
-                    tree->SetBranchAddress("rc_flags_vn1", &auxFlags1);
-                }
-                const Long64_t nEnt = tree->GetEntries();
-                if (nEnt > 0) {
-                    local.reserve(local.size() + static_cast<size_t>(nEnt));
-                    for (Long64_t e = 0; e < nEnt; ++e) {
-                        if (tree->GetEntry(e) > 0) {
-                            const uint32_t rk = runIsU32 ? static_cast<uint32_t>(rU32) : static_cast<uint32_t>(rI32);
-                            uint64_t ek = 0ull;
-                            switch (evtKind) {
-                                case EvtKind::U64: ek = static_cast<uint64_t>(eU64); break;
-                                case EvtKind::I64: ek = static_cast<uint64_t>(eI64); break;
-                                case EvtKind::U32: ek = static_cast<uint64_t>(eU32); break;
-                                case EvtKind::I32: ek = static_cast<uint64_t>(static_cast<uint32_t>(eI32)); break;
-                            }
-                            local.push_back(AuxLookupRow{
-                                rk, ek, q0, q1,
-                                hasAuxBcid ? static_cast<uint16_t>(auxBcid) : static_cast<uint16_t>(0xFFFFu),
-                                hasAuxFlags ? static_cast<uint32_t>(auxFlags0) : 0u,
-                                hasAuxFlags ? static_cast<uint32_t>(auxFlags1) : 0u,
-                                hasAuxFlags,
-                                false});
-                        }
-                    }
-                }
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(errMtx);
-            if (!firstErr) firstErr = std::current_exception();
-        }
-    };
-
-    std::vector<std::thread> pool;
-    pool.reserve(nThreads);
-    for (size_t t = 0; t < nThreads; ++t) pool.emplace_back(worker, t);
-    for (auto& th : pool) th.join();
-    if (firstErr) std::rethrow_exception(firstErr);
-
-    size_t tot = 0;
-    for (const auto& v : perThread) tot += v.size();
-    allRows.reserve(tot);
-    for (auto& v : perThread) {
-        allRows.insert(allRows.end(), v.begin(), v.end());
-        std::vector<AuxLookupRow>().swap(v);
-    }
-    std::sort(allRows.begin(), allRows.end());
-    if (!allRows.empty()) {
-        size_t outIdx = 0;
-        for (size_t i = 1; i < allRows.size(); ++i) {
-            if (allRows[i].run == allRows[outIdx].run && allRows[i].eventID == allRows[outIdx].eventID) {
-                allRows[outIdx].duplicateConflict = true;
-                allRows[outIdx].q0 = kNaNF;
-                allRows[outIdx].q1 = kNaNF;
-                allRows[outIdx].flags0 |= 128u;
-                allRows[outIdx].flags1 |= 128u;
-            } else {
-                ++outIdx;
-                if (outIdx != i) allRows[outIdx] = allRows[i];
-            }
-        }
-        allRows.resize(outIdx + 1);
-    }
-    return allRows;
 }
 
 struct SchemaSignature {
@@ -791,7 +620,8 @@ struct SchemaSignature {
 };
 
 bool probeFileSchema(const std::string& fpath, SchemaSignature& sigOut, int* firstRunOut = nullptr) {
-    std::unique_ptr<TFile> tf(TFile::Open(fpath.c_str(), "READ"));
+    const std::string openPath = ScannerIo::normalizeEosToXrootd(fpath);
+    std::unique_ptr<TFile> tf(TFile::Open(openPath.c_str(), "READ"));
     if (!tf || tf->IsZombie()) {
         throw std::runtime_error("Cannot open ROOT file: " + fpath);
     }
@@ -802,33 +632,26 @@ bool probeFileSchema(const std::string& fpath, SchemaSignature& sigOut, int* fir
     if (tree->GetEntries() <= 0) {
         return false;
     }
-    std::unordered_set<std::string> br;
-    if (auto* blist = tree->GetListOfBranches()) {
-        for (int i = 0; i < blist->GetEntries(); ++i) {
-            br.insert(blist->At(i)->GetName());
-        }
-    }
+    const auto probe = ScannerIo::probeSchemaFast(tree, {"eventID", "BCID", "eventTime", "Track_nLayers"});
     SchemaSignature sig;
-    sig.hasVetoSt = br.count("VetoSt10_raw_charge") > 0;
-    sig.hasTimeNotLocaltime = (br.count("VetoNu0_localtime") == 0) && (br.count("VetoNu0_time") > 0);
-    sig.hasNativeVeto11 = (br.count("Veto11_raw_charge") > 0) || (br.count("VetoSt11_raw_charge") > 0);
-    sig.hasPreshower23 = (br.count("Preshower2_raw_charge") > 0) && (br.count("Preshower3_raw_charge") > 0);
-    sig.hasMuon = (br.count("Muon0_raw_charge") > 0) && (br.count("Muon1_raw_charge") > 0) &&
-                  (br.count("Track_X_atMuon1") > 0) && (br.count("Track_X_atMuon2") > 0);
-    sig.hasReducedCharge = (br.count("VetoNu0_reduced_charge") > 0) && (br.count("VetoNu1_reduced_charge") > 0);
-    sig.hasVetoGm = (br.count("VetoGm0_raw_charge") > 0) && (br.count("VetoGm1_raw_charge") > 0);
-    sig.hasCrossingAngle = br.count("crossingAngle") > 0;
-    sig.hasFillNumber = br.count("fillNumber") > 0;
-    sig.hasTruth = (br.count("truth_pdg") > 0) && (br.count("truth_dec_z") > 0);
+    sig.hasVetoSt = probe.has("VetoSt10_raw_charge");
+    sig.hasTimeNotLocaltime = !probe.has("VetoNu0_localtime") && probe.has("VetoNu0_time");
+    sig.hasNativeVeto11 = probe.has("Veto11_raw_charge") || probe.has("VetoSt11_raw_charge");
+    sig.hasPreshower23 = probe.has("Preshower2_raw_charge") && probe.has("Preshower3_raw_charge");
+    sig.hasMuon = probe.has("Muon0_raw_charge") && probe.has("Muon1_raw_charge") &&
+                  probe.has("Track_X_atMuon1") && probe.has("Track_X_atMuon2");
+    sig.hasReducedCharge = probe.has("VetoNu0_reduced_charge") && probe.has("VetoNu1_reduced_charge");
+    sig.hasVetoGm = probe.has("VetoGm0_raw_charge") && probe.has("VetoGm1_raw_charge");
+    sig.hasCrossingAngle = probe.has("crossingAngle");
+    sig.hasFillNumber = probe.has("fillNumber");
+    sig.hasTruth = probe.has("truth_pdg") && probe.has("truth_dec_z");
 
-    ROOT::RDataFrame probeDf(*tree);
-    sig.eventIDType = br.count("eventID") ? probeDf.GetColumnType("eventID") : "Int_t";
-    sig.bcidType = br.count("BCID") ? probeDf.GetColumnType("BCID") : "";
-    sig.eventTimeType = br.count("eventTime") ? probeDf.GetColumnType("eventTime") : "UInt_t";
-    sig.nLayersType = probeDf.GetColumnType("Track_nLayers");
-    if (firstRunOut && br.count("run")) {
-        auto rFirst = probeDf.Filter("run > 0").Range(0, 1).Take<Int_t>("run");
-        if (!rFirst->empty()) *firstRunOut = rFirst->at(0);
+    sig.eventIDType = probe.has("eventID") ? probe.typeOf("eventID", "Int_t") : "Int_t";
+    sig.bcidType = probe.has("BCID") ? probe.typeOf("BCID", "") : "";
+    sig.eventTimeType = probe.has("eventTime") ? probe.typeOf("eventTime", "UInt_t") : "UInt_t";
+    sig.nLayersType = probe.typeOf("Track_nLayers", "ROOT::VecOps::RVec<unsigned int>");
+    if (firstRunOut && probe.has("run")) {
+        *firstRunOut = ScannerIo::readFirstPositiveRunFast(tree, 2048);
         if (*firstRunOut <= 0) {
             const auto pos = fpath.find("Faser-Physics-");
             if (pos != std::string::npos && pos + 20 <= fpath.size()) {
@@ -840,6 +663,60 @@ bool probeFileSchema(const std::string& fpath, SchemaSignature& sigOut, int* fir
     }
     sigOut = sig;
     return true;
+}
+
+std::vector<std::string> collectT6ActiveBranches(const SchemaSignature& sig, bool isMC, bool isGenie) {
+    std::vector<std::string> branches = {
+        "run", "eventID", "distanceToCollidingBCID", "inputBits", "longTracks",
+        "Track_pz0", "Track_px0", "Track_py0", "Track_nLayers", "Track_nDoF", "Track_Chi2", "Track_r_atMaxRadius",
+        "Track_X_atVetoNu", "Track_Y_atVetoNu",
+        "Track_X_atVetoStation1", "Track_Y_atVetoStation1",
+        "Track_X_atVetoStation2", "Track_Y_atVetoStation2",
+        "Track_X_atTrig", "Track_Y_atTrig",
+        "Track_X_atPreshower1", "Track_Y_atPreshower1",
+        "Track_X_atPreshower2", "Track_Y_atPreshower2",
+        "Track_X_atMuon1", "Track_Y_atMuon1",
+        "Track_X_atMuon2", "Track_Y_atMuon2",
+        "Timing0_charge", "Timing1_charge", "Timing2_charge", "Timing3_charge",
+        "Preshower0_charge", "Preshower1_charge",
+        "VetoNu0_reduced_charge", "VetoNu1_reduced_charge"
+    };
+    if (!isMC) {
+        branches.emplace_back("eventTime");
+        if (!sig.bcidType.empty()) branches.emplace_back("BCID");
+    }
+    if (sig.hasCrossingAngle) branches.emplace_back("crossingAngle");
+    if (sig.hasFillNumber) branches.emplace_back("fillNumber");
+    if (isGenie && sig.hasTruth) branches.emplace_back("truth_dec_z");
+    const std::string v20 = sig.hasVetoSt ? "VetoSt20" : "Veto20";
+    const std::string v21 = sig.hasVetoSt ? "VetoSt21" : "Veto21";
+    branches.push_back(v20 + "_charge");
+    branches.push_back(v21 + "_charge");
+    const std::string timeSuf = sig.hasTimeNotLocaltime ? "_time" : "_localtime";
+    std::vector<std::string> pfxs = {
+        "VetoNu0", "VetoNu1",
+        sig.hasVetoSt ? "VetoSt10" : "Veto10",
+        sig.hasVetoSt ? "VetoSt11" : "Veto11",
+        v20, v21,
+        "Timing0", "Timing1", "Timing2", "Timing3",
+        "Preshower0", "Preshower1", "Preshower2", "Preshower3",
+        "Muon0", "Muon1"
+    };
+    if (sig.hasVetoGm) {
+        pfxs.emplace_back("VetoGm0");
+        pfxs.emplace_back("VetoGm1");
+        branches.emplace_back("VetoGm0_charge");
+        branches.emplace_back("VetoGm1_charge");
+    }
+    for (const auto& p : pfxs) {
+        branches.push_back(p + "_status");
+        branches.push_back(p + "_bcidtime");
+        branches.push_back(p + "_triggertime");
+        branches.push_back(p + timeSuf);
+        branches.push_back(p + "_raw_charge");
+        branches.push_back(p + "_width");
+    }
+    return branches;
 }
 
 struct FastHist1D {
@@ -1408,10 +1285,7 @@ void writeOutput(
     const std::map<std::string, T6VetoGmMaps>& gmMaps,
     std::vector<T6VetoGmRecord>& gmRecs) {
 
-    std::unique_ptr<TFile> outFile(TFile::Open(outputPath.c_str(), "RECREATE"));
-    if (!outFile || outFile->IsZombie()) {
-        throw std::runtime_error("Cannot create T6 output: " + outputPath);
-    }
+    std::unique_ptr<TFile> outFile = ScannerIo::openOutputRootZstd3(outputPath);
 
     TTree* st = new TTree("t6_run_summary", "Stage T6 per-run yield, timing resolution, PS2/3 & VetoGm telemetry");
     T6RunStats row;
@@ -1670,6 +1544,7 @@ void printUsage(const char* argv0) {
 
 int main(int argc, char* argv[]) {
     ROOT::EnableThreadSafety();
+    ScannerIo::configureOptimalXrootdIo();
     TH1::AddDirectory(false);
 
     std::string mode;
@@ -1836,7 +1711,7 @@ int main(int argc, char* argv[]) {
             auto itWg = runWaveformGlobs.find(r);
             if (itWg == runWaveformGlobs.end()) continue;
             for (const auto& matched : expandLocalGlob(itWg->second)) {
-                auxFilesRaw.push_back(toXrootdUrl(matched));
+                auxFilesRaw.push_back(ScannerIo::normalizeEosToXrootd(matched));
             }
         }
     }
@@ -1858,16 +1733,18 @@ int main(int argc, char* argv[]) {
     }
 
     const auto auxLoadStart = std::chrono::steady_clock::now();
-    const std::vector<AuxLookupRow> auxRows = groups.empty() ? std::vector<AuxLookupRow>{} : loadAuxRows(auxFiles, threads);
+    const auto auxTable = groups.empty()
+        ? AuxReducedCharge::AuxLookupTable{}
+        : AuxReducedCharge::AuxLookupTable::load(auxFiles, threads);
     const double auxLoadS = std::chrono::duration<double>(std::chrono::steady_clock::now() - auxLoadStart).count();
     if (!auxFiles.empty()) {
-        INFO("Loaded ", auxRows.size(), " aux reduced-charge rows from ", auxFiles.size(),
-             " files in ", auxLoadS, " s");
+        INFO("Loaded ", auxTable.size(), " aux reduced-charge rows from ", auxFiles.size(),
+             " files in ", auxLoadS, " s (duplicates=", auxTable.nDuplicateKeys, ")");
     }
-    const bool hasAux = !auxRows.empty();
+    const bool hasAux = !auxTable.empty();
     std::unordered_set<uint32_t> auxRunsPresent;
     auxRunsPresent.reserve(512);
-    for (const auto& ar : auxRows) auxRunsPresent.insert(ar.run);
+    for (const auto& ar : auxTable.rows) auxRunsPresent.insert(ar.run);
     std::atomic<uint64_t> nMissingAux{0};
     std::mutex missingAuxMtx;
     std::string firstMissingAuxMsg;
@@ -1897,7 +1774,8 @@ int main(int argc, char* argv[]) {
         const SchemaSignature sig = grp.sig;
         const bool effectiveHasRedQ = sig.hasReducedCharge || hasAux;
         TChain chain("nt");
-        for (const auto& f : grp.files) chain.Add(f.c_str());
+        for (const auto& f : grp.files) chain.Add(ScannerIo::normalizeEosToXrootd(f).c_str());
+        ScannerIo::configureTreeCache(&chain, collectT6ActiveBranches(sig, isMC, isGenie));
         INFO("T6 mode=", mode, " group (", skey, "): ", grp.files.size(), " files, slots=", nSlots);
 
         ROOT::RDF::RNode df = ROOT::RDataFrame(chain);
@@ -2046,7 +1924,7 @@ int main(int argc, char* argv[]) {
         ensureRVecD("Track_X_atMuon2"); ensureRVecD("Track_Y_atMuon2");
         ensureRVecD("truth_dec_z");
 
-        if (sig.nLayersType.find("unsigned") != std::string::npos || sig.nLayersType.find("uint") != std::string::npos) {
+        if (ScannerIo::isUnsignedTypeName(sig.nLayersType)) {
             df = attachTrackDataColumn<unsigned int>(df);
         } else {
             df = attachTrackDataColumn<int>(df);
@@ -2332,44 +2210,40 @@ int main(int argc, char* argv[]) {
 
                 bool missingAuxThisEvent = false;
                 if (useAuxForGroup) {
-                    AuxLookupRow keyRow;
-                    keyRow.run = static_cast<uint32_t>(run);
-                    keyRow.eventID = eventID_u64;
-                    auto itAux = std::lower_bound(auxRows.begin(), auxRows.end(), keyRow);
-                    if (itAux == auxRows.end() || itAux->run != keyRow.run || itAux->eventID != keyRow.eventID) {
+                    const auto* auxRow = auxTable.find(static_cast<uint32_t>(run), eventID_u64);
+                    if (!auxRow) {
                         rcIn0.auxFound = false;
                         rcIn1.auxFound = false;
                         missingAuxThisEvent = true;
                     } else {
                         const bool v20Good = isGoodTimingStatusUnified(aux.v20Status);
                         const bool v21Good = isGoodTimingStatusUnified(aux.v21Status);
-                        const bool psGood = isGoodTimingStatusUnified(aux.ps0Status) ||
-                                            isGoodTimingStatusUnified(aux.ps1Status);
+                        const bool ps0Good = isGoodTimingStatusUnified(aux.ps0Status);
+                        const bool ps1Good = isGoodTimingStatusUnified(aux.ps1Status);
                         const bool trigGood = isGoodTimingStatusUnified(aux.t0Status) ||
                                               isGoodTimingStatusUnified(aux.t1Status) ||
                                               isGoodTimingStatusUnified(aux.t2Status) ||
                                               isGoodTimingStatusUnified(aux.t3Status);
-                        const bool timingOK = (run < 18500)
-                            ? (v20Good || v21Good || psGood)
-                            : (v20Good || v21Good || trigGood || (!brokenPs && psGood));
-                        const bool bcidMis = (physBcid >= 0 && physBcid < 3564 && itAux->bcid != 0xFFFFu &&
-                                              static_cast<uint16_t>(physBcid) != itAux->bcid);
+                        const bool timingOK = AuxReducedCharge::AuxLookupTable::evaluateTimingOK(
+                            static_cast<uint32_t>(run), brokenPs,
+                            v20Good, v21Good, ps0Good, ps1Good, trigGood);
+                        const bool bcidMis = AuxReducedCharge::AuxLookupTable::isBcidMismatch(physBcid, *auxRow);
 
                         rcIn0.auxFound = true;
-                        rcIn0.auxDuplicateConflict = itAux->duplicateConflict;
+                        rcIn0.auxDuplicateConflict = auxRow->duplicateConflict;
                         rcIn0.auxBcidMismatch = bcidMis;
-                        rcIn0.hasAuxMetaFlags = itAux->hasMetaFlags;
-                        rcIn0.auxMetaFlags = itAux->flags0;
+                        rcIn0.hasAuxMetaFlags = auxRow->hasMetaFlags;
+                        rcIn0.auxMetaFlags = auxRow->flags0;
                         rcIn0.timingOK = timingOK;
-                        rcIn0.qRedIn = itAux->q0;
+                        rcIn0.qRedIn = auxRow->q0;
 
                         rcIn1.auxFound = true;
-                        rcIn1.auxDuplicateConflict = itAux->duplicateConflict;
+                        rcIn1.auxDuplicateConflict = auxRow->duplicateConflict;
                         rcIn1.auxBcidMismatch = bcidMis;
-                        rcIn1.hasAuxMetaFlags = itAux->hasMetaFlags;
-                        rcIn1.auxMetaFlags = itAux->flags1;
+                        rcIn1.hasAuxMetaFlags = auxRow->hasMetaFlags;
+                        rcIn1.auxMetaFlags = auxRow->flags1;
                         rcIn1.timingOK = timingOK;
-                        rcIn1.qRedIn = itAux->q1;
+                        rcIn1.qRedIn = auxRow->q1;
                     }
                 }
 
@@ -2378,7 +2252,7 @@ int main(int argc, char* argv[]) {
                 const float vn0RedVal = eval0.effectiveRedQ;
                 const float vn1RedVal = eval1.effectiveRedQ;
 
-                // Calibrate event timing under both downstream masks (withPS23 vs noPS23)
+                // Calibrate event timing under both downstream masks (withPS23 vs noPS23) reusing WP1 EventCovCache
                 const TimingCalib::EventTimingOutput evt = isMC
                     ? calib->calibrateMCEvent(run, eventID, raw, true, true)
                     : (hasRunOffsets
@@ -2389,11 +2263,17 @@ int main(int argc, char* argv[]) {
                     : (isMC ? TimingCalibrator::targetDataPeriodForMC(run, eventID)
                             : canonicalPeriodForDataRun(run));
                 const auto covModel = calib->periodCovarianceModel(covPer);
+                const auto covCache = TimingCalibrator::buildEventCovarianceCache(evt, covModel);
                 const double leadYTrig = tk.validPos[3] ? tk.y[3] : kNaN;
-                const auto downW = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownWithPS23, 0u, covModel);
-                const auto downN = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownNoPS23, 0u, covModel);
+                const bool hasValidPs23 =
+                    evt.channels[static_cast<int>(TimingChannel::Preshower2)].valid ||
+                    evt.channels[static_cast<int>(TimingChannel::Preshower3)].valid;
+                const auto downW = TimingCalibrator::fitDownstreamReferenceModeCached(
+                    evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownWithPS23, 0u);
+                const auto downN = hasValidPs23
+                    ? TimingCalibrator::fitDownstreamReferenceModeCached(
+                          evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownNoPS23, 0u)
+                    : downW;
 
                 const bool c0V = evt.channels[iVN0].valid;
                 const bool c1V = evt.channels[iVN1].valid;
@@ -2512,12 +2392,29 @@ int main(int argc, char* argv[]) {
                 const bool wpPrimWith = passWpPrimary(downOkW, dt0W, dt1W);
                 const bool wpPrimNo = passWpPrimary(downOkN, dt0N, dt1N);
 
-                const auto downA = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u, covModel);
-                const auto downBn = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBNoPS23, 0u, covModel);
-                const auto downBw = TimingCalibrator::fitDownstreamReferenceMode(
-                    evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBWithPS23, 0u, covModel);
+                const bool isPromptMuonLike = passPsEff &&
+                    (region == REG_KIN_SR || region == REG_CR_GEOM_OUTER || region == REG_CR_GEOM_HITHETA || region == REG_CR_EDGE_VN) &&
+                    !zoneAEra;
+                const bool v0Mip = raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 30.0;
+                const bool v1Mip = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
+                const bool needDownA = (region == REG_KIN_SR && passPsNom && c0V && c1V && v0Mip && v1Mip);
+                const bool needDownB = isPromptMuonLike || needDownA;
+
+                TimingCalib::DownstreamRefResult downA{};
+                TimingCalib::DownstreamRefResult downBn{};
+                TimingCalib::DownstreamRefResult downBw{};
+                if (needDownA) {
+                    downA = TimingCalibrator::fitDownstreamReferenceModeCached(
+                        evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownA, 0u);
+                }
+                if (needDownB) {
+                    downBn = TimingCalibrator::fitDownstreamReferenceModeCached(
+                        evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBNoPS23, 0u);
+                    downBw = hasValidPs23
+                        ? TimingCalibrator::fitDownstreamReferenceModeCached(
+                              evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw, kMaskDownBWithPS23, 0u)
+                        : downBn;
+                }
                 const bool downAOk = downA.valid && downA.nUsed >= 1 && (downA.ndof <= 0 || (downA.chi2 / std::max(1, downA.ndof)) < 5.0);
                 const bool downBnOk = downBn.valid && downBn.nUsed >= 1 && (downBn.ndof <= 0 || (downBn.chi2 / std::max(1, downBn.ndof)) < 5.0);
                 const bool downBwOk = downBw.valid && downBw.nUsed >= 1 && (downBw.ndof <= 0 || (downBw.chi2 / std::max(1, downBw.ndof)) < 5.0);
@@ -2530,8 +2427,6 @@ int main(int argc, char* argv[]) {
                     if (passPsNom) ++rs.nClean1TrkNom;
                     if (passPsEff) ++rs.nClean1TrkEff;
                 }
-                const bool v0Mip = raw[iVN0].present && std::isfinite(raw[iVN0].rawCharge) && raw[iVN0].rawCharge >= 30.0;
-                const bool v1Mip = raw[iVN1].present && std::isfinite(raw[iVN1].rawCharge) && raw[iVN1].rawCharge >= 30.0;
 
                 if (region == REG_KIN_SR) {
                     if (passPsNom) {
@@ -2595,9 +2490,6 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Per-run timing resolution moments & PS2/3 comparison (use passPsEff so p0013 broken runs have full muon statistics)
-                const bool isPromptMuonLike = passPsEff &&
-                    (region == REG_KIN_SR || region == REG_CR_GEOM_OUTER || region == REG_CR_GEOM_HITHETA || region == REG_CR_EDGE_VN) &&
-                    !zoneAEra;
                 const bool isV2Sat = ((aux.v20Status >= 0) && ((static_cast<uint32_t>(aux.v20Status) & 4u) != 0u)) ||
                                      ((aux.v21Status >= 0) && ((static_cast<uint32_t>(aux.v21Status) & 4u) != 0u));
                 const bool isNoMuon = (!evt.channels[iMuon0].valid) && (!evt.channels[iMuon1].valid);
@@ -2690,13 +2582,19 @@ int main(int argc, char* argv[]) {
                         auto& pg = slotPsGroups[slot][psGrp];
                         if (!pg.initialized) pg.init(psGrp);
 
-                        const auto downLooTim01No = TimingCalibrator::fitDownstreamReferenceMode(
-                            evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
-                            kMaskDownNoPS23, (1u << iTim01), covModel);
-                        const auto downLooTim01With = TimingCalibrator::fitDownstreamReferenceMode(
-                            evt, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
-                            kMaskDownWithPS23, (1u << iTim01), covModel);
                         const bool tim01V = evt.channels[iTim01].valid;
+                        TimingCalib::DownstreamRefResult downLooTim01No{};
+                        TimingCalib::DownstreamRefResult downLooTim01With{};
+                        if (tim01V) {
+                            downLooTim01No = TimingCalibrator::fitDownstreamReferenceModeCached(
+                                evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
+                                kMaskDownNoPS23, (1u << iTim01));
+                            downLooTim01With = hasValidPs23
+                                ? TimingCalibrator::fitDownstreamReferenceModeCached(
+                                      evt, covCache, DownstreamMode::Trimmed3Sigma, leadYTrig, &raw,
+                                      kMaskDownWithPS23, (1u << iTim01))
+                                : downLooTim01No;
+                        }
 
                         auto fillStratum = [&](int si) {
                             if (downN.valid) {
@@ -2988,7 +2886,7 @@ int main(int argc, char* argv[]) {
 
     const double wallS = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
     INFO("Completed T6 scan (", mode, "): files=", files.size(), " (skipped_empty=", nSkippedEmpty,
-         "), aux_rows=", auxRows.size(), ", missing_aux=", missingAuxCount,
+         "), aux_rows=", auxTable.size(), ", missing_aux=", missingAuxCount,
          ", total_events=", totEvents, ", blinded_sr_zoneb_skipped=", totBlinded,
          ", sr_za_nom=", totSrZaNom, ", sr_za_eff=", totSrZaEff,
          ", vetogm_recs=", mergedGmRecs.size(),
@@ -3002,7 +2900,7 @@ int main(int argc, char* argv[]) {
         sj["n_files"] = files.size();
         sj["n_skipped_empty"] = nSkippedEmpty;
         sj["n_aux_files"] = auxFiles.size();
-        sj["n_aux_rows"] = auxRows.size();
+        sj["n_aux_rows"] = auxTable.size();
         sj["n_missing_aux"] = missingAuxCount;
         sj["n_total"] = totEvents;
         sj["n_blinded_sr_zoneb_skipped"] = totBlinded;

@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1459,10 +1462,682 @@ void testStage220AnalyticalCircleRegionAndCone(const TimingCalibrator& calib) {
               << " ns, max |dsigSp|=" << maxSigSpDiff << " ns) & cone hypothesis verified\n";
 }
 
+void compareDownstreamParity(const DownstreamRefResult& got,
+                             const DownstreamRefResult& ref,
+                             const std::string& tag,
+                             double& maxDt0,
+                             double& maxDsigT0,
+                             double& maxDchi2,
+                             double& maxDsplitDiff,
+                             double& maxDsplitSig,
+                             double& maxDsplitPull,
+                             double& maxDspread,
+                             double& maxDspreadUntrim,
+                             double& maxDweight) {
+    require(got.valid == ref.valid, tag + ": valid mismatch");
+    if (!ref.valid) return;
+
+    require(got.nUsed == ref.nUsed, tag + ": nUsed mismatch");
+    require(got.ndof == ref.ndof, tag + ": ndof mismatch");
+    require(got.usedMask == ref.usedMask, tag + ": usedMask mismatch (trim flip!)");
+    require(got.nStationsUsed == ref.nStationsUsed, tag + ": nStationsUsed mismatch");
+    require(got.stationUsedMask == ref.stationUsedMask, tag + ": stationUsedMask mismatch");
+    require(got.usedGls == ref.usedGls, tag + ": usedGls mismatch");
+    require(got.nUsedUntrimmed == ref.nUsedUntrimmed, tag + ": nUsedUntrimmed mismatch");
+    require(got.nStationsUntrimmed == ref.nStationsUntrimmed, tag + ": nStationsUntrimmed mismatch");
+    require(got.nTrimmed == ref.nTrimmed, tag + ": nTrimmed mismatch (trim flip!)");
+    require(got.untrimmedMask == ref.untrimmedMask, tag + ": untrimmedMask mismatch");
+    require(got.trimmedMask == ref.trimmedMask, tag + ": trimmedMask mismatch (trim flip!)");
+    require(got.ndofUntrimmed == ref.ndofUntrimmed, tag + ": ndofUntrimmed mismatch");
+    require(got.splitValid == ref.splitValid, tag + ": splitValid mismatch");
+    require(got.splitUntrimmedValid == ref.splitUntrimmedValid, tag + ": splitUntrimmedValid mismatch");
+    require(got.postTrimUnwrapAnomaly == ref.postTrimUnwrapAnomaly, tag + ": postTrimUnwrapAnomaly mismatch");
+    require(got.postTrimSuspect16Ns == ref.postTrimSuspect16Ns, tag + ": postTrimSuspect16Ns mismatch");
+    require(got.postTrimUnwrapAnomalyPhaseFree == ref.postTrimUnwrapAnomalyPhaseFree,
+            tag + ": postTrimUnwrapAnomalyPhaseFree mismatch");
+    require(got.passesStationGuard == ref.passesStationGuard, tag + ": passesStationGuard mismatch");
+
+    const double dt0 = std::abs(got.t0Ns - ref.t0Ns);
+    const double dsigT0 = std::abs(got.sigmaT0Ns - ref.sigmaT0Ns);
+    const double dchi2 = std::abs(got.chi2 - ref.chi2);
+    const double dspread = std::abs(got.maxStationSpreadNs - ref.maxStationSpreadNs);
+    const double dspreadU = std::abs(got.maxStationSpreadUntrimmedNs - ref.maxStationSpreadUntrimmedNs);
+    requireNear(got.t0Ns, ref.t0Ns, 1e-12, tag + ": t0Ns");
+    requireNear(got.sigmaT0Ns, ref.sigmaT0Ns, 1e-12, tag + ": sigmaT0Ns");
+    requireNear(got.chi2, ref.chi2, 1e-10, tag + ": chi2");
+    requireNear(got.t0UntrimmedNs, ref.t0UntrimmedNs, 1e-12, tag + ": t0UntrimmedNs");
+    requireNear(got.sigmaT0UntrimmedNs, ref.sigmaT0UntrimmedNs, 1e-12, tag + ": sigmaT0UntrimmedNs");
+    requireNear(got.chi2Untrimmed, ref.chi2Untrimmed, 1e-10, tag + ": chi2Untrimmed");
+    requireNear(got.trimShiftNs, ref.trimShiftNs, 1e-12, tag + ": trimShiftNs");
+    requireNear(got.maxStationSpreadNs, ref.maxStationSpreadNs, 1e-12, tag + ": maxStationSpreadNs");
+    requireNear(got.maxStationSpreadUntrimmedNs, ref.maxStationSpreadUntrimmedNs, 1e-12,
+                tag + ": maxStationSpreadUntrimmedNs");
+    requireNear(got.maxChannelSpreadNs, ref.maxChannelSpreadNs, 1e-12, tag + ": maxChannelSpreadNs");
+
+    maxDt0 = std::max(maxDt0, dt0);
+    maxDsigT0 = std::max(maxDsigT0, dsigT0);
+    maxDchi2 = std::max(maxDchi2, dchi2);
+    maxDspread = std::max(maxDspread, dspread);
+    maxDspreadUntrim = std::max(maxDspreadUntrim, dspreadU);
+
+    for (int c = 0; c < kNumChannels; ++c) {
+        const double dw = std::abs(got.glsWeights[static_cast<std::size_t>(c)] -
+                                   ref.glsWeights[static_cast<std::size_t>(c)]);
+        requireNear(got.glsWeights[static_cast<std::size_t>(c)],
+                    ref.glsWeights[static_cast<std::size_t>(c)], 1e-12,
+                    tag + ": glsWeights[" + std::to_string(c) + "]");
+        maxDweight = std::max(maxDweight, dw);
+    }
+
+    if (ref.splitValid) {
+        const double dsd = std::abs(got.splitDiffNs - ref.splitDiffNs);
+        const double dss = std::abs(got.splitSigmaNs - ref.splitSigmaNs);
+        const double dsp = std::abs(got.splitPull - ref.splitPull);
+        requireNear(got.t0FrontNs, ref.t0FrontNs, 1e-12, tag + ": t0FrontNs");
+        requireNear(got.sigmaT0FrontNs, ref.sigmaT0FrontNs, 1e-12, tag + ": sigmaT0FrontNs");
+        requireNear(got.t0BackNs, ref.t0BackNs, 1e-12, tag + ": t0BackNs");
+        requireNear(got.sigmaT0BackNs, ref.sigmaT0BackNs, 1e-12, tag + ": sigmaT0BackNs");
+        requireNear(got.splitDiffNs, ref.splitDiffNs, 1e-12, tag + ": splitDiffNs");
+        requireNear(got.splitSigmaNs, ref.splitSigmaNs, 1e-12, tag + ": splitSigmaNs");
+        requireNear(got.splitPull, ref.splitPull, 1e-10, tag + ": splitPull");
+        maxDsplitDiff = std::max(maxDsplitDiff, dsd);
+        maxDsplitSig = std::max(maxDsplitSig, dss);
+        maxDsplitPull = std::max(maxDsplitPull, dsp);
+    }
+    if (ref.splitUntrimmedValid) {
+        requireNear(got.splitDiffUntrimmedNs, ref.splitDiffUntrimmedNs, 1e-12, tag + ": splitDiffUntrimmedNs");
+        requireNear(got.splitPullUntrimmed, ref.splitPullUntrimmed, 1e-10, tag + ": splitPullUntrimmed");
+    }
+}
+
+void testStage222Wp1SchurParity(bool runBench) {
+    // 1. Exhaustive verification of bitmask stationMaskFromChannelMask over all 2^14 masks
+    {
+        const auto& meta = TimingCalibrator::channelMetadata();
+        for (uint32_t mask = 0u; mask < (1u << kNumChannels); ++mask) {
+            uint32_t expectedSm = 0u;
+            for (int c = 0; c < kNumChannels; ++c) {
+                if ((mask & (1u << c)) != 0u) {
+                    expectedSm |= (1u << static_cast<int>(meta[static_cast<std::size_t>(c)].station));
+                }
+            }
+            require(TimingCalibrator::stationMaskFromChannelMask(mask) == expectedSm,
+                    "stationMaskFromChannelMask mismatch for mask=" + std::to_string(mask));
+            require(TimingCalibrator::countDistinctStations(mask) == __builtin_popcount(expectedSm),
+                    "countDistinctStations mismatch for mask=" + std::to_string(mask));
+        }
+    }
+
+    // 2. EventCovCache & thread_local OU table parity across multiple covariance models
+    {
+        EventTimingOutput evt;
+        for (int c = 0; c < kNumChannels; ++c) {
+            if (c == 3 || c == 11) continue; // leave two invalid channels
+            setCalCh(evt, static_cast<TimingChannel>(c), 0.1 * c, 0.18 + 0.03 * c, (c % 3 == 0));
+        }
+        const std::vector<TimingCovarianceModel> models = {
+            TimingCovarianceModel::defaultGls(),
+            TimingCovarianceModel::diagonal(),
+            TimingCovarianceModel{0.50, 0.20, 0.04, 0.0,  2.0,  0.0},
+            TimingCovarianceModel{0.50, 0.20, 0.04, 0.05, 0.01, 0.0}, // Lz < 0.05 clamped to 0.05
+            TimingCovarianceModel{0.60, 0.30, 0.08, 0.07, 0.75, 0.315},
+            TimingCovarianceModel{0.90, 0.75, 0.12, 0.09, 4.5,  1.5},
+        };
+        const auto& meta = TimingCalibrator::channelMetadata();
+        for (std::size_t mi = 0; mi < models.size(); ++mi) {
+            const auto& cov = models[mi];
+            const EventCovCache cache = TimingCalibrator::buildEventCovarianceCache(evt, cov);
+            require(cache.useCov == !cov.isDiagonal(), "EventCovCache::useCov mismatch");
+            for (int i = 0; i < kNumChannels; ++i) {
+                for (int j = 0; j < kNumChannels; ++j) {
+                    const double cRef = TimingCalibrator::computeChannelCovariance(i, j, evt, cov);
+                    requireNear(cache.at(i, j), cRef, 1e-15,
+                                "EventCovCache vs computeChannelCovariance model=" + std::to_string(mi));
+                    if (!cov.isDiagonal() && (cache.validMask & (1u << i)) != 0u &&
+                        (cache.validMask & (1u << j)) != 0u && cov.sigmaTrackExtrapNs > 0.0) {
+                        const double Lz = std::max(0.05, cov.trackCorrLengthM);
+                        const double dz = std::abs(meta[i].zMeters - meta[j].zMeters);
+                        const double ouDirect = (cov.sigmaTrackExtrapNs * cov.sigmaTrackExtrapNs) *
+                                                std::exp(-dz / Lz);
+                        TimingCovarianceModel ouOnly = TimingCovarianceModel::diagonal();
+                        ouOnly.sigmaTrackExtrapNs = cov.sigmaTrackExtrapNs;
+                        ouOnly.trackCorrLengthM = cov.trackCorrLengthM;
+                        const double ouGot = TimingCalibrator::computeChannelCovariance(i, j, evt, ouOnly) -
+                                             ((i == j) ? evt.channels[i].sigmaCalNs * evt.channels[i].sigmaCalNs : 0.0);
+                        requireNear(ouGot, ouDirect, 1e-15,
+                                    "OU thread_local table vs direct std::exp model=" + std::to_string(mi));
+                    }
+                }
+            }
+        }
+    }
+
+    double maxDt0 = 0.0;
+    double maxDsigT0 = 0.0;
+    double maxDchi2 = 0.0;
+    double maxDsplitDiff = 0.0;
+    double maxDsplitSig = 0.0;
+    double maxDsplitPull = 0.0;
+    double maxDspread = 0.0;
+    double maxDspreadUntrim = 0.0;
+    double maxDweight = 0.0;
+    double maxBackDchi2 = 0.0;
+    double maxBackDt = 0.0;
+    double maxBackSig = 0.0;
+    double maxSpeedDt0 = 0.0;
+    double maxSpeedDbeta = 0.0;
+    double maxSpeedDchi2 = 0.0;
+    double maxLooDt0 = 0.0;
+    double maxLooDsigT0 = 0.0;
+    double maxLooDres = 0.0;
+    double maxLooDsigDiff = 0.0;
+    double maxLooDpull = 0.0;
+
+    // 3. Direct A/B parity on all 5 AUDIT-005 counterexamples + positive control
+    {
+        auto checkAuditCase = [&](const EventTimingOutput& evt, const std::string& label) {
+            const auto cov = TimingCovarianceModel::defaultGls();
+            const auto ref = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+                evt, DownstreamMode::Trimmed3Sigma, std::numeric_limits<double>::quiet_NaN(),
+                nullptr, TimingCalibrator::defaultDownstreamMask(), 0u, cov);
+            const auto fast = TimingCalibrator::fitDownstreamReferenceMode(
+                evt, DownstreamMode::Trimmed3Sigma, std::numeric_limits<double>::quiet_NaN(),
+                nullptr, TimingCalibrator::defaultDownstreamMask(), 0u, cov);
+            compareDownstreamParity(fast, ref, label, maxDt0, maxDsigT0, maxDchi2, maxDsplitDiff,
+                                    maxDsplitSig, maxDsplitPull, maxDspread, maxDspreadUntrim, maxDweight);
+        };
+        {
+            EventTimingOutput evt;
+            setCalCh(evt, TimingChannel::VetoNu0, +2.49, 0.53);
+            setCalCh(evt, TimingChannel::VetoNu1, +2.49, 0.54);
+            setCalCh(evt, TimingChannel::Veto20,  -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Veto21,  -2.49, 0.25);
+            checkAuditCase(evt, "AUDIT-005 CE1");
+        }
+        {
+            EventTimingOutput evt;
+            setCalCh(evt, TimingChannel::VetoNu0,    +2.49, 0.53);
+            setCalCh(evt, TimingChannel::VetoNu1,    +2.49, 0.54);
+            setCalCh(evt, TimingChannel::Veto20,     -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Veto21,     -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Preshower0, +2.49, 0.25);
+            checkAuditCase(evt, "AUDIT-005 CE2");
+        }
+        {
+            EventTimingOutput evt;
+            setCalCh(evt, TimingChannel::VetoNu0,    +2.49, 0.53);
+            setCalCh(evt, TimingChannel::VetoNu1,    +2.49, 0.54);
+            setCalCh(evt, TimingChannel::Veto10,     -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Veto20,     -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Preshower0, +2.49, 0.25);
+            checkAuditCase(evt, "AUDIT-005 CE3");
+        }
+        {
+            EventTimingOutput evt;
+            setCalCh(evt, TimingChannel::Veto10, -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Veto20, -2.49, 0.25);
+            checkAuditCase(evt, "AUDIT-005 CE4");
+        }
+        {
+            EventTimingOutput evt;
+            setCalCh(evt, TimingChannel::Veto20,     -2.49, 0.25);
+            setCalCh(evt, TimingChannel::Preshower0, -2.49, 0.25);
+            checkAuditCase(evt, "AUDIT-005 CE5");
+        }
+        {
+            EventTimingOutput evt;
+            setCalCh(evt, TimingChannel::Veto10,     +0.05, 0.23);
+            setCalCh(evt, TimingChannel::Veto11,     +6.00, 0.23);
+            setCalCh(evt, TimingChannel::Veto20,     -0.04, 0.23);
+            setCalCh(evt, TimingChannel::Timing01,   +0.02, 0.35);
+            setCalCh(evt, TimingChannel::Preshower0, -0.06, 0.28);
+            setCalCh(evt, TimingChannel::Muon0,      +0.08, 0.25);
+            checkAuditCase(evt, "AUDIT-005 PosCtrl");
+        }
+    }
+
+    // 4. 10,000-event randomized A/B parity test (correlated SPD, diagonal, borderline pull ~= 3.5,
+    //    near-tied dual outliers, 0/1/2/3 trims, Dig-1/Dig-2 mixes, large global common-mode)
+    constexpr int kNumRandEvents = 10000;
+    std::mt19937_64 rng(20261208ULL);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::normal_distribution<double> gauss(0.0, 1.0);
+
+    std::array<int, 4> trimCounts{};
+    int nBorderlineTested = 0;
+
+    for (int ie = 0; ie < kNumRandEvents; ++ie) {
+        const bool isDiagCase = (ie >= 7000 && ie < 8500);
+        const bool isBorderlineCase = (ie >= 8500 && ie < 9500);
+        const bool isEdgeCase = (ie >= 9500);
+
+        TimingCovarianceModel cov = TimingCovarianceModel::defaultGls();
+        if (isDiagCase || (isBorderlineCase && (ie % 4 == 0)) || (isEdgeCase && (ie % 6 == 4))) {
+            cov = TimingCovarianceModel::diagonal();
+        } else {
+            cov.rhoSameStation = 0.05 + 0.70 * u01(rng);
+            cov.rhoSamePlate = cov.rhoSameStation + (0.95 - cov.rhoSameStation) * u01(rng);
+            cov.sigmaSharedBoardNs = (u01(rng) < 0.85) ? (0.01 + 0.14 * u01(rng)) : 0.0;
+            cov.sigmaTrackExtrapNs = (u01(rng) < 0.85) ? (0.01 + 0.09 * u01(rng)) : 0.0;
+            cov.trackCorrLengthM = 0.2 + 4.8 * u01(rng);
+            if (isEdgeCase && (ie % 3 == 0)) {
+                cov.sigmaGlobalCommonNs = 5.0;
+            } else {
+                const double rCm = u01(rng);
+                cov.sigmaGlobalCommonNs = (rCm < 0.5) ? 0.0 : ((rCm < 0.8) ? 0.315 : (0.05 + 0.95 * u01(rng)));
+            }
+        }
+
+        EventTimingOutput evt;
+        std::array<RawChannelInput, kNumChannels> rawIn{};
+        const double tTrue = (isEdgeCase && (ie % 4 == 0))
+                                 ? (100.0 + 0.4 * gauss(rng))
+                                 : (0.4 * gauss(rng));
+
+        // Choose active channels
+        std::vector<int> activeDown;
+        if (isEdgeCase && (ie % 7 == 0)) {
+            // 1, 2, or 3 channel minimal subsets
+            const int nTarget = 1 + (ie % 3);
+            std::vector<int> pool(12);
+            std::iota(pool.begin(), pool.end(), 2);
+            std::shuffle(pool.begin(), pool.end(), rng);
+            for (int k = 0; k < nTarget; ++k) activeDown.push_back(pool[static_cast<std::size_t>(k)]);
+        } else if (isBorderlineCase) {
+            // Ensure >= 4 channels across >= 3 stations so station-preserving LOO applies
+            std::vector<int> pool(12);
+            std::iota(pool.begin(), pool.end(), 2);
+            std::shuffle(pool.begin(), pool.end(), rng);
+            const int nTarget = 5 + static_cast<int>(rng() % 8); // 5..12
+            for (int k = 0; k < nTarget; ++k) activeDown.push_back(pool[static_cast<std::size_t>(k)]);
+        } else {
+            const double keepProb = 0.35 + 0.60 * u01(rng);
+            for (int c = 2; c < kNumChannels; ++c) {
+                if (u01(rng) < keepProb) activeDown.push_back(c);
+            }
+            if (activeDown.size() < 3) {
+                activeDown = {2, 4, 6, 8, 12};
+            }
+        }
+
+        // VetoNu0/1 channels
+        for (int c = 0; c < 2; ++c) {
+            if (u01(rng) < 0.75) {
+                const double sig = 0.30 + 0.40 * u01(rng);
+                const double tVal = tTrue + (u01(rng) < 0.5 ? 0.0 : 4.5) + sig * gauss(rng);
+                setCalCh(evt, static_cast<TimingChannel>(c), tVal, sig, u01(rng) < 0.25);
+                evt.channels[c].aboveMip = (u01(rng) < 0.85);
+            }
+        }
+
+        for (int c : activeDown) {
+            double sig = 0.10 + 0.75 * u01(rng);
+            if (isEdgeCase && (ie % 6 == 2 || ie % 6 == 4) && c == activeDown.front()) {
+                sig = 1e-4; // extreme variance-ratio cancellation stress test (correlated & diagonal)
+            } else if (isDiagCase && (ie % 10 == 0) && c == activeDown.front()) {
+                sig = 0.02; // moderate variance-ratio stress test
+            }
+            const bool dig2 = (c >= 8) ? (u01(rng) < 0.75) : (u01(rng) < 0.25);
+            const double tVal = tTrue + sig * gauss(rng);
+            setCalCh(evt, static_cast<TimingChannel>(c), tVal, sig, dig2);
+            evt.channels[c].aboveMip = (u01(rng) < 0.90);
+            evt.channels[c].dTrigAnchorNs = 0.5 * gauss(rng);
+            rawIn[static_cast<std::size_t>(c)].rawCharge = 20.0 + 120.0 * u01(rng);
+        }
+
+        DownstreamMode mode = DownstreamMode::Trimmed3Sigma;
+        uint32_t allowedMask = TimingCalibrator::defaultDownstreamMask();
+        uint32_t excludeMask = 0u;
+        double leadY = std::numeric_limits<double>::quiet_NaN();
+
+        if (!isBorderlineCase) {
+            const double rMode = u01(rng);
+            if (rMode < 0.075) mode = DownstreamMode::AllValid;
+            else if (rMode < 0.15) mode = DownstreamMode::TimingGeom;
+            if (u01(rng) < 0.5) leadY = -80.0 + 160.0 * u01(rng);
+            if (isEdgeCase && (ie % 2 == 0)) {
+                allowedMask = TimingCalibrator::legacyNoPreshower23DownstreamMask();
+            }
+            if (isEdgeCase && (ie % 4 == 1)) {
+                excludeMask = (1u << (2 + static_cast<int>(rng() % 12)));
+            }
+
+            // Inject 0..4 outliers to exercise 0, 1, 2, 3 trim passes thoroughly
+            const double rOut = u01(rng);
+            int nOut = 0;
+            if (rOut < 0.40) nOut = 0;
+            else if (rOut < 0.65) nOut = 1;
+            else if (rOut < 0.82) nOut = 2;
+            else if (rOut < 0.94) nOut = 3;
+            else nOut = 4;
+
+            std::vector<int> shuffled = activeDown;
+            std::shuffle(shuffled.begin(), shuffled.end(), rng);
+            const int nInject = std::min(nOut, static_cast<int>(shuffled.size()));
+            for (int k = 0; k < nInject; ++k) {
+                const int oc = shuffled[static_cast<std::size_t>(k)];
+                const double sign = (u01(rng) < 0.5) ? 1.0 : -1.0;
+                const double shift = sign * (1.2 + 8.0 * u01(rng));
+                evt.channels[oc].tCalNs += shift;
+                if (std::abs(shift) > 6.0 && u01(rng) < 0.3) {
+                    evt.channels[oc].near16NsShift = true;
+                    evt.channels[oc].dTrigAnchorNs = (shift > 0.0) ? +16.0 : -16.0;
+                }
+            }
+        } else {
+            // Borderline pull ~= 3.5 (and near-tied dual outliers) stress test
+            mode = DownstreamMode::Trimmed3Sigma;
+            // Start with tight inlier times so only our crafted candidate(s) sit near threshold
+            for (int c : activeDown) {
+                evt.channels[c].tCalNs = tTrue + 0.05 * evt.channels[c].sigmaCalNs * gauss(rng);
+            }
+            // Exclude Timing23 if both Timing01 & Timing23 are present so effective mask == initMask
+            uint32_t initMask = 0u;
+            for (int c : activeDown) initMask |= (1u << c);
+            if ((initMask & (1u << 6)) != 0u && (initMask & (1u << 7)) != 0u) {
+                excludeMask |= (1u << 7);
+                initMask &= ~(1u << 7);
+            }
+            if (TimingCalibrator::countDistinctStations(initMask) >= 2 && __builtin_popcount(initMask) >= 4) {
+                int candC = -1;
+                for (int c : activeDown) {
+                    if ((initMask & (1u << c)) == 0u) continue;
+                    if (TimingCalibrator::countDistinctStations(initMask & ~(1u << c)) >= 2) {
+                        candC = c;
+                        break;
+                    }
+                }
+                if (candC >= 0) {
+                    const auto loo = TimingCalibrator::fitDownstreamReference(
+                        evt, allowedMask, excludeMask | (1u << candC), cov);
+                    const double sigLoo = TimingCalibrator::computeDeltaTSigma(evt, loo, candC, cov);
+                    if (loo.valid && std::isfinite(sigLoo) && sigLoo > 0.0) {
+                        static const std::array<double, 8> kEps = {{
+                            -1e-6, -1e-9, -1e-12, -1e-13, +1e-13, +1e-12, +1e-9, +1e-6
+                        }};
+                        const double eps = kEps[static_cast<std::size_t>(ie % 8)];
+                        const double sign = ((ie / 8) % 2 == 0) ? 1.0 : -1.0;
+                        evt.channels[candC].tCalNs = loo.t0Ns + sign * (3.5 + eps) * sigLoo;
+                        ++nBorderlineTested;
+
+                        // On 20% of borderline cases, craft a genuinely near-tied second outlier above 3.5
+                        if (ie % 5 == 0) {
+                            for (int c2 : activeDown) {
+                                if (c2 == candC || (initMask & (1u << c2)) == 0u) continue;
+                                if (TimingCalibrator::countDistinctStations(initMask & ~(1u << c2)) < 2) continue;
+                                const double tieEps = ((ie % 2 == 0) ? +1e-11 : -1e-11);
+                                for (int iter = 0; iter < 20; ++iter) {
+                                    const auto l1 = TimingCalibrator::fitDownstreamReference(
+                                        evt, allowedMask, excludeMask | (1u << candC), cov);
+                                    const double s1 = TimingCalibrator::computeDeltaTSigma(evt, l1, candC, cov);
+                                    if (l1.valid && std::isfinite(s1) && s1 > 0.0) {
+                                        evt.channels[candC].tCalNs = l1.t0Ns + 5.0 * s1;
+                                    }
+                                    const auto l2 = TimingCalibrator::fitDownstreamReference(
+                                        evt, allowedMask, excludeMask | (1u << c2), cov);
+                                    const double s2 = TimingCalibrator::computeDeltaTSigma(evt, l2, c2, cov);
+                                    if (l2.valid && std::isfinite(s2) && s2 > 0.0) {
+                                        evt.channels[c2].tCalNs = l2.t0Ns + (5.0 + tieEps) * s2;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const auto ref = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+            evt, mode, leadY, &rawIn, allowedMask, excludeMask, cov);
+        const auto fast = TimingCalibrator::fitDownstreamReferenceMode(
+            evt, mode, leadY, &rawIn, allowedMask, excludeMask, cov);
+        const EventCovCache cache = TimingCalibrator::buildEventCovarianceCache(evt, cov);
+        const auto cached = TimingCalibrator::fitDownstreamReferenceModeCached(
+            evt, cache, mode, leadY, &rawIn, allowedMask, excludeMask);
+
+        const std::string tag = "RandEvt#" + std::to_string(ie);
+        compareDownstreamParity(fast, ref, tag + "(fast)", maxDt0, maxDsigT0, maxDchi2, maxDsplitDiff,
+                                maxDsplitSig, maxDsplitPull, maxDspread, maxDspreadUntrim, maxDweight);
+        compareDownstreamParity(cached, ref, tag + "(cached)", maxDt0, maxDsigT0, maxDchi2, maxDsplitDiff,
+                                maxDsplitSig, maxDsplitPull, maxDspread, maxDspreadUntrim, maxDweight);
+
+        if (ref.valid && mode == DownstreamMode::Trimmed3Sigma && ref.nTrimmed >= 0 && ref.nTrimmed <= 3) {
+            ++trimCounts[static_cast<std::size_t>(ref.nTrimmed)];
+        }
+
+        // Cross-check cached BackwardHypo, SpeedFit, PairedAB, and fitAllLeaveOneOutPulls every 5th event
+        if (ie % 5 == 0) {
+            const bool a0 = evt.channels[0].valid;
+            const bool a1 = evt.channels[1].valid;
+            const auto bhRef = TimingCalibrator::evaluateBackwardHypothesis(evt, ref, a0, a1, cov);
+            const auto bhCached = TimingCalibrator::evaluateBackwardHypothesisCached(evt, cache, cached, a0, a1);
+            require(bhCached.valid == bhRef.valid && bhCached.nValidLayers == bhRef.nValidLayers,
+                    tag + ": BackwardHypo valid mismatch");
+            if (bhRef.valid) {
+                maxBackDt = std::max(maxBackDt, std::abs(bhCached.dtCombNs - bhRef.dtCombNs));
+                maxBackSig = std::max(maxBackSig, std::abs(bhCached.sigmaDtCombNs - bhRef.sigmaDtCombNs));
+                maxBackDchi2 = std::max(maxBackDchi2, std::abs(bhCached.deltaChi2Back - bhRef.deltaChi2Back));
+                requireNear(bhCached.dtCombNs, bhRef.dtCombNs, 1e-12, tag + ": BackwardHypo dtCombNs");
+                requireNear(bhCached.sigmaDtCombNs, bhRef.sigmaDtCombNs, 1e-12, tag + ": BackwardHypo sigmaDtCombNs");
+                requireNear(bhCached.deltaChi2Back, bhRef.deltaChi2Back, 1e-10, tag + ": BackwardHypo deltaChi2Back");
+            }
+
+            const auto spRef = TimingCalibrator::fitSpeedAndArrival(evt, TimingCalibrator::defaultPrimaryMask(), cov);
+            const auto spCached = TimingCalibrator::fitSpeedAndArrivalCached(
+                evt, cache, TimingCalibrator::defaultPrimaryMask());
+            require(spCached.valid == spRef.valid && spCached.nUsed == spRef.nUsed,
+                    tag + ": SpeedFit valid/nUsed mismatch");
+            if (spRef.valid) {
+                maxSpeedDt0 = std::max(maxSpeedDt0, std::abs(spCached.t0Ns - spRef.t0Ns));
+                maxSpeedDbeta = std::max(maxSpeedDbeta, std::abs(spCached.beta - spRef.beta));
+                maxSpeedDchi2 = std::max(maxSpeedDchi2, std::abs(spCached.chi2 - spRef.chi2));
+                requireNear(spCached.t0Ns, spRef.t0Ns, 1e-12, tag + ": SpeedFit t0Ns");
+                requireNear(spCached.sigmaT0Ns, spRef.sigmaT0Ns, 1e-12, tag + ": SpeedFit sigmaT0Ns");
+                requireNear(spCached.sRelNsPerM, spRef.sRelNsPerM, 1e-12, tag + ": SpeedFit sRelNsPerM");
+                requireNear(spCached.beta, spRef.beta, 1e-12, tag + ": SpeedFit beta");
+                requireNear(spCached.sigmaBeta, spRef.sigmaBeta, 1e-12, tag + ": SpeedFit sigmaBeta");
+                requireNear(spCached.chi2, spRef.chi2, 1e-10, tag + ": SpeedFit chi2");
+            }
+
+            const auto allLoo = TimingCalibrator::fitAllLeaveOneOutPullsCached(
+                evt, cache, TimingCalibrator::defaultPrimaryMask());
+            for (int c = 0; c < kNumChannels; ++c) {
+                const auto refLoo = TimingCalibrator::fitLeaveOneOutArrival(
+                    evt, c, TimingCalibrator::defaultPrimaryMask(), cov);
+                const auto& gotLoo = allLoo[static_cast<std::size_t>(c)];
+                require(gotLoo.valid == refLoo.valid && gotLoo.nUsed == refLoo.nUsed,
+                        tag + ": fitAllLeaveOneOutPulls valid/nUsed mismatch ch=" + std::to_string(c));
+                if (!refLoo.valid) continue;
+                maxLooDt0 = std::max(maxLooDt0, std::abs(gotLoo.t0LooNs - refLoo.t0Ns));
+                maxLooDsigT0 = std::max(maxLooDsigT0, std::abs(gotLoo.sigmaT0LooNs - refLoo.sigmaT0Ns));
+                requireNear(gotLoo.t0LooNs, refLoo.t0Ns, 1e-12, tag + ": LOO t0LooNs");
+                requireNear(gotLoo.sigmaT0LooNs, refLoo.sigmaT0Ns, 1e-12, tag + ": LOO sigmaT0LooNs");
+                if (evt.channels[c].valid && std::isfinite(evt.channels[c].tCalNs) &&
+                    evt.channels[c].sigmaCalNs > 0.0) {
+                    const double refRes = evt.channels[c].tCalNs - refLoo.t0Ns;
+                    const double refSig = TimingCalibrator::computeDeltaTSigma(evt, refLoo, c, cov);
+                    const double refPull = refRes / refSig;
+                    maxLooDres = std::max(maxLooDres, std::abs(gotLoo.residualNs - refRes));
+                    maxLooDsigDiff = std::max(maxLooDsigDiff, std::abs(gotLoo.sigmaDiffNs - refSig));
+                    maxLooDpull = std::max(maxLooDpull, std::abs(gotLoo.pull - refPull));
+                    requireNear(gotLoo.residualNs, refRes, 1e-12, tag + ": LOO residualNs");
+                    requireNear(gotLoo.sigmaDiffNs, refSig, 1e-12, tag + ": LOO sigmaDiffNs");
+                    requireNear(gotLoo.pull, refPull, 1e-10, tag + ": LOO pull");
+                }
+            }
+
+            if (ie % 50 == 0) {
+                const auto abRef = TimingCalibrator::fitDownstreamReferencePairedAB(
+                    evt, mode, leadY, &rawIn, excludeMask, cov);
+                const auto abCached = TimingCalibrator::fitDownstreamReferencePairedABCached(
+                    evt, cache, mode, leadY, &rawIn, excludeMask);
+                require(abCached.bothValid == abRef.bothValid &&
+                        abCached.deltaNUsed == abRef.deltaNUsed &&
+                        abCached.deltaNStations == abRef.deltaNStations,
+                        tag + ": PairedAB discrete mismatch");
+                if (abRef.bothValid) {
+                    requireNear(abCached.deltaT0Ns, abRef.deltaT0Ns, 1e-12, tag + ": PairedAB deltaT0Ns");
+                    requireNear(abCached.deltaSigmaT0Ns, abRef.deltaSigmaT0Ns, 1e-12,
+                                tag + ": PairedAB deltaSigmaT0Ns");
+                }
+            }
+        }
+    }
+
+    require(trimCounts[0] > 500 && trimCounts[1] > 500 && trimCounts[2] > 200 && trimCounts[3] > 100,
+            "10k randomized suite must thoroughly exercise 0/1/2/3 trim counts");
+    require(nBorderlineTested >= 800, "10k randomized suite must exercise >= 800 borderline pull ~= 3.5 events");
+
+    std::cout << "[PASS] Stage 222 WP1 10,000-event A/B Schur vs Brute-Force Cholesky parity (0 trim flips!)\n"
+              << "       trims(0/1/2/3)=" << trimCounts[0] << "/" << trimCounts[1] << "/"
+              << trimCounts[2] << "/" << trimCounts[3]
+              << ", borderline=" << nBorderlineTested << "\n"
+              << "       max|dt0|=" << maxDt0 << ", max|dsigT0|=" << maxDsigT0
+              << ", max|dchi2|=" << maxDchi2 << ", max|dw|=" << maxDweight << "\n"
+              << "       max|dsplitDiff|=" << maxDsplitDiff << ", max|dsplitSig|=" << maxDsplitSig
+              << ", max|dsplitPull|=" << maxDsplitPull
+              << ", max|dspread|=" << maxDspread << ", max|dspreadUntrim|=" << maxDspreadUntrim << "\n"
+              << "       BackHypo max|ddt|=" << maxBackDt << " max|dsig|=" << maxBackSig
+              << " max|ddchi2|=" << maxBackDchi2
+              << ", SpeedFit max|dt0|=" << maxSpeedDt0 << " max|dbeta|=" << maxSpeedDbeta
+              << " max|dchi2|=" << maxSpeedDchi2 << "\n"
+              << "       AllLOO max|dt0|=" << maxLooDt0 << " max|dsigT0|=" << maxLooDsigT0
+              << " max|dres|=" << maxLooDres << " max|dsigDiff|=" << maxLooDsigDiff
+              << " max|dpull|=" << maxLooDpull << "\n";
+
+    if (!runBench) return;
+
+    // 5. Micro-benchmark mode: ns/call speedup (Brute-Force vs Schur Fast vs Cached)
+    EventTimingOutput benchEvt;
+    setCalCh(benchEvt, TimingChannel::VetoNu0,    +0.12, 0.53, false);
+    setCalCh(benchEvt, TimingChannel::VetoNu1,    -0.08, 0.54, false);
+    setCalCh(benchEvt, TimingChannel::Veto10,     +0.04, 0.23, false);
+    setCalCh(benchEvt, TimingChannel::Veto11,     -0.06, 0.23, false);
+    setCalCh(benchEvt, TimingChannel::Veto20,     +0.03, 0.23, false);
+    setCalCh(benchEvt, TimingChannel::Veto21,     -0.02, 0.24, false);
+    setCalCh(benchEvt, TimingChannel::Timing01,   +0.05, 0.35, false);
+    setCalCh(benchEvt, TimingChannel::Preshower0, -0.04, 0.28, true);
+    setCalCh(benchEvt, TimingChannel::Preshower1, +0.02, 0.28, true);
+    setCalCh(benchEvt, TimingChannel::Preshower2, -0.01, 0.30, true);
+    setCalCh(benchEvt, TimingChannel::Muon0,      +0.07, 0.35, true);
+    setCalCh(benchEvt, TimingChannel::Muon1,      -0.05, 0.35, true);
+
+    EventTimingOutput benchEvtTrim = benchEvt;
+    benchEvtTrim.channels[static_cast<int>(TimingChannel::Veto11)].tCalNs = +6.0; // triggers 1 trim
+
+    const TimingCovarianceModel cov = TimingCovarianceModel::defaultGls();
+    const uint32_t dMask = TimingCalibrator::defaultDownstreamMask();
+    const uint32_t noPs23Mask = TimingCalibrator::legacyNoPreshower23DownstreamMask();
+    const uint32_t pMask = TimingCalibrator::defaultPrimaryMask();
+    const double nanY = std::numeric_limits<double>::quiet_NaN();
+    volatile double sink = 0.0;
+
+    auto benchNsPerCall = [&](int iters, auto&& fn) {
+        double warmAcc = 0.0;
+        for (int w = 0; w < 200; ++w) warmAcc += fn(); // warm-up
+        const auto t0 = std::chrono::steady_clock::now();
+        double acc = 0.0;
+        for (int i = 0; i < iters; ++i) acc += fn();
+        const auto t1 = std::chrono::steady_clock::now();
+        sink = sink + warmAcc + acc;
+        return std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(iters);
+    };
+
+    const double bfCleanNs = benchNsPerCall(5000, [&]() {
+        const auto r = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+            benchEvt, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u, cov);
+        return r.t0Ns;
+    });
+    const double fastCleanNs = benchNsPerCall(50000, [&]() {
+        const auto r = TimingCalibrator::fitDownstreamReferenceMode(
+            benchEvt, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u, cov);
+        return r.t0Ns;
+    });
+    const EventCovCache benchCache = TimingCalibrator::buildEventCovarianceCache(benchEvt, cov);
+    const double cachedCleanNs = benchNsPerCall(50000, [&]() {
+        const auto r = TimingCalibrator::fitDownstreamReferenceModeCached(
+            benchEvt, benchCache, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u);
+        return r.t0Ns;
+    });
+
+    const double bfTrimNs = benchNsPerCall(5000, [&]() {
+        const auto r = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+            benchEvtTrim, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u, cov);
+        return r.t0Ns;
+    });
+    const double fastTrimNs = benchNsPerCall(50000, [&]() {
+        const auto r = TimingCalibrator::fitDownstreamReferenceMode(
+            benchEvtTrim, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u, cov);
+        return r.t0Ns;
+    });
+
+    const double bfT4Ns = benchNsPerCall(3000, [&]() {
+        const auto d0 = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+            benchEvt, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u, cov);
+        const auto dA = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+            benchEvt, DownstreamMode::Trimmed3Sigma, nanY, nullptr, noPs23Mask, 0u, cov);
+        const auto dB = TimingCalibrator::fitDownstreamReferenceModeBruteForceForTest(
+            benchEvt, DownstreamMode::AllValid, nanY, nullptr, dMask, 0u, cov);
+        return d0.t0Ns + dA.t0Ns + dB.t0Ns;
+    });
+    const double cachedT4Ns = benchNsPerCall(30000, [&]() {
+        const EventCovCache c = TimingCalibrator::buildEventCovarianceCache(benchEvt, cov);
+        const auto d0 = TimingCalibrator::fitDownstreamReferenceModeCached(
+            benchEvt, c, DownstreamMode::Trimmed3Sigma, nanY, nullptr, dMask, 0u);
+        const auto dA = TimingCalibrator::fitDownstreamReferenceModeCached(
+            benchEvt, c, DownstreamMode::Trimmed3Sigma, nanY, nullptr, noPs23Mask, 0u);
+        const auto dB = TimingCalibrator::fitDownstreamReferenceModeCached(
+            benchEvt, c, DownstreamMode::AllValid, nanY, nullptr, dMask, 0u);
+        return d0.t0Ns + dA.t0Ns + dB.t0Ns;
+    });
+
+    const double bfLoo12Ns = benchNsPerCall(3000, [&]() {
+        double acc = 0.0;
+        for (int c = 2; c < kNumChannels; ++c) {
+            const auto l = TimingCalibrator::fitLeaveOneOutArrival(benchEvt, c, pMask, cov);
+            if (l.valid) acc += TimingCalibrator::computeDeltaTSigma(benchEvt, l, c, cov);
+        }
+        return acc;
+    });
+    const double fastLoo12Ns = benchNsPerCall(30000, [&]() {
+        const auto allLoo = TimingCalibrator::fitAllLeaveOneOutPulls(benchEvt, pMask, cov);
+        double acc = 0.0;
+        for (int c = 2; c < kNumChannels; ++c) {
+            if (allLoo[static_cast<std::size_t>(c)].valid) {
+                acc += allLoo[static_cast<std::size_t>(c)].sigmaDiffNs;
+            }
+        }
+        return acc;
+    });
+
+    std::cout << std::fixed << std::setprecision(1)
+              << "[BENCH] WP1 Micro-Benchmark (10-ch correlated Run-3 event, sink="
+              << static_cast<double>(sink) << ")\n"
+              << "  Trimmed3Sigma (0-trim): brute=" << bfCleanNs << " ns/call, fast=" << fastCleanNs
+              << " ns/call (" << (bfCleanNs / fastCleanNs) << "x), cached=" << cachedCleanNs
+              << " ns/call (" << (bfCleanNs / cachedCleanNs) << "x)\n"
+              << "  Trimmed3Sigma (1-trim): brute=" << bfTrimNs << " ns/call, fast=" << fastTrimNs
+              << " ns/call (" << (bfTrimNs / fastTrimNs) << "x)\n"
+              << "  T4 3-call (shared cov): brute=" << bfT4Ns << " ns/ev, cached=" << cachedT4Ns
+              << " ns/ev (" << (bfT4Ns / cachedT4Ns) << "x)\n"
+              << "  12-ch LOO loop (T2):    per-ch=" << bfLoo12Ns << " ns/ev, fitAllLOO=" << fastLoo12Ns
+              << " ns/ev (" << (bfLoo12Ns / fastLoo12Ns) << "x)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
-    const std::string calibDir = (argc > 1) ? argv[1] : "AnalysisZipFramework/config/timing_calib";
+    std::string calibDir = "AnalysisZipFramework/config/timing_calib";
+    bool runBench = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--benchmark" || arg == "--bench") {
+            runBench = true;
+        } else {
+            calibDir = arg;
+        }
+    }
     TimingCalibrator calib;
     calib.loadFromDirectory(calibDir);
 
@@ -1477,6 +2152,7 @@ int main(int argc, char* argv[]) {
     testStage220CholeskySmearingAnd2DGls(calib);
     testStage220HardwareEmulatorClosure(calib);
     testStage220AnalyticalCircleRegionAndCone(calib);
+    testStage222Wp1SchurParity(runBench);
 
     std::cout << "ALL C++ TIMING CALIBRATION TESTS PASSED!\n";
     return 0;

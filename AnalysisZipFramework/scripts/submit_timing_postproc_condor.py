@@ -43,10 +43,20 @@ REPO_DIR = Path("/eos/home-x/xcheng/FASER/nu_muAnalysis")
 DEFAULT_CONDOR_BASE = DEFAULT_CONDOR_ROOT / "stage220_timing_quirk_upgrade" / "postproc"
 EOS_HOME_XRD_PREFIX = "root://eoshome-x.cern.ch//eos/user/x/xcheng/FASER/nu_muAnalysis"
 STAGE220_SCRIPTS = (
+    "timing_bkg_likelihood_fast.py",
     "timing_bkg_likelihood_gpu.py",
     "test_timing_bkg_likelihood_gpu.py",
     "audit_dctr_timing_closure_gpu.py",
     "condor_schedd_utils.py",
+)
+NATIVE_SO_LIBS = (
+    "libtiming_bkg_likelihood.so",
+    "libtiming_calib_fit.so",
+)
+NATIVE_JIT_SOURCES = (
+    "AnalysisZipFramework/include/TimingBkgLikelihoodCore.hpp",
+    "AnalysisZipFramework/source/timing_bkg_likelihood_native.cxx",
+    "AnalysisZipFramework/source/timing_calib_fit_native.cxx",
 )
 
 
@@ -56,17 +66,35 @@ def _format_gpu_capability(cap: float) -> str:
     return f"{cap:g}"
 
 
+def _resolve_build_dirs(build_dir: str = "") -> list[Path]:
+    dirs: list[Path] = []
+    if build_dir.strip():
+        p = Path(build_dir.strip()).expanduser()
+        if not p.is_absolute():
+            p = REPO_DIR / p
+        dirs.append(p)
+    for cand in ("build_stage222", "build", "build_stage220"):
+        cp = REPO_DIR / cand
+        if cp not in dirs:
+            dirs.append(cp)
+    return dirs
+
+
 def _build_bundle(
     stage_dir: Path,
     out_base: Path,
     extra_inputs: list[str] | None = None,
-) -> tuple[Path, list[str]]:
+    build_dir: str = "",
+) -> tuple[Path, list[str], list[str], list[str]]:
     bundle_path = stage_dir / "bundle.tar.gz"
     scripts_dir = REPO_DIR / "AnalysisZipFramework/scripts"
     manifest_path = REPO_DIR / "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json"
     t5_summary_path = out_base / "t5/t5_summary.json"
     added_scripts: set[str] = set()
     bundled_stage220: list[str] = []
+    bundled_native_libs: list[str] = []
+    bundled_jit_sources: list[str] = []
+    search_build_dirs = _resolve_build_dirs(build_dir)
     with tarfile.open(bundle_path, "w:gz") as tar:
         for pyf in sorted(scripts_dir.glob("*.py")):
             tar.add(pyf, arcname=f"AnalysisZipFramework/scripts/{pyf.name}")
@@ -78,6 +106,18 @@ def _build_bundle(
                     tar.add(s220_path, arcname=f"AnalysisZipFramework/scripts/{s220_name}")
                     added_scripts.add(s220_name)
                 bundled_stage220.append(s220_name)
+        for lib_name in NATIVE_SO_LIBS:
+            for bdir in search_build_dirs:
+                lib_path = bdir / lib_name
+                if lib_path.is_file():
+                    tar.add(lib_path, arcname=f"build/{lib_name}")
+                    bundled_native_libs.append(f"{bdir.name}/{lib_name}")
+                    break
+        for rel_src in NATIVE_JIT_SOURCES:
+            src_path = REPO_DIR / rel_src
+            if src_path.is_file():
+                tar.add(src_path, arcname=rel_src)
+                bundled_jit_sources.append(src_path.name)
         tar.add(manifest_path, arcname="AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json")
         if t5_summary_path.exists():
             tar.add(t5_summary_path, arcname="input_t5_summary.json")
@@ -90,7 +130,7 @@ def _build_bundle(
                 raise ValueError(f"Duplicate --extra-input basename '{ep.name}' would overwrite in extra_inputs/")
             seen_extra_names.add(ep.name)
             tar.add(ep, arcname=f"extra_inputs/{ep.name}")
-    return bundle_path, bundled_stage220
+    return bundle_path, bundled_stage220, bundled_native_libs, bundled_jit_sources
 
 
 def _stage_commands(
@@ -102,6 +142,11 @@ def _stage_commands(
     ul90_budget: float,
     custom_cmd: str = "",
     t3_allow_missing_hits_runs: bool = False,
+    holdout_fraction: float = 0.25,
+    holdout_seed: int = 20261120,
+    t1_input_merged: str = "",
+    t1_ref_offsets: str = "",
+    t1_pass1_tsv: str = "",
 ) -> str:
     eos_tmp_root = f"/eos/user/x/xcheng/FASER/nu_muAnalysis/{eos_tmp_subdir.strip('/')}"
     out_base_str = str(out_base)
@@ -120,6 +165,71 @@ def _stage_commands(
 {custom_cmd}
 )
 sync_stage_to_eos "{stage_label}" """.rstrip()
+        )
+        return "\n\n".join(cmds)
+    if stage == "t1_pass2_fit":
+        input_arg = (
+            f'  --input-merged "{t1_input_merged.strip()}" \\'
+            if t1_input_merged.strip()
+            else f'  --input-dir "{eos_tmp_root}/t1/pass2" \\'
+        )
+        ref_expr = (
+            f'REF_OFFSETS="{t1_ref_offsets.strip()}"'
+            if t1_ref_offsets.strip()
+            else (
+                f'if [[ -f extra_inputs/ref_offsets_run3.json ]]; then\n'
+                f'  REF_OFFSETS="extra_inputs/ref_offsets_run3.json"\n'
+                f'elif [[ -f "{out_base_str}/t1_pass1_fit/ref_offsets_run3.json" ]]; then\n'
+                f'  REF_OFFSETS="{out_base_str}/t1_pass1_fit/ref_offsets_run3.json"\n'
+                f'else\n'
+                f'  REF_OFFSETS="{REPO_DIR}/AnalysisZipFramework/config/timing_calib/ref_offsets_run3.json"\n'
+                f'fi'
+            )
+        )
+        p1_expr = (
+            f'PASS1_TSV="{t1_pass1_tsv.strip()}"'
+            if t1_pass1_tsv.strip()
+            else (
+                f'if [[ -f extra_inputs/pass1_run_offsets_summary.tsv ]]; then\n'
+                f'  PASS1_TSV="extra_inputs/pass1_run_offsets_summary.tsv"\n'
+                f'elif [[ -f "{out_base_str}/t1_pass1_fit/pass1_run_offsets_summary.tsv" ]]; then\n'
+                f'  PASS1_TSV="{out_base_str}/t1_pass1_fit/pass1_run_offsets_summary.tsv"\n'
+                f'else\n'
+                f'  PASS1_TSV="{REPO_DIR}/workbook/stage212_timing_t1/pass1_run_offsets_summary.tsv"\n'
+                f'fi'
+            )
+        )
+        cmds.append(
+            f"""mkdir -p out/t1_pass2_fit scratch_p2
+{ref_expr}
+{p1_expr}
+# WP3 single-pass ingestion: fits full 100% tof_maps_run3.json AND 75/25 holdout tof_maps_run3_holdout75.json together!
+python3 AnalysisZipFramework/scripts/calibrate_scint_timing.py fit-pass2 \\
+{input_arg}
+  --manifest "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json" \\
+  --ref-offsets "$REF_OFFSETS" \\
+  --output "out/t1_pass2_fit/tof_maps_run3.json" \\
+  --also-fit-holdout "{holdout_fraction}" \\
+  --holdout-seed "{holdout_seed}" \\
+  --holdout-output "out/t1_pass2_fit/tof_maps_run3_holdout75.json" \\
+  --merged-calib-events "scratch_p2/merged_calib_events.root" \\
+  --unwrap-tsv "out/t1_pass2_fit/pass2_unwrap_summary.tsv" \\
+  --workers "{cpus}"
+# WP3 zero-redundant-refit holdout closure audit (fail-closed verified against holdout_split metadata)
+python3 AnalysisZipFramework/scripts/validate_timing_closure.py \\
+  --merged-calib "scratch_p2/merged_calib_events.root" \\
+  --ref-offsets "$REF_OFFSETS" \\
+  --tof-maps "out/t1_pass2_fit/tof_maps_run3.json" \\
+  --holdout-tof-maps "out/t1_pass2_fit/tof_maps_run3_holdout75.json" \\
+  --manifest "AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json" \\
+  --pass1-tsv "$PASS1_TSV" \\
+  --unwrap-tsv "out/t1_pass2_fit/pass2_unwrap_summary.tsv" \\
+  --out-dir "out/t1_pass2_fit/closure_holdout25" \\
+  --holdout-fraction "{holdout_fraction}" \\
+  --holdout-seed "{holdout_seed}" \\
+  --workers "{cpus}"
+rm -rf scratch_p2
+sync_stage_to_eos t1_pass2_fit"""
         )
         return "\n\n".join(cmds)
     if stage in ("t3", "all"):
@@ -200,6 +310,11 @@ def _write_runner(
     gpus: int = 0,
     custom_cmd: str = "",
     t3_allow_missing_hits_runs: bool = False,
+    holdout_fraction: float = 0.25,
+    holdout_seed: int = 20261120,
+    t1_input_merged: str = "",
+    t1_ref_offsets: str = "",
+    t1_pass1_tsv: str = "",
 ) -> Path:
     cmd_block = _stage_commands(
         stage=stage,
@@ -210,6 +325,11 @@ def _write_runner(
         ul90_budget=ul90_budget,
         custom_cmd=custom_cmd,
         t3_allow_missing_hits_runs=t3_allow_missing_hits_runs,
+        holdout_fraction=holdout_fraction,
+        holdout_seed=holdout_seed,
+        t1_input_merged=t1_input_merged,
+        t1_ref_offsets=t1_ref_offsets,
+        t1_pass1_tsv=t1_pass1_tsv,
     )
     if "INNER_EOF" in cmd_block:
         raise ValueError("--custom-cmd must not contain the reserved token 'INNER_EOF'")
@@ -227,6 +347,38 @@ fi"""
         gpu_diag = ""
 
     gpu_diag_block = f"\n{gpu_diag}\n" if gpu_diag else "\n"
+    native_jit_block = """# Ensure staged native .so libraries are fresh & loadable under active LCG ABI; scratch-JIT compile if missing/stale/ABI-mismatched
+mkdir -p build
+if [[ -f AnalysisZipFramework/source/timing_calib_fit_native.cxx ]]; then
+  if [[ ! -f build/libtiming_calib_fit.so ]] \\
+     || [[ AnalysisZipFramework/source/timing_calib_fit_native.cxx -nt build/libtiming_calib_fit.so ]] \\
+     || ! python3 -c 'import ctypes; ctypes.CDLL("build/libtiming_calib_fit.so")' >/dev/null 2>&1; then
+    g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -fopenmp -march=x86-64-v3 -fno-math-errno -fno-trapping-math \\
+      AnalysisZipFramework/source/timing_calib_fit_native.cxx -o build/libtiming_calib_fit.so 2>/dev/null || \\
+    g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -fopenmp -fno-math-errno -fno-trapping-math \\
+      AnalysisZipFramework/source/timing_calib_fit_native.cxx -o build/libtiming_calib_fit.so || true
+  fi
+fi
+if [[ -f build/libtiming_calib_fit.so ]] && python3 -c 'import ctypes; ctypes.CDLL("build/libtiming_calib_fit.so")' >/dev/null 2>&1; then
+  export TIMING_CALIB_FIT_LIB="$scratch/build/libtiming_calib_fit.so"
+fi
+if [[ -f AnalysisZipFramework/source/timing_bkg_likelihood_native.cxx ]] && [[ -f AnalysisZipFramework/include/TimingBkgLikelihoodCore.hpp ]]; then
+  if [[ ! -f build/libtiming_bkg_likelihood.so ]] \\
+     || [[ AnalysisZipFramework/source/timing_bkg_likelihood_native.cxx -nt build/libtiming_bkg_likelihood.so ]] \\
+     || [[ AnalysisZipFramework/include/TimingBkgLikelihoodCore.hpp -nt build/libtiming_bkg_likelihood.so ]] \\
+     || ! python3 -c 'import ctypes; ctypes.CDLL("build/libtiming_bkg_likelihood.so")' >/dev/null 2>&1; then
+    g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -fopenmp -march=x86-64-v3 -fno-math-errno -fno-trapping-math \\
+      -IAnalysisZipFramework/include AnalysisZipFramework/source/timing_bkg_likelihood_native.cxx \\
+      -o build/libtiming_bkg_likelihood.so 2>/dev/null || \\
+    g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -fopenmp -fno-math-errno -fno-trapping-math \\
+      -IAnalysisZipFramework/include AnalysisZipFramework/source/timing_bkg_likelihood_native.cxx \\
+      -o build/libtiming_bkg_likelihood.so || true
+  fi
+fi
+if [[ -f build/libtiming_bkg_likelihood.so ]] && python3 -c 'import ctypes; ctypes.CDLL("build/libtiming_bkg_likelihood.so")' >/dev/null 2>&1; then
+  export TBL_NATIVE_LIB="$scratch/build/libtiming_bkg_likelihood.so"
+fi
+"""
     script = f"""#!/usr/bin/env bash
 set -eo pipefail
 top_dir="$(pwd)"
@@ -240,16 +392,21 @@ set +u
 source "{env_setup}"
 set -u
 export XrdSecPROTOCOL=krb5,unix
+export XRD_PARALLELEVTLOOP=1
+export XRD_SUBSTREAMSPERCHANNEL=1
+export XRD_STREAMTIMEOUT=600
+unset XRD_READAHEAD
 export MPLBACKEND=Agg
 export OMP_NUM_THREADS="{cpus}"
-{gpu_diag_block}set +e
+export NUMBA_NUM_THREADS=1
+{native_jit_block}{gpu_diag_block}set +e
 /usr/bin/time -v bash -eo pipefail <<'INNER_EOF'
 {cmd_block}
 INNER_EOF
 rc=$?
 set -e
 
-rm -rf scratch_t6_shards
+rm -rf scratch_t6_shards scratch_p2
 echo "{{\\"stage\\":\\"{stage_label}\\",\\"exit_code\\":$rc}}" > out/postproc_status.json
 tar -czf "$top_dir/postproc_out.tar.gz" -C out .
 echo "[DONE] stage={stage_label} rc=$rc -> $top_dir/postproc_out.tar.gz"
@@ -271,13 +428,18 @@ def unpack_outputs(tar_path: Path, out_base: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Submit Stage T3-T6 / Stage 220 CPU or GPU Python post-processing to HTCondor")
-    parser.add_argument("--stage", choices=["t3", "t4", "t5", "t6", "t5_t6", "all", "custom"], required=True)
+    parser = argparse.ArgumentParser(description="Submit Stage T1/T3-T6 / Stage 222 CPU or GPU Python post-processing to HTCondor")
+    parser.add_argument("--stage", choices=["t1_pass2_fit", "t3", "t4", "t5", "t6", "t5_t6", "all", "custom"], required=True)
     parser.add_argument("--stage-name", default="", help="Optional stage/task label (defaults to --stage)")
     parser.add_argument(
         "--stage-dir",
         default="",
         help="Optional explicit Condor working directory (defaults to <condor-base>/<stage-name or stage>)",
+    )
+    parser.add_argument(
+        "--build-dir",
+        default="",
+        help="Active CMake build directory containing libtiming_bkg_likelihood.so / libtiming_calib_fit.so (auto-discovers build_stage222, build).",
     )
     parser.add_argument("--eos-tmp-subdir", default="ntuples/timing_stage219_tmp")
     parser.add_argument("--out-base", default=str(REPO_DIR / "workbook/stage219_timing_audit_remediation"))
@@ -294,8 +456,8 @@ def main() -> None:
     parser.add_argument(
         "--gpu-min-capability",
         type=float,
-        default=7.0,
-        help="Minimum CUDA compute capability when --gpus > 0 (default: 7.0)",
+        default=7.5,
+        help="Minimum CUDA compute capability when --gpus > 0 (default: 7.5; prevents PyTorch 2.10 sm_70 V100 crash)",
     )
     parser.add_argument(
         "--schedd",
@@ -306,6 +468,33 @@ def main() -> None:
     parser.add_argument("--disk-mb", type=int, default=12000)
     parser.add_argument("--flavour", default="longlunch")
     parser.add_argument("--ul90-budget", type=float, default=0.50)
+    parser.add_argument(
+        "--holdout-fraction",
+        type=float,
+        default=0.25,
+        help="Run-level holdout fraction for --stage t1_pass2_fit single-pass fit & closure validation (default: 0.25)",
+    )
+    parser.add_argument(
+        "--holdout-seed",
+        type=int,
+        default=20261120,
+        help="Deterministic holdout split seed for --stage t1_pass2_fit (default: 20261120)",
+    )
+    parser.add_argument(
+        "--t1-input-merged",
+        default="",
+        help="Optional pre-merged calib_events ROOT file / Vault V2 path for --stage t1_pass2_fit (overrides --input-dir)",
+    )
+    parser.add_argument(
+        "--t1-ref-offsets",
+        default="",
+        help="Optional explicit ref_offsets_run3.json path for --stage t1_pass2_fit",
+    )
+    parser.add_argument(
+        "--t1-pass1-tsv",
+        default="",
+        help="Optional explicit pass1_run_offsets_summary.tsv path for --stage t1_pass2_fit",
+    )
     parser.add_argument(
         "--t3-allow-missing-hits-runs",
         action="store_true",
@@ -334,6 +523,8 @@ def main() -> None:
         parser.error("--gpus must be >= 0")
     if not math.isfinite(args.gpu_min_capability) or args.gpu_min_capability <= 0.0:
         parser.error("--gpu-min-capability must be a finite number > 0")
+    if not (0.0 < args.holdout_fraction < 1.0):
+        parser.error("--holdout-fraction must be strictly between 0 and 1")
     if args.stage == "custom" and not args.custom_cmd.strip():
         parser.error("--custom-cmd is required when --stage custom")
     if args.stage != "custom" and args.custom_cmd.strip():
@@ -357,7 +548,9 @@ def main() -> None:
 
     stage_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
-    bundle_path, bundled_stage220 = _build_bundle(stage_dir, out_base, extra_inputs=args.extra_input)
+    bundle_path, bundled_stage220, bundled_native_libs, bundled_jit_sources = _build_bundle(
+        stage_dir, out_base, extra_inputs=args.extra_input, build_dir=args.build_dir,
+    )
     runner_path = _write_runner(
         stage_dir=stage_dir,
         stage=args.stage,
@@ -369,6 +562,11 @@ def main() -> None:
         gpus=args.gpus,
         custom_cmd=args.custom_cmd,
         t3_allow_missing_hits_runs=args.t3_allow_missing_hits_runs,
+        holdout_fraction=args.holdout_fraction,
+        holdout_seed=args.holdout_seed,
+        t1_input_merged=args.t1_input_merged,
+        t1_ref_offsets=args.t1_ref_offsets,
+        t1_pass1_tsv=args.t1_pass1_tsv,
     )
 
     log_path = logs_dir / f"condor_postproc_{stage_label}.log"
@@ -405,7 +603,10 @@ queue
 
     chosen_schedd = pick_best_schedd(args.schedd)
     schedd_label = chosen_schedd if chosen_schedd else "default"
-    print(f"[postproc] Bundle: {bundle_path} ({bundle_path.stat().st_size / 1024.0:.1f} KB, stage220={bundled_stage220})")
+    print(
+        f"[postproc] Bundle: {bundle_path} ({bundle_path.stat().st_size / 1024.0:.1f} KB, "
+        f"stage220={bundled_stage220}, native_libs={bundled_native_libs}, jit_sources={bundled_jit_sources})"
+    )
     print(f"[postproc] Submit file: {sub_file} (gpus={args.gpus}, cpus={args.cpus})")
     print(f"[postproc] Schedd: {schedd_label} (monitor: {format_condor_q_hint(chosen_schedd)})")
 

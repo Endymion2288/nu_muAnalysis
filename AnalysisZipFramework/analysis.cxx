@@ -20,6 +20,7 @@ int main(int argc, char* argv[]) {
     bool        isMC       = false;
     bool        isAsimov   = false;
     bool        useReducedCharge = true;
+    Analysis::EventIdPassMode eventIdPassMode = Analysis::EventIdPassMode::Full;
     bool        verbose    = false;
     bool        useMT      = false;
     int         nThreads   = 0; // 0 = all available cores (ROOT::EnableImplicitMT() default)
@@ -125,6 +126,24 @@ int main(int argc, char* argv[]) {
             useReducedCharge = false;
             INFO("Reduced charge disabled: aux files will not be loaded and the VetoNu veto will use the raw charge.");
 
+        } else if (arg == "--eventid-pass") {
+            if (i + 1 >= argc) {
+                ERROR("Error: --eventid-pass requires an argument (full, cascading, or off).");
+                return 1;
+            }
+            const std::string modeStr = argv[++i];
+            if (modeStr == "full") {
+                eventIdPassMode = Analysis::EventIdPassMode::Full;
+            } else if (modeStr == "cascading") {
+                eventIdPassMode = Analysis::EventIdPassMode::Cascading;
+            } else if (modeStr == "off") {
+                eventIdPassMode = Analysis::EventIdPassMode::Off;
+            } else {
+                ERROR("Error: invalid --eventid-pass mode '", modeStr, "'. Expected: full, cascading, or off.");
+                return 1;
+            }
+            INFO("eventID_pass mode: ", modeStr);
+
         } else if (arg == "--verbose" || arg == "-v") {
             verbose = true;
             MessageService::Debug(true);
@@ -153,7 +172,7 @@ int main(int argc, char* argv[]) {
 
         } else {
             ERROR("Unknown argument: ", arg);
-            ERROR("Usage: ", argv[0], " (--run <run_number> | --input-dir <dir> [--aux-dir <dir>]) [--output <file>] [--file-config <yaml>] [--grl-config <yaml>] [--output-config <yaml>] [--definitions-config <yaml>] [--cuts-config <yaml>] [--timing-calib <dir>] [-j [n]] [--isMC] [--isAsimov] [--no-reduced-charge] [-v]");
+            ERROR("Usage: ", argv[0], " (--run <run_number> | --input-dir <dir> [--aux-dir <dir>]) [--output <file>] [--file-config <yaml>] [--grl-config <yaml>] [--output-config <yaml>] [--definitions-config <yaml>] [--cuts-config <yaml>] [--timing-calib <dir>] [--eventid-pass <full|cascading|off>] [-j [n]] [--isMC] [--isAsimov] [--no-reduced-charge] [-v]");
             return 1;
         }
     }
@@ -259,6 +278,8 @@ int main(int argc, char* argv[]) {
         INFO("Found ", mainFiles.size(), " main files and ", auxFiles.size(), " aux files for run ", runNumber);
     }
 
+    ScannerIo::configureOptimalXrootdIo();
+
     Analysis analysis("nt", mainFiles);
     if (!auxFiles.empty() && useReducedCharge)
     {
@@ -268,6 +289,7 @@ int main(int argc, char* argv[]) {
     analysis.isMC = isMC;
     analysis.isAsimov = isAsimov;
     analysis.useReducedCharge = useReducedCharge;
+    analysis.setEventIdPassMode(eventIdPassMode);
     analysis.setRunNumbers(runNumbers);
     analysis.setOutputColumns(outputConfig);
     analysis.setDefinitions(definitions);

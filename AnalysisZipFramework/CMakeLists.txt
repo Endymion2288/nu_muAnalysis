@@ -31,6 +31,22 @@ else()
 endif()
 message(STATUS "yaml-cpp : ${yaml-cpp_VERSION} (${YAML_CPP_TARGET})")
 
+find_package(OpenMP REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(SQLite3 REQUIRED)
+find_package(Threads REQUIRED)
+find_library(ZSTD_LIBRARY NAMES zstd REQUIRED)
+find_library(LZ4_LIBRARY NAMES lz4 REQUIRED)
+
+# Portable strict IEEE-754 FP64 optimization flags (NEVER -ffast-math!)
+set(STAGE222_STRICT_IEEE_CXX_FLAGS
+    -O3
+    -DNDEBUG
+    -march=x86-64-v3
+    -fno-math-errno
+    -fno-trapping-math
+)
+
 #----------------------------------------------------------------------------
 # Locate sources and headers for this project
 #
@@ -40,6 +56,12 @@ include_directories(${PROJECT_SOURCE_DIR}/include
                     )
 
 file(GLOB_RECURSE sources ${PROJECT_SOURCE_DIR}/source/*.cxx)
+list(FILTER sources EXCLUDE REGEX ".*/timing_bkg_likelihood_native\\.cxx$")
+list(FILTER sources EXCLUDE REGEX ".*/timing_calib_fit_native\\.cxx$")
+list(FILTER sources EXCLUDE REGEX ".*/UnifiedEngineCore\\.cxx$")
+list(FILTER sources EXCLUDE REGEX ".*/ConsumerT1T2\\.cxx$")
+list(FILTER sources EXCLUDE REGEX ".*/ConsumerT4T5T6\\.cxx$")
+list(FILTER sources EXCLUDE REGEX ".*/ConsumerVaultAndS0\\.cxx$")
 file(GLOB_RECURSE headers ${PROJECT_SOURCE_DIR}/include/*.h)
 file(GLOB_RECURSE configs RELATIVE ${PROJECT_SOURCE_DIR} config/*.yaml config/timing_calib/*.json)
 file(GLOB_RECURSE definitions ${PROJECT_SOURCE_DIR}/include/RDFDefines.h)
@@ -61,7 +83,38 @@ endforeach()
 
 
 #----------------------------------------------------------------------------
-# Add the executable, and link it to the Geant4 libraries
+# Native C++17 / OpenMP shared libraries for WP2 likelihood & WP3 calibration
+#
+add_library(timing_bkg_likelihood SHARED
+    ${PROJECT_SOURCE_DIR}/source/timing_bkg_likelihood_native.cxx
+)
+target_include_directories(timing_bkg_likelihood PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_features(timing_bkg_likelihood PRIVATE cxx_std_17)
+target_compile_options(timing_bkg_likelihood PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+target_link_libraries(timing_bkg_likelihood PRIVATE OpenMP::OpenMP_CXX)
+
+add_library(timing_calib_fit SHARED
+    ${PROJECT_SOURCE_DIR}/source/timing_calib_fit_native.cxx
+)
+target_include_directories(timing_calib_fit PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_features(timing_calib_fit PRIVATE cxx_std_17)
+target_compile_options(timing_calib_fit PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+target_link_libraries(timing_calib_fit PRIVATE OpenMP::OpenMP_CXX)
+
+#----------------------------------------------------------------------------
+# Standalone WP1 TimingCalibration unit & Schur-vs-Cholesky parity test binary
+#
+add_executable(test_timing_calibration_cpp
+    ${PROJECT_SOURCE_DIR}/scripts/test_timing_calibration_cpp.cxx
+    ${PROJECT_SOURCE_DIR}/source/TimingCalibration.cxx
+)
+target_include_directories(test_timing_calibration_cpp PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_features(test_timing_calibration_cpp PRIVATE cxx_std_17)
+target_compile_options(test_timing_calibration_cpp PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+target_link_libraries(test_timing_calibration_cpp PRIVATE nlohmann_json::nlohmann_json)
+
+#----------------------------------------------------------------------------
+# Analysis & scanner executables
 #
 add_executable(analysis analysis.cxx ${sources})
 
@@ -73,9 +126,11 @@ target_link_libraries(analysis
                       nlohmann_json::nlohmann_json
                       ${YAML_CPP_TARGET}
                       ${ROOT_LIBRARIES}
+                      Threads::Threads
                       )
 
 target_compile_features(analysis PRIVATE cxx_std_17)
+target_compile_options(analysis PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
 
 add_executable(timing_calib_scanner timing_calib_scanner.cxx ${sources})
 
@@ -87,9 +142,11 @@ target_link_libraries(timing_calib_scanner
                       nlohmann_json::nlohmann_json
                       ${YAML_CPP_TARGET}
                       ${ROOT_LIBRARIES}
+                      Threads::Threads
                       )
 
 target_compile_features(timing_calib_scanner PRIVATE cxx_std_17)
+target_compile_options(timing_calib_scanner PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
 
 add_executable(mc_timing_scanner mc_timing_scanner.cxx ${sources})
 
@@ -101,9 +158,11 @@ target_link_libraries(mc_timing_scanner
                       nlohmann_json::nlohmann_json
                       ${YAML_CPP_TARGET}
                       ${ROOT_LIBRARIES}
+                      Threads::Threads
                       )
 
 target_compile_features(mc_timing_scanner PRIVATE cxx_std_17)
+target_compile_options(mc_timing_scanner PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
 
 add_executable(t4_bkg_scanner t4_bkg_scanner.cxx ${sources})
 
@@ -115,15 +174,11 @@ target_link_libraries(t4_bkg_scanner
                       nlohmann_json::nlohmann_json
                       ${YAML_CPP_TARGET}
                       ${ROOT_LIBRARIES}
+                      Threads::Threads
                       )
 
 target_compile_features(t4_bkg_scanner PRIVATE cxx_std_17)
-
-find_package(ZLIB REQUIRED)
-find_package(SQLite3 REQUIRED)
-find_package(Threads REQUIRED)
-find_library(ZSTD_LIBRARY NAMES zstd REQUIRED)
-find_library(LZ4_LIBRARY NAMES lz4 REQUIRED)
+target_compile_options(t4_bkg_scanner PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
 
 add_executable(t5_scanner t5_scanner.cxx ${sources})
 
@@ -135,9 +190,11 @@ target_link_libraries(t5_scanner
                       nlohmann_json::nlohmann_json
                       ${YAML_CPP_TARGET}
                       ${ROOT_LIBRARIES}
+                      Threads::Threads
                       )
 
 target_compile_features(t5_scanner PRIVATE cxx_std_17)
+target_compile_options(t5_scanner PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
 
 add_executable(t6_scanner t6_scanner.cxx ${sources})
 
@@ -149,9 +206,11 @@ target_link_libraries(t6_scanner
                       nlohmann_json::nlohmann_json
                       ${YAML_CPP_TARGET}
                       ${ROOT_LIBRARIES}
+                      Threads::Threads
                       )
 
 target_compile_features(t6_scanner PRIVATE cxx_std_17)
+target_compile_options(t6_scanner PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
 
 add_executable(raw_reduced_charge_dumper raw_reduced_charge_dumper.cxx)
 
@@ -165,7 +224,38 @@ target_link_libraries(raw_reduced_charge_dumper PRIVATE
                       )
 
 target_compile_features(raw_reduced_charge_dumper PRIVATE cxx_std_17)
+target_compile_options(raw_reduced_charge_dumper PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+
 #----------------------------------------------------------------------------
-# Install the executable to 'bin' directory under CMAKE_INSTALL_PREFIX
+# WP5 Unified Fused Single-Pass Timing Engine & Run3PhysicsVault Builder/Replay
 #
-install(TARGETS analysis timing_calib_scanner mc_timing_scanner t4_bkg_scanner t5_scanner t6_scanner raw_reduced_charge_dumper DESTINATION bin)
+add_executable(unified_timing_engine
+    unified_timing_engine.cxx
+    ${PROJECT_SOURCE_DIR}/source/UnifiedEngineCore.cxx
+    ${PROJECT_SOURCE_DIR}/source/ConsumerT1T2.cxx
+    ${PROJECT_SOURCE_DIR}/source/ConsumerT4T5T6.cxx
+    ${PROJECT_SOURCE_DIR}/source/ConsumerVaultAndS0.cxx
+    ${PROJECT_SOURCE_DIR}/source/TimingCalibration.cxx
+    ${PROJECT_SOURCE_DIR}/source/GRLUtitls.cxx
+    ${PROJECT_SOURCE_DIR}/source/ConfigUtils.cxx
+)
+
+target_compile_definitions(unified_timing_engine PRIVATE
+    PROJECT_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/include"
+)
+
+target_link_libraries(unified_timing_engine PRIVATE
+                      nlohmann_json::nlohmann_json
+                      ${YAML_CPP_TARGET}
+                      ${ROOT_LIBRARIES}
+                      Threads::Threads
+                      )
+
+target_compile_features(unified_timing_engine PRIVATE cxx_std_17)
+target_compile_options(unified_timing_engine PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+
+#----------------------------------------------------------------------------
+# Install the executables and shared libraries under CMAKE_INSTALL_PREFIX
+#
+install(TARGETS analysis timing_calib_scanner mc_timing_scanner t4_bkg_scanner t5_scanner t6_scanner raw_reduced_charge_dumper test_timing_calibration_cpp unified_timing_engine DESTINATION bin)
+install(TARGETS timing_bkg_likelihood timing_calib_fit DESTINATION lib)

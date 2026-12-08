@@ -19,12 +19,15 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import ctypes
+import gc
 import glob
 import hashlib
 import json
 import math
 import os
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -128,6 +131,20 @@ PERIOD_ORDER = [
     "2022", "2023", "2024_preCaloNu", "2024_CaloNu",
     "2024_postCaloNu", "2025", "2026",
 ]
+PERIOD_TO_ID = {p: i for i, p in enumerate(PERIOD_ORDER)}
+
+
+def period_id_for_run_vec(runs: np.ndarray) -> np.ndarray:
+    """Compact uint8 period ID array matching PERIOD_ORDER and period_for_run()."""
+    r = np.asarray(runs)
+    out = np.full(len(r), 6, dtype=np.uint8)  # 2026
+    out[r < 21500] = 5  # 2025
+    out[r < 18500] = 4  # 2024_postCaloNu
+    out[r <= 16924] = 3  # 2024_CaloNu
+    out[r < 15821] = 2  # 2024_preCaloNu
+    out[r < 14000] = 1  # 2023
+    out[r < 10000] = 0  # 2022
+    return out
 
 
 def wrap_lhc_clock(dt_ns: float | np.ndarray) -> float | np.ndarray:
@@ -865,7 +882,133 @@ def cmd_fit_pass1(args: argparse.Namespace) -> None:
 # Pass 2 Reader / Iterative Weighted LOO Fitter
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _read_pass2_file(path: str) -> dict[str, Any]:
+# ─────────────────────────────────────────────────────────────────────────────
+# Native C++17/OpenMP Core Gaussian Fitter & CSR Plane Index (ctypes + fallback)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NATIVE_FIT_LIB: ctypes.CDLL | None = None
+_NATIVE_FIT_LIB_PATH: str | None = None
+_NATIVE_FIT_INIT_DONE: bool = False
+
+_CALIB_CORE_BRANCHES: tuple[str, ...] = (
+    "run",
+    "eventID",
+    "is_cat0",
+    "is_cat1",
+    "w0",
+    "w1",
+    "valid_mask",
+    "above_mip_mask",
+    "dig2_mask",
+    "t2",
+    "q_raw",
+    "trk_x",
+    "trk_y",
+    "Timing0_bcidtime",
+    "Timing1_bcidtime",
+    "Timing2_bcidtime",
+    "Timing3_bcidtime",
+    "Timing0_status",
+    "Timing1_status",
+    "Timing2_status",
+    "Timing3_status",
+    "x_at_Timing",
+)
+
+
+def _configure_native_fit_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+
+    lib.timing_calib_fit_openmp_max_threads.argtypes = []
+    lib.timing_calib_fit_openmp_max_threads.restype = ctypes.c_int
+
+    lib.timing_weighted_core_gauss_single.argtypes = [
+        c_dp, c_dp, ctypes.c_int64, c_dp, c_dp, c_dp,
+    ]
+    lib.timing_weighted_core_gauss_single.restype = None
+
+    lib.timing_build_plane_csr.argtypes = [
+        c_i32p, c_i32p, ctypes.c_int64, ctypes.c_int32, c_i32p, c_i64p,
+    ]
+    lib.timing_build_plane_csr.restype = None
+
+    lib.timing_weighted_core_gauss_csr_batch.argtypes = [
+        c_dp, c_dp, c_u8p, c_i32p, c_i64p,
+        ctypes.c_int32, ctypes.c_int32,
+        c_dp, c_dp,
+        c_dp, c_dp, c_dp, c_i64p, c_dp, c_dp,
+    ]
+    lib.timing_weighted_core_gauss_csr_batch.restype = None
+    return lib
+
+
+def load_native_calib_fit_lib(lib_path: str | None = None, reload: bool = False) -> ctypes.CDLL | None:
+    """Auto-load libtiming_calib_fit.so via ctypes with clean fallback to Python."""
+    global _NATIVE_FIT_LIB, _NATIVE_FIT_LIB_PATH, _NATIVE_FIT_INIT_DONE
+    if _NATIVE_FIT_INIT_DONE and not reload and lib_path is None:
+        return _NATIVE_FIT_LIB
+
+    candidates: list[Path] = []
+    if lib_path:
+        candidates.append(Path(lib_path))
+    else:
+        env_p = os.environ.get("TIMING_CALIB_FIT_LIB", "").strip()
+        if env_p:
+            candidates.append(Path(env_p))
+        script_dir = Path(__file__).resolve().parent
+        fw_dir = script_dir.parent
+        repo_dir = fw_dir.parent
+        cwd = Path.cwd()
+        for p in (
+            script_dir / "libtiming_calib_fit.so",
+            fw_dir / "libtiming_calib_fit.so",
+            repo_dir / "build" / "libtiming_calib_fit.so",
+            repo_dir / "build_timing" / "libtiming_calib_fit.so",
+            cwd / "libtiming_calib_fit.so",
+            cwd / "build" / "libtiming_calib_fit.so",
+            cwd / "extra_inputs" / "libtiming_calib_fit.so",
+        ):
+            candidates.append(p)
+
+    loaded: ctypes.CDLL | None = None
+    loaded_path: str | None = None
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            loaded = _configure_native_fit_lib(ctypes.CDLL(str(cand)))
+            loaded_path = str(cand)
+            break
+        except (OSError, AttributeError):
+            continue
+
+    _NATIVE_FIT_LIB = loaded
+    _NATIVE_FIT_LIB_PATH = loaded_path
+    _NATIVE_FIT_INIT_DONE = True
+    return _NATIVE_FIT_LIB
+
+
+def get_native_calib_fit_info() -> dict[str, Any]:
+    lib = load_native_calib_fit_lib()
+    return {
+        "loaded": lib is not None,
+        "path": _NATIVE_FIT_LIB_PATH,
+        "omp_max_threads": int(lib.timing_calib_fit_openmp_max_threads()) if lib is not None else 1,
+    }
+
+
+def _worker_init_single_thread() -> None:
+    """Prevent OpenMP/BLAS thread oversubscription inside shard-reader worker processes."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+
+def _read_pass2_file(path: str, branches: list[str] | None = None) -> dict[str, Any]:
     with _open_uproot_retry(path) as tf:
         p2s = tf["pass2_summary"].arrays(library="np")
         runs_summary: dict[int, dict[str, Any]] = {}
@@ -896,14 +1039,26 @@ def _read_pass2_file(path: str) -> dict[str, Any]:
             hists_r_unwrap[r] = rh
 
         ce = tf["calib_events"]
-        rec_arrays = ce.arrays(library="np") if ce.num_entries > 0 else {}
+        if ce.num_entries > 0:
+            if branches is not None:
+                avail = set(ce.keys())
+                expr = [b for b in branches if b in avail]
+                rec_arrays = ce.arrays(expressions=expr, library="np")
+            else:
+                rec_arrays = ce.arrays(library="np")
+        else:
+            rec_arrays = {}
         return {"runs": runs_summary, "hists": hists_r_unwrap, "events": rec_arrays, "n_events": ce.num_entries}
 
 
-def _weighted_core_gauss(vals: np.ndarray, weights: np.ndarray) -> tuple[float, float, float]:
+def _read_pass2_file_task(task: tuple[str, list[str] | None]) -> dict[str, Any]:
+    return _read_pass2_file(task[0], task[1])
+
+
+def _weighted_core_gauss_python(vals: np.ndarray, weights: np.ndarray) -> tuple[float, float, float]:
     """
-    Robust weighted truncated Gaussian core estimate (mean, std, effective count).
-    Uses weighted median/IQR initialization + 2 passes of +-2.5 sigma clipping.
+    Reference pure-Python/SciPy weighted truncated Gaussian core estimate (mean, std, effective count).
+    Uses weighted median/IQR initialization + 2 passes of +-3.0/+-2.5 sigma clipping + 34-bin curve_fit.
     """
     m = np.isfinite(vals) & np.isfinite(weights) & (weights > 0.0)
     if np.count_nonzero(m) < 5:
@@ -965,6 +1120,193 @@ def _weighted_core_gauss(vals: np.ndarray, weights: np.ndarray) -> tuple[float, 
 
     n_eff = float((np.sum(w) ** 2) / max(1e-12, float(np.sum(w ** 2))))
     return mu, sig, n_eff
+
+
+def _weighted_core_gauss_native(vals: np.ndarray, weights: np.ndarray) -> tuple[float, float, float]:
+    lib = load_native_calib_fit_lib()
+    if lib is None:
+        raise RuntimeError("libtiming_calib_fit.so is not loaded")
+    v = np.ascontiguousarray(vals, dtype=np.float64)
+    w = np.ascontiguousarray(weights, dtype=np.float64)
+    n = int(v.size)
+    if n < 5 or w.size != n:
+        return 0.0, 0.35, 0.0
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    out_mu = ctypes.c_double(0.0)
+    out_sig = ctypes.c_double(0.35)
+    out_neff = ctypes.c_double(0.0)
+    lib.timing_weighted_core_gauss_single(
+        v.ctypes.data_as(c_dp),
+        w.ctypes.data_as(c_dp),
+        ctypes.c_int64(n),
+        ctypes.byref(out_mu),
+        ctypes.byref(out_sig),
+        ctypes.byref(out_neff),
+    )
+    return float(out_mu.value), float(out_sig.value), float(out_neff.value)
+
+
+def _weighted_core_gauss(vals: np.ndarray, weights: np.ndarray) -> tuple[float, float, float]:
+    """
+    Robust weighted truncated Gaussian core estimate (mean, std, effective count).
+    Dispatches to compiled C++17 libtiming_calib_fit.so when available, with exact
+    fallback to the reference Python/SciPy implementation.
+    """
+    lib = load_native_calib_fit_lib()
+    if lib is not None:
+        return _weighted_core_gauss_native(vals, weights)
+    return _weighted_core_gauss_python(vals, weights)
+
+
+def build_plane_csr_indices(
+    plane_cell: np.ndarray,
+    plane_valid_150: np.ndarray,
+    is_c0_sub: np.ndarray,
+    n_cells: int = GRID_N * GRID_N,
+    use_native: bool = True,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """
+    Build static 8-plane CSR cell index (csr_order[p], csr_offsets[p]) ONCE per period
+    over single-muon fiducial events (is_c0_sub & plane_valid_150[:, p]).
+    Preserves exact ascending event-index order within each cell (bit-identical to mergesort).
+    """
+    lib = load_native_calib_fit_lib() if use_native else None
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+
+    csr_orders: list[np.ndarray] = []
+    csr_offsets_list: list[np.ndarray] = []
+    n_planes = plane_cell.shape[1]
+
+    for p in range(n_planes):
+        idx_p = np.flatnonzero(is_c0_sub & plane_valid_150[:, p]).astype(np.int32, copy=False)
+        if idx_p.size == 0:
+            csr_orders.append(np.empty(0, dtype=np.int32))
+            csr_offsets_list.append(np.zeros(n_cells + 1, dtype=np.int64))
+            continue
+
+        cells_p = np.ascontiguousarray(plane_cell[idx_p, p], dtype=np.int32)
+        ok_c = (cells_p >= 0) & (cells_p < n_cells)
+        if not np.all(ok_c):
+            idx_p = np.ascontiguousarray(idx_p[ok_c], dtype=np.int32)
+            cells_p = np.ascontiguousarray(cells_p[ok_c], dtype=np.int32)
+        else:
+            idx_p = np.ascontiguousarray(idx_p, dtype=np.int32)
+
+        n_in = int(idx_p.size)
+        if n_in == 0:
+            csr_orders.append(np.empty(0, dtype=np.int32))
+            csr_offsets_list.append(np.zeros(n_cells + 1, dtype=np.int64))
+            continue
+
+        if lib is not None:
+            order_arr = np.empty(n_in, dtype=np.int32)
+            offsets_arr = np.zeros(n_cells + 1, dtype=np.int64)
+            lib.timing_build_plane_csr(
+                idx_p.ctypes.data_as(c_i32p),
+                cells_p.ctypes.data_as(c_i32p),
+                ctypes.c_int64(n_in),
+                ctypes.c_int32(n_cells),
+                order_arr.ctypes.data_as(c_i32p),
+                offsets_arr.ctypes.data_as(c_i64p),
+            )
+            csr_orders.append(order_arr)
+            csr_offsets_list.append(offsets_arr)
+        else:
+            sort_ord = np.argsort(cells_p, kind="mergesort")
+            order_arr = np.ascontiguousarray(idx_p[sort_ord], dtype=np.int32)
+            counts = np.bincount(cells_p, minlength=n_cells).astype(np.int64, copy=False)
+            offsets_arr = np.zeros(n_cells + 1, dtype=np.int64)
+            np.cumsum(counts, out=offsets_arr[1:])
+            csr_orders.append(order_arr)
+            csr_offsets_list.append(offsets_arr)
+
+    return csr_orders, csr_offsets_list
+
+
+def _fit_cells_csr_batch(
+    vals: np.ndarray,
+    weights: np.ndarray,
+    sel_mask: np.ndarray | None,
+    csr_order: np.ndarray,
+    csr_offsets: np.ndarray,
+    n_cells: int = GRID_N * GRID_N,
+    min_hits: int = 25,
+    aux1: np.ndarray | None = None,
+    aux2: np.ndarray | None = None,
+    use_native: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """
+    Batch-fit all n_cells cells using static CSR index (csr_order, csr_offsets).
+    Uses C++17 OpenMP timing_weighted_core_gauss_csr_batch when available, falling
+    back cleanly to Python _weighted_core_gauss_python over the CSR slices.
+    """
+    v_c = np.ascontiguousarray(vals, dtype=np.float64)
+    w_c = np.ascontiguousarray(weights, dtype=np.float64)
+    ord_c = np.ascontiguousarray(csr_order, dtype=np.int32)
+    off_c = np.ascontiguousarray(csr_offsets, dtype=np.int64)
+    sel_c = None if sel_mask is None else np.ascontiguousarray(sel_mask, dtype=np.uint8)
+    a1_c = None if aux1 is None else np.ascontiguousarray(aux1, dtype=np.float64)
+    a2_c = None if aux2 is None else np.ascontiguousarray(aux2, dtype=np.float64)
+
+    out_mu = np.zeros(n_cells, dtype=np.float64)
+    out_sig = np.full(n_cells, 0.35, dtype=np.float64)
+    out_neff = np.zeros(n_cells, dtype=np.float64)
+    out_cnt = np.zeros(n_cells, dtype=np.int64)
+    out_m1 = np.full(n_cells, np.nan, dtype=np.float64) if a1_c is not None else None
+    out_m2 = np.full(n_cells, np.nan, dtype=np.float64) if a2_c is not None else None
+
+    lib = load_native_calib_fit_lib() if use_native else None
+    if lib is not None:
+        c_dp = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_i64p = ctypes.POINTER(ctypes.c_int64)
+        c_u8p = ctypes.POINTER(ctypes.c_uint8)
+        null_dp = c_dp()
+        null_u8p = c_u8p()
+
+        lib.timing_weighted_core_gauss_csr_batch(
+            v_c.ctypes.data_as(c_dp),
+            w_c.ctypes.data_as(c_dp),
+            null_u8p if sel_c is None else sel_c.ctypes.data_as(c_u8p),
+            ord_c.ctypes.data_as(c_i32p),
+            off_c.ctypes.data_as(c_i64p),
+            ctypes.c_int32(n_cells),
+            ctypes.c_int32(min_hits),
+            null_dp if a1_c is None else a1_c.ctypes.data_as(c_dp),
+            null_dp if a2_c is None else a2_c.ctypes.data_as(c_dp),
+            out_mu.ctypes.data_as(c_dp),
+            out_sig.ctypes.data_as(c_dp),
+            out_neff.ctypes.data_as(c_dp),
+            out_cnt.ctypes.data_as(c_i64p),
+            null_dp if out_m1 is None else out_m1.ctypes.data_as(c_dp),
+            null_dp if out_m2 is None else out_m2.ctypes.data_as(c_dp),
+        )
+        return out_mu, out_sig, out_neff, out_cnt, out_m1, out_m2
+
+    # Clean pure-Python fallback over the exact same CSR slices
+    for uc in range(n_cells):
+        p0 = int(off_c[uc])
+        p1 = int(off_c[uc + 1])
+        if p1 <= p0:
+            continue
+        ev_ids = ord_c[p0:p1]
+        if sel_c is not None:
+            ev_ids = ev_ids[sel_c[ev_ids] != 0]
+        uc_cnt = int(ev_ids.size)
+        out_cnt[uc] = uc_cnt
+        if uc_cnt < min_hits:
+            continue
+        mu_c, sig_c, neff_c = _weighted_core_gauss_python(v_c[ev_ids], w_c[ev_ids])
+        out_mu[uc] = mu_c
+        out_sig[uc] = sig_c
+        out_neff[uc] = neff_c
+        if out_m1 is not None and a1_c is not None:
+            out_m1[uc] = float(np.median(a1_c[ev_ids]))
+        if out_m2 is not None and a2_c is not None:
+            out_m2[uc] = float(np.median(a2_c[ev_ids]))
+
+    return out_mu, out_sig, out_neff, out_cnt, out_m1, out_m2
 
 
 def _interp_grid_missing(
@@ -1464,43 +1806,68 @@ def _fit_power_law_3param(q_vals: np.ndarray, sig_obs: np.ndarray, q_weights: np
         return 0.0, 0.5, float(np.median(sv)), False
 
 
-def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, dict[str, Any]]:
+def _calibrate_one_period(
+    period: str,
+    ev: dict[str, np.ndarray],
+    use_native: bool = True,
+) -> tuple[str, dict[str, Any]]:
     t_p0 = time.perf_counter()
     active = active_channels_for_period(period)
     active_set = set(active)
+    core_gauss_fn = _weighted_core_gauss if use_native else _weighted_core_gauss_python
 
     is_cat0 = ev["is_cat0"] == 1
     is_cat1 = ev["is_cat1"] == 1
     n_c0 = int(np.count_nonzero(is_cat0))
     n_c1 = int(np.count_nonzero(is_cat1))
 
-    # Extract arrays needed for LOO
-    cat0_idx = np.where(is_cat0)[0]
-    cat01_idx = np.where(is_cat0 | is_cat1)[0]
-    w01 = np.where(is_cat0[cat01_idx], ev["w0"][cat01_idx], ev["w1"][cat01_idx]).astype(np.float64)
+    # Extract arrays needed for LOO; keep bulk arrays in native float32 to minimize RSS
+    cat0_idx = np.flatnonzero(is_cat0)
+    cat01_mask = is_cat0 | is_cat1
+    n_ev = int(np.count_nonzero(cat01_mask))
+    all_c01 = (n_ev == len(is_cat0))
+    if all_c01:
+        cat01_idx = np.arange(n_ev, dtype=np.int64)
+        valid_mask = ev["valid_mask"]
+        t2 = np.asarray(ev["t2"], dtype=np.float32)         # (N, 14) float32
+        q_raw = np.asarray(ev["q_raw"], dtype=np.float32)   # (N, 14) float32
+        trk_x = np.asarray(ev["trk_x"], dtype=np.float32)   # (N, 8) float32
+        trk_y = np.asarray(ev["trk_y"], dtype=np.float32)   # (N, 8) float32
+        is_c0_sub = is_cat0
+        w0_sub = np.ascontiguousarray(ev["w0"], dtype=np.float64)
+        w01 = np.where(is_c0_sub, ev["w0"], ev["w1"]).astype(np.float64)
+    else:
+        cat01_idx = np.flatnonzero(cat01_mask)
+        valid_mask = ev["valid_mask"][cat01_idx]
+        t2 = np.asarray(ev["t2"][cat01_idx], dtype=np.float32)
+        q_raw = np.asarray(ev["q_raw"][cat01_idx], dtype=np.float32)
+        trk_x = np.asarray(ev["trk_x"][cat01_idx], dtype=np.float32)
+        trk_y = np.asarray(ev["trk_y"][cat01_idx], dtype=np.float32)
+        is_c0_sub = is_cat0[cat01_idx]
+        w0_sub = np.ascontiguousarray(ev["w0"][cat01_idx], dtype=np.float64)
+        w01 = np.where(is_c0_sub, ev["w0"][cat01_idx], ev["w1"][cat01_idx]).astype(np.float64)
 
-    n_ev = len(cat01_idx)
-    valid_mask = ev["valid_mask"][cat01_idx]
-    t2 = ev["t2"][cat01_idx].astype(np.float64)         # (N, 14)
-    q_raw = ev["q_raw"][cat01_idx].astype(np.float64)   # (N, 14)
-    trk_x = ev["trk_x"][cat01_idx].astype(np.float64)   # (N, 8)
-    trk_y = ev["trk_y"][cat01_idx].astype(np.float64)   # (N, 8)
-    is_c0_sub = is_cat0[cat01_idx]
-
-    # Precompute grid indices per plane (0..7)
-    plane_cell = np.full((n_ev, 8), -1, dtype=np.int32)
+    # Precompute grid indices per plane (0..7) in compact int16 + bool
+    n_cells = GRID_N * GRID_N
+    plane_cell = np.full((n_ev, 8), -1, dtype=np.int16)
     plane_valid_150 = np.zeros((n_ev, 8), dtype=bool)
     for p in range(8):
-        px = trk_x[:, p]
-        py = trk_y[:, p]
+        px = trk_x[:, p].astype(np.float64)
+        py = trk_y[:, p].astype(np.float64)
         ok = np.isfinite(px) & np.isfinite(py) & (np.abs(px) < 150.0) & (np.abs(py) < 150.0)
-        ix = np.clip(np.floor((px - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
-        iy = np.clip(np.floor((py - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
-        plane_cell[:, p] = ix * GRID_N + iy
+        px_safe = np.where(ok, px, GRID_MIN_MM)
+        py_safe = np.where(ok, py, GRID_MIN_MM)
+        ix = np.clip(np.floor((px_safe - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
+        iy = np.clip(np.floor((py_safe - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
+        plane_cell[:, p] = (ix * GRID_N + iy).astype(np.int16)
         plane_valid_150[:, p] = ok
 
+    # Build static 8-plane CSR cell index ONCE per period (eliminates 60 mergesorts!)
+    csr_orders, csr_offsets = build_plane_csr_indices(
+        plane_cell, plane_valid_150, is_c0_sub, n_cells=n_cells, use_native=use_native
+    )
+
     # Initialize parameters
-    n_cells = GRID_N * GRID_N
     t_bar = {c: np.zeros(n_cells, dtype=np.float64) for c in CHANNELS}
     sigma_2d = {c: np.full(n_cells, DEFAULT_SIGMAS[c], dtype=np.float64) for c in CHANNELS}
     amp_a = {c: np.zeros(n_cells, dtype=np.float64) for c in CHANNELS}
@@ -1529,12 +1896,12 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
         ch_above_mip[:, c_idx] = bit_ok & (q_raw[:, c_idx] > MIP_THRESHOLDS[cname])
         ch_fid_tw[:, c_idx] = bit_ok & (np.abs(trk_x[:, p_idx]) < 120.0) & (np.abs(trk_y[:, p_idx]) < 120.0)
 
-    # Current calibrated times & weights matrix for primary downstream planes
+    # Per-channel FP64 working helpers (1D arrays < 20 MB)
     def eval_channel_sigma_arr(c_idx: int) -> np.ndarray:
         cname = CHANNELS[c_idx]
         p_idx = CHANNEL_PLANE_IDX[c_idx]
         cells = np.clip(plane_cell[:, p_idx], 0, n_cells - 1)
-        qr = np.maximum(q_raw[:, c_idx], 0.5)
+        qr = np.maximum(q_raw[:, c_idx].astype(np.float64), 0.5)
         sig = sigma_2d[cname][cells].copy()
         pl_mask = has_pl[cname][cells] & (qr > 1.0)
         if np.any(pl_mask):
@@ -1549,27 +1916,17 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
         p_idx = CHANNEL_PLANE_IDX[c_idx]
         cells = np.clip(plane_cell[:, p_idx], 0, n_cells - 1)
         tb = t_bar[cname][cells]
-        tw = _eval_tw_vec(tw_q[cname], tw_dt[cname], q_raw[:, c_idx])
+        tw = _eval_tw_vec(tw_q[cname], tw_dt[cname], q_raw[:, c_idx].astype(np.float64))
         return tb, tw
 
     # Stage 220 (BUG-3-ROOT): 5-iteration solver breaking the top-PMT spatial gauge null-space:
     #   - Iteration 0: Fit t_bar[c](ix, iy) directly on ABSOLUTE t2[:, c] (NOT t2 - t_loo!),
     #     with smooth 2D linear-trend + IDW neighbor fallback for sparse cells (< 25 entries).
-    #     Because t_bunch is strictly independent of (x, y), E[t2_c | x, y] recovers the shared
-    #     top-PMT light-propagation surface f_common(x, y) unbiasedly.
     #   - Iterations 1..4: Compute t_loo from ALREADY t_bar-subtracted (t2 - t_bar - tw) of
     #     all other stations, fit incremental residual delta_t_bar[c](ix, iy) on
     #     (t2 - t_bar - tw) - t_loo, and accumulate t_bar[c] += delta_t_bar[c].
     #     At the end of each LOO iteration, apply per-layer downstream common-mode gauge
-    #     restoration ONLY to active physical downstream layers in PRIMARY_DOWNSTREAM_CH_INDICES
-    #     (excluding upstream VetoNu0/1, which already fit directly against the restored
-    #     t_loo = t0_down, and separating physically disjoint Timing01/Timing23 halves):
-    #     evaluate event-level t0_cm across active primary downstream channels, fit its per-cell
-    #     core mean dcm(ix, iy) gated on active MIP hits of that layer (with IDW neighbor
-    #     interpolation use_linear_trend=False matching Step 1 so outer cells cancel and stay
-    #     convex-bounded), and add dcm identically to all active channels on that physical layer.
-    #     This supplies the exact restoring force in the LOO null-space while preserving
-    #     same-station/same-plate differences (Veto10-11, Veto20-21, PS0-2, PS1-3) to ~1e-15.
+    #     restoration ONLY to active physical downstream layers in PRIMARY_DOWNSTREAM_CH_INDICES.
     #   - Post-Iteration 4: Apply a single scalar zero-mean gauge anchor mu0 = core_mean(t0_down)
     #     on fiducial single muons (r < 95 mm) to t_bar[c] for ALL 14 channels identically.
     n_iters = 5
@@ -1588,7 +1945,21 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
         apply_act = [j for j in apply_ids if CHANNELS[j] in active_set]
         if prim_act and apply_act:
             cm_gauge_groups.append((p_idx, prim_act, apply_act))
+
+    # Precompute station-slot mapping (downstream stations 1..5 -> slots 0..4)
+    prim_set = set(PRIMARY_DOWNSTREAM_CH_INDICES)
+    st_slots_ab: list[tuple[list[int], list[int]]] = []
+    for c_idx in range(len(CHANNELS)):
+        grp_a, grp_b = split_station_reference_groups(c_idx)
+        slots_a = sorted({CHANNEL_STATION_IDX[j] - 1 for j in grp_a if j in prim_set})
+        slots_b = sorted({CHANNEL_STATION_IDX[j] - 1 for j in grp_b if j in prim_set})
+        st_slots_ab.append((slots_a, slots_b))
+
     cov_ch_ref_diag: dict[str, float] = {}
+    st_w = np.zeros((n_ev, 5), dtype=np.float64)
+    st_wt = np.zeros((n_ev, 5), dtype=np.float64)
+    st_n = np.zeros((n_ev, 5), dtype=np.uint8)
+
     for it in range(n_iters):
         if it == 0:
             # Iteration 0: direct absolute t2[:, c] initialization (breaks spatial gauge null-space)
@@ -1596,29 +1967,18 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                 if cname not in active_set:
                     continue
                 p_idx = CHANNEL_PLANE_IDX[c_idx]
-                cells = plane_cell[:, p_idx]
                 sel_0 = is_c0_sub & ch_above_mip[:, c_idx]
-                tb_init = np.zeros(n_cells, dtype=np.float64)
                 sg_init = sigma_2d[cname].copy()
-                cnt_init = np.zeros(n_cells, dtype=np.int64)
-
-                idx_sel = np.where(sel_0)[0]
-                if len(idx_sel) > 0:
-                    cells_sel = cells[idx_sel]
-                    order_c = np.argsort(cells_sel, kind="mergesort")
-                    cells_sorted = cells_sel[order_c]
-                    idx_sorted = idx_sel[order_c]
-                    unique_cells, starts, counts = np.unique(cells_sorted, return_index=True, return_counts=True)
-                    for uc, st_pos, uc_cnt in zip(unique_cells, starts, counts):
-                        if uc < 0 or uc >= n_cells:
-                            continue
-                        cnt_init[uc] = int(uc_cnt)
-                        if uc_cnt < 25:
-                            continue
-                        ev_ids = idx_sorted[st_pos: st_pos + uc_cnt]
-                        w_cell = ev["w0"][cat01_idx[ev_ids]]
-                        mu_c, _, _ = _weighted_core_gauss(t2[ev_ids, c_idx], w_cell)
-                        tb_init[uc] = mu_c
+                if np.any(sel_0):
+                    t2_c = np.ascontiguousarray(t2[:, c_idx], dtype=np.float64)
+                    mu_arr, _, _, cnt_init, _, _ = _fit_cells_csr_batch(
+                        t2_c, w0_sub, sel_0, csr_orders[p_idx], csr_offsets[p_idx],
+                        n_cells=n_cells, min_hits=25, use_native=use_native,
+                    )
+                    tb_init = np.where(cnt_init >= 25, mu_arr, 0.0)
+                else:
+                    tb_init = np.zeros(n_cells, dtype=np.float64)
+                    cnt_init = np.zeros(n_cells, dtype=np.int64)
 
                 tb_interp, _ = _interp_grid_missing(
                     tb_init, sg_init, cnt_init, min_hits=25, use_linear_trend=True
@@ -1626,108 +1986,103 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                 t_bar[cname] = tb_interp
             continue
 
-        # Iterations 1..4: Compute primary downstream weighted sums from ALREADY t_bar-subtracted times
-        w_prim = np.zeros((n_ev, len(CHANNELS)), dtype=np.float64)
-        wt_prim = np.zeros((n_ev, len(CHANNELS)), dtype=np.float64)
+        # Iterations 1..4: Compute station-aggregated primary downstream sums (5 stations instead of 14 channels)
+        st_w.fill(0.0)
+        st_wt.fill(0.0)
+        st_n.fill(0)
         for j in PRIMARY_DOWNSTREAM_CH_INDICES:
             cname_j = CHANNELS[j]
             if cname_j not in active_set:
                 continue
+            s_slot = CHANNEL_STATION_IDX[j] - 1
             ok_j = ch_above_mip[:, j]
             tb_j, tw_j = eval_channel_tbar_tw(j)
             sig_j = eval_channel_sigma_arr(j)
             w = np.where(ok_j, 1.0 / (sig_j ** 2), 0.0)
-            w_prim[:, j] = w
-            wt_prim[:, j] = np.where(ok_j, w * (t2[:, j] - tb_j - tw_j), 0.0)
+            t2_j = t2[:, j].astype(np.float64)
+            st_w[:, s_slot] += w
+            st_wt[:, s_slot] += np.where(ok_j, w * (t2_j - tb_j - tw_j), 0.0)
+            st_n[:, s_slot] += (w > 0.0).astype(np.uint8)
 
-        sum_w_all = np.sum(w_prim, axis=1)
-        sum_wt_all = np.sum(wt_prim, axis=1)
-        n_prim_all = np.sum(w_prim > 0, axis=1)
+        sum_w_all = np.sum(st_w, axis=1)
+        sum_wt_all = np.sum(st_wt, axis=1)
+        n_prim_all = np.sum(st_n, axis=1, dtype=np.int32)
 
         # Update each active channel incrementally: delta_t_bar & covariance-corrected intrinsic 2D sigma
-        # Uses Leave-One-Station-Out (excluding all channels on the same physical station)
-        # and split-station three-cornered-hat estimation of -2 Cov(t_ch, t_ref).
         cov_ch_ref_diag = {}
         for c_idx, cname in enumerate(CHANNELS):
             if cname not in active_set:
                 continue
             st_c = CHANNEL_STATION_IDX[c_idx]
-            same_st_prim = [j for j in PRIMARY_DOWNSTREAM_CH_INDICES if CHANNEL_STATION_IDX[j] == st_c]
-            sum_w_same = np.sum(w_prim[:, same_st_prim], axis=1) if same_st_prim else 0.0
-            sum_wt_same = np.sum(wt_prim[:, same_st_prim], axis=1) if same_st_prim else 0.0
-            n_same = np.sum(w_prim[:, same_st_prim] > 0, axis=1) if same_st_prim else 0
-
-            sum_w_loo = sum_w_all - sum_w_same
-            sum_wt_loo = sum_wt_all - sum_wt_same
-            n_loo = n_prim_all - n_same
+            if st_c >= 1:
+                s_c = st_c - 1
+                sum_w_loo = sum_w_all - st_w[:, s_c]
+                sum_wt_loo = sum_wt_all - st_wt[:, s_c]
+                n_loo = n_prim_all - st_n[:, s_c]
+            else:
+                sum_w_loo = sum_w_all
+                sum_wt_loo = sum_wt_all
+                n_loo = n_prim_all
 
             loo_ok = (n_loo >= 2) & (sum_w_loo > 0.0)
             t_loo = np.where(loo_ok, sum_wt_loo / np.maximum(sum_w_loo, 1e-12), np.nan)
             var_loo = np.where(loo_ok, 1.0 / np.maximum(sum_w_loo, 1e-12), np.nan)
 
             # Build station-disjoint split references (group_a, group_b) for -2 Cov(t_ch, t_ref) correction
-            grp_a, grp_b = split_station_reference_groups(c_idx)
-            grp_a_prim = [j for j in grp_a if j in PRIMARY_DOWNSTREAM_CH_INDICES]
-            grp_b_prim = [j for j in grp_b if j in PRIMARY_DOWNSTREAM_CH_INDICES]
-            sw_a = np.sum(w_prim[:, grp_a_prim], axis=1) if grp_a_prim else np.zeros(n_ev)
-            swt_a = np.sum(wt_prim[:, grp_a_prim], axis=1) if grp_a_prim else np.zeros(n_ev)
-            sw_b = np.sum(w_prim[:, grp_b_prim], axis=1) if grp_b_prim else np.zeros(n_ev)
-            swt_b = np.sum(wt_prim[:, grp_b_prim], axis=1) if grp_b_prim else np.zeros(n_ev)
+            slots_a, slots_b = st_slots_ab[c_idx]
+            sw_a = np.sum(st_w[:, slots_a], axis=1) if slots_a else np.zeros(n_ev, dtype=np.float64)
+            swt_a = np.sum(st_wt[:, slots_a], axis=1) if slots_a else np.zeros(n_ev, dtype=np.float64)
+            sw_b = np.sum(st_w[:, slots_b], axis=1) if slots_b else np.zeros(n_ev, dtype=np.float64)
+            swt_b = np.sum(st_wt[:, slots_b], axis=1) if slots_b else np.zeros(n_ev, dtype=np.float64)
             t_ref_a = np.where(sw_a > 0.0, swt_a / np.maximum(sw_a, 1e-12), np.nan)
             t_ref_b = np.where(sw_b > 0.0, swt_b / np.maximum(sw_b, 1e-12), np.nan)
 
             p_idx = CHANNEL_PLANE_IDX[c_idx]
-            cells = plane_cell[:, p_idx]
-            tb_cur = t_bar[cname][np.clip(cells, 0, n_cells - 1)]
-            tw_cur = _eval_tw_vec(tw_q[cname], tw_dt[cname], q_raw[:, c_idx])
+            cells = np.clip(plane_cell[:, p_idx], 0, n_cells - 1)
+            t2_c = t2[:, c_idx].astype(np.float64)
+            q_c = np.ascontiguousarray(q_raw[:, c_idx], dtype=np.float64)
+            tb_cur = t_bar[cname][cells]
+            tw_cur = _eval_tw_vec(tw_q[cname], tw_dt[cname], q_c)
             sel_2d = is_c0_sub & ch_above_mip[:, c_idx] & loo_ok
             # Incremental residual on ALREADY t_bar- and tw-subtracted channel time vs t_loo
-            res_2d_delta = (t2[:, c_idx] - tb_cur - tw_cur) - t_loo
+            res_2d_delta = (t2_c - tb_cur - tw_cur) - t_loo
 
             # Channel-level split-station covariance correction term: +2 Cov(t_ch, t_ref)
-            # Var(t_ch - t_ref) = sigma_c^2 + Var(t_ref) - 2 Cov(t_ch, t_ref)
-            # => sigma_c^2 = Var(t_ch - t_ref) - Var(t_ref) + 2 Cov(t_ch, t_ref)
             cov_corr_ns2 = 0.0
             if np.count_nonzero(sel_2d) >= 100:
-                t_ch_cal_cur = t2[sel_2d, c_idx] - tb_cur[sel_2d] - tw_cur[sel_2d]
+                t_ch_cal_cur = t2_c[sel_2d] - tb_cur[sel_2d] - tw_cur[sel_2d]
                 split_info = infer_channel_resolution_split_station(
                     t_ch_cal_cur,
                     t_ref_a[sel_2d],
                     t_ref_b[sel_2d],
-                    weights=ev["w0"][cat01_idx[sel_2d]],
+                    weights=w0_sub[sel_2d],
                     t_ref_comb=t_loo[sel_2d],
                     var_ref_comb_formal=var_loo[sel_2d],
                 )
                 if np.isfinite(split_info["cov_ch_ref_ns2"]):
-                    # Guard against statistical noise while faithfully capturing non-zero covariance
                     cov_corr_ns2 = float(np.clip(2.0 * split_info["cov_ch_ref_ns2"], -0.15, 0.25))
                     cov_ch_ref_diag[cname] = round(split_info["cov_ch_ref_ns2"], 6)
 
+            mu_cells, sig_obs_cells, _, cnt_new, med_var_loo, med_q_cells = _fit_cells_csr_batch(
+                res_2d_delta,
+                w0_sub,
+                sel_2d,
+                csr_orders[p_idx],
+                csr_offsets[p_idx],
+                n_cells=n_cells,
+                min_hits=25,
+                aux1=var_loo,
+                aux2=q_c,
+                use_native=use_native,
+            )
+
             delta_tb = np.zeros(n_cells, dtype=np.float64)
             sg_new = sigma_2d[cname].copy()
-            cnt_new = np.zeros(n_cells, dtype=np.int64)
-
-            idx_sel = np.where(sel_2d)[0]
-            cells_sel = cells[idx_sel]
-            order_c = np.argsort(cells_sel, kind="mergesort")
-            cells_sorted = cells_sel[order_c]
-            idx_sorted = idx_sel[order_c]
-            unique_cells, starts, counts = np.unique(cells_sorted, return_index=True, return_counts=True)
-
-            for uc, st_pos, uc_cnt in zip(unique_cells, starts, counts):
-                if uc < 0 or uc >= n_cells:
-                    continue
-                cnt_new[uc] = int(uc_cnt)
-                if uc_cnt < 25:
-                    continue
-                ev_ids = idx_sorted[st_pos: st_pos + uc_cnt]
-                r_cell = res_2d_delta[ev_ids]
-                w_cell = ev["w0"][cat01_idx[ev_ids]]
-                mu_c, sig_obs_c, _ = _weighted_core_gauss(r_cell, w_cell)
-                mean_var_loo = float(np.median(var_loo[ev_ids]))
-                sig_int = math.sqrt(max(0.06 ** 2, sig_obs_c ** 2 - mean_var_loo + cov_corr_ns2))
-                delta_tb[uc] = mu_c
-                sg_new[uc] = sig_int
+            ok_cells = cnt_new >= 25
+            if np.any(ok_cells):
+                delta_tb[ok_cells] = mu_cells[ok_cells]
+                mvl = med_var_loo[ok_cells] if med_var_loo is not None else np.zeros(int(np.count_nonzero(ok_cells)))
+                sg_new[ok_cells] = np.sqrt(np.maximum(0.06 ** 2, sig_obs_cells[ok_cells] ** 2 - mvl + cov_corr_ns2))
 
             delta_tb_interp, sg_interp = _interp_grid_missing(
                 delta_tb, sg_new, cnt_new, min_hits=25, use_linear_trend=False
@@ -1738,7 +2093,7 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
 
             # Time-walk & charge resolution on iterations >= 1
             sel_tw = ch_fid_tw[:, c_idx] & loo_ok
-            res_tw = (t2[:, c_idx] - t_bar[cname][np.clip(cells, 0, n_cells - 1)]) - t_loo
+            res_tw = (t2_c - t_bar[cname][cells]) - t_loo
             is_ps = cname.startswith("Preshower")
             if is_ps:
                 q_edges = np.array([0.5, 0.9, 1.4, 2.1, 3.1, 4.5, 6.5, 10.0, 20.0])
@@ -1747,9 +2102,9 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                 q_edges = np.array([12.0, 18.0, 25.0, 35.0, 48.0, 63.0, 80.0, 105.0, 145.0, 220.0])
                 q_anchor_lo, q_anchor_hi = 63.0, 150.0
 
-            idx_tw = np.where(sel_tw)[0]
+            idx_tw = np.flatnonzero(sel_tw)
             if len(idx_tw) >= 100:
-                qt = q_raw[idx_tw, c_idx]
+                qt = q_c[idx_tw]
                 rt = res_tw[idx_tw]
                 wt = w01[idx_tw]
                 vlt = var_loo[idx_tw]
@@ -1758,7 +2113,7 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                 m_anc = (qt >= q_anchor_lo) & (qt <= q_anchor_hi)
                 tw_base = 0.0
                 if np.count_nonzero(m_anc) >= 30:
-                    tw_base, _, _ = _weighted_core_gauss(rt[m_anc], wt[m_anc])
+                    tw_base, _, _ = core_gauss_fn(rt[m_anc], wt[m_anc])
 
                 pts_q = []
                 pts_dt = []
@@ -1770,7 +2125,7 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                     cnt_b = int(np.count_nonzero(mb))
                     if cnt_b < 25:
                         continue
-                    mu_b, sig_b_obs, n_eff_b = _weighted_core_gauss(rt[mb], wt[mb])
+                    mu_b, sig_b_obs, n_eff_b = core_gauss_fn(rt[mb], wt[mb])
                     q_med = float(np.median(qt[mb]))
                     sig_b_int = math.sqrt(max(0.06 ** 2, sig_b_obs ** 2 - float(np.median(vlt[mb])) + cov_corr_ns2))
                     pts_q.append(round(q_med, 2))
@@ -1780,7 +2135,6 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                     pl_w.append(n_eff_b)
 
                 if pts_q:
-                    # Anchor flat extrapolation above high-Q MIP edge to 0.0 ns smoothly
                     pts_q_out = []
                     pts_dt_out = []
                     for pq, pdt in zip(pts_q, pts_dt):
@@ -1797,13 +2151,12 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                     np.asarray(pl_q), np.asarray(pl_sig), np.asarray(pl_w), DEFAULT_SIGMAS[cname]
                 )
                 if ok_pl:
-                    # Scale cell floor c_{ab} to match cell sigma_2d at median MIP Q
                     m_medq = is_c0_sub & ch_above_mip[:, c_idx]
-                    q_mip_cells = np.full(n_cells, float(np.median(q_raw[m_medq, c_idx])) if np.any(m_medq) else 90.0)
-                    for uc, st_pos, uc_cnt in zip(unique_cells, starts, counts):
-                        if uc < 0 or uc >= n_cells or uc_cnt < 25:
-                            continue
-                        q_mip_cells[uc] = float(np.median(q_raw[idx_sorted[st_pos: st_pos + uc_cnt], c_idx]))
+                    q_mip_default = float(np.median(q_c[m_medq])) if np.any(m_medq) else 90.0
+                    q_mip_cells = np.full(n_cells, q_mip_default, dtype=np.float64)
+                    if med_q_cells is not None:
+                        valid_q = ok_cells & np.isfinite(med_q_cells)
+                        q_mip_cells[valid_q] = med_q_cells[valid_q]
 
                     for k in range(n_cells):
                         pl_term = A_ch * (max(q_mip_cells[k], 1.0) ** (-a_ch))
@@ -1817,12 +2170,10 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                         floor_c[cname][k] = fc_k
                         has_pl[cname][k] = True
 
-        # Per-layer downstream common-mode gauge restoration at the end of each LOO iteration:
-        # enforces E[t0_cm | cell_layer] == 0 on active primary downstream physical layers
-        # (excluding VetoNu0/1 and separating disjoint Timing01/Timing23 halves) so piecewise-constant
-        # cell-boundary crossings in t_loo cannot integrate a common-mode slope drift.
-        w_cm = np.zeros((n_ev, len(CHANNELS)), dtype=np.float64)
-        wt_cm = np.zeros((n_ev, len(CHANNELS)), dtype=np.float64)
+        # Per-layer downstream common-mode gauge restoration (1D accumulators, zero (N,14) temp arrays)
+        sum_w_cm = np.zeros(n_ev, dtype=np.float64)
+        sum_wt_cm = np.zeros(n_ev, dtype=np.float64)
+        n_cm = np.zeros(n_ev, dtype=np.uint8)
         for j in PRIMARY_DOWNSTREAM_CH_INDICES:
             cname_j = CHANNELS[j]
             if cname_j not in active_set:
@@ -1831,13 +2182,14 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
             tb_j, tw_j = eval_channel_tbar_tw(j)
             sig_j = eval_channel_sigma_arr(j)
             w = np.where(ok_j, 1.0 / (sig_j ** 2), 0.0)
-            w_cm[:, j] = w
-            wt_cm[:, j] = np.where(ok_j, w * (t2[:, j] - tb_j - tw_j), 0.0)
-        sum_w_cm = np.sum(w_cm, axis=1)
-        n_cm = np.sum(w_cm > 0.0, axis=1)
+            t2_j = t2[:, j].astype(np.float64)
+            sum_w_cm += w
+            sum_wt_cm += np.where(ok_j, w * (t2_j - tb_j - tw_j), 0.0)
+            n_cm += (w > 0.0).astype(np.uint8)
+
         t0_cm = np.where(
             (n_cm >= 2) & (sum_w_cm > 0.0),
-            np.sum(wt_cm, axis=1) / np.maximum(sum_w_cm, 1e-12),
+            sum_wt_cm / np.maximum(sum_w_cm, 1e-12),
             np.nan,
         )
         t0_cm_fin = np.isfinite(t0_cm)
@@ -1848,94 +2200,103 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
                 for j in prim_act:
                     grp_hit |= ch_above_mip[:, j]
                 sel_cm = is_c0_sub & grp_hit & t0_cm_fin
-                idx_cm = np.where(sel_cm)[0]
-                if len(idx_cm) < 25:
+                if int(np.count_nonzero(sel_cm)) < 25:
                     continue
-                cells_cm = plane_cell[idx_cm, p_idx]
-                order_cm = np.argsort(cells_cm, kind="mergesort")
-                cells_cm_s = cells_cm[order_cm]
-                idx_cm_s = idx_cm[order_cm]
-                u_cells, u_starts, u_counts = np.unique(cells_cm_s, return_index=True, return_counts=True)
-                dcm_p = np.zeros(n_cells, dtype=np.float64)
-                cnt_cm = np.zeros(n_cells, dtype=np.int64)
-                for uc, st_pos, uc_cnt in zip(u_cells, u_starts, u_counts):
-                    if uc < 0 or uc >= n_cells:
-                        continue
-                    cnt_cm[uc] = int(uc_cnt)
-                    if uc_cnt < 25:
-                        continue
-                    ev_ids = idx_cm_s[st_pos: st_pos + uc_cnt]
-                    mu_cm, _, _ = _weighted_core_gauss(t0_cm[ev_ids], ev["w0"][cat01_idx[ev_ids]])
-                    if math.isfinite(mu_cm):
-                        dcm_p[uc] = mu_cm
+                mu_cm_arr, _, _, cnt_cm, _, _ = _fit_cells_csr_batch(
+                    t0_cm, w0_sub, sel_cm, csr_orders[p_idx], csr_offsets[p_idx],
+                    n_cells=n_cells, min_hits=25, use_native=use_native,
+                )
                 if np.any(cnt_cm >= 25):
+                    dcm_p = np.where((cnt_cm >= 25) & np.isfinite(mu_cm_arr), mu_cm_arr, 0.0)
                     dcm_interp, _ = _interp_grid_missing(
                         dcm_p, sg_dummy, cnt_cm, min_hits=25, use_linear_trend=False
                     )
                     for c_idx in apply_act:
                         t_bar[CHANNELS[c_idx]] = t_bar[CHANNELS[c_idx]] + dcm_interp
 
-    # Global Zero-Mean Scalar Gauge Anchor (strictly on train split ev, NEVER holdout!):
-    # Evaluate t0_down on fiducial single muons (r < 95 mm) and add the exact same scalar
-    # mu0 = core_mean(t0_down) to t_bar[c] for ALL 14 channels, preserving every dt_k = t_k - t0_down
-    # to machine precision (~1e-15) while anchoring <t0_down>_fiducial == 0.000 ns.
-    tcal_train = np.full((n_ev, len(CHANNELS)), np.nan, dtype=np.float64)
-    sig_train = np.full((n_ev, len(CHANNELS)), 0.35, dtype=np.float64)
+    # Free station working buffers before post-iteration diagnostics
+    del st_w, st_wt, st_n, csr_orders, csr_offsets
+
+    # Global Zero-Mean Scalar Gauge Anchor (strictly on train single muons c0_rows!)
+    c0_rows = np.flatnonzero(is_c0_sub)
+    n_c0_sub = len(c0_rows)
+    w0_c0 = w0_sub[c0_rows]
+    tcal_c0 = np.full((n_c0_sub, len(CHANNELS)), np.nan, dtype=np.float64)
+    sig_c0 = np.full((n_c0_sub, len(CHANNELS)), 0.35, dtype=np.float64)
+    sum_wd_c0 = np.zeros(n_c0_sub, dtype=np.float64)
+    sum_wtd_c0 = np.zeros(n_c0_sub, dtype=np.float64)
+    n_down_c0 = np.zeros(n_c0_sub, dtype=np.uint8)
+
     for c_idx, cname in enumerate(CHANNELS):
         if cname not in active_set:
             continue
-        tb_c, tw_c = eval_channel_tbar_tw(c_idx)
-        sig_c = eval_channel_sigma_arr(c_idx)
-        tcal_train[:, c_idx] = t2[:, c_idx] - tb_c - tw_c
-        sig_train[:, c_idx] = sig_c
+        p_idx = CHANNEL_PLANE_IDX[c_idx]
+        cells_c0 = np.clip(plane_cell[c0_rows, p_idx], 0, n_cells - 1)
+        q_c0 = q_raw[c0_rows, c_idx].astype(np.float64)
+        t2_c0 = t2[c0_rows, c_idx].astype(np.float64)
+        tb_c = t_bar[cname][cells_c0]
+        tw_c = _eval_tw_vec(tw_q[cname], tw_dt[cname], q_c0)
+        qr_c0 = np.maximum(q_c0, 0.5)
+        sig_c = sigma_2d[cname][cells_c0].copy()
+        pl_mask = has_pl[cname][cells_c0] & (qr_c0 > 1.0)
+        if np.any(pl_mask):
+            aa = amp_a[cname][cells_c0][pl_mask]
+            pa = power_a[cname][cells_c0][pl_mask]
+            fc = floor_c[cname][cells_c0][pl_mask]
+            sig_c[pl_mask] = np.sqrt((aa * np.power(qr_c0[pl_mask], -pa)) ** 2 + fc ** 2)
+        sig_c = np.clip(sig_c, 0.08, 3.00)
+        tc_c = t2_c0 - tb_c - tw_c
+        tcal_c0[:, c_idx] = tc_c
+        sig_c0[:, c_idx] = sig_c
 
-    w_down_tr = np.zeros((n_ev, len(CHANNELS)), dtype=np.float64)
-    for j in range(2, len(CHANNELS)):
-        if CHANNELS[j] not in active_set:
-            continue
-        ok_j = ch_above_mip[:, j] & np.isfinite(tcal_train[:, j])
-        w_down_tr[:, j] = np.where(ok_j, 1.0 / (sig_train[:, j] ** 2), 0.0)
-    sum_wd_tr = np.sum(w_down_tr, axis=1)
-    sum_wtd_tr = np.sum(w_down_tr * np.where(w_down_tr > 0.0, tcal_train, 0.0), axis=1)
-    n_down_tr = np.sum(w_down_tr > 0.0, axis=1)
-    t0_down_tr = np.where((n_down_tr >= 2) & (sum_wd_tr > 0.0), sum_wtd_tr / np.maximum(sum_wd_tr, 1e-12), np.nan)
+        if c_idx >= 2:
+            ok_j = ch_above_mip[c0_rows, c_idx] & np.isfinite(tc_c)
+            wj = np.where(ok_j, 1.0 / (sig_c ** 2), 0.0)
+            sum_wd_c0 += wj
+            sum_wtd_c0 += np.where(ok_j, wj * tc_c, 0.0)
+            n_down_c0 += (wj > 0.0).astype(np.uint8)
 
-    r_v2 = np.where(plane_valid_150[:, 2], np.hypot(trk_x[:, 2], trk_y[:, 2]), np.nan)
-    r_trig = np.where(plane_valid_150[:, 3], np.hypot(trk_x[:, 3], trk_y[:, 3]), np.nan)
+    t0_down_c0 = np.where(
+        (n_down_c0 >= 2) & (sum_wd_c0 > 0.0),
+        sum_wtd_c0 / np.maximum(sum_wd_c0, 1e-12),
+        np.nan,
+    )
+
+    tx_c0_2 = trk_x[c0_rows, 2].astype(np.float64)
+    ty_c0_2 = trk_y[c0_rows, 2].astype(np.float64)
+    tx_c0_3 = trk_x[c0_rows, 3].astype(np.float64)
+    ty_c0_3 = trk_y[c0_rows, 3].astype(np.float64)
+    r_v2 = np.where(plane_valid_150[c0_rows, 2], np.hypot(tx_c0_2, ty_c0_2), np.nan)
+    r_trig = np.where(plane_valid_150[c0_rows, 3], np.hypot(tx_c0_3, ty_c0_3), np.nan)
     r_fid = np.where(np.isfinite(r_v2), r_v2, r_trig)
-    fid_mask = is_c0_sub & np.isfinite(t0_down_tr) & np.isfinite(r_fid) & (r_fid < 95.0)
+    fid_mask = np.isfinite(t0_down_c0) & np.isfinite(r_fid) & (r_fid < 95.0)
     if int(np.count_nonzero(fid_mask)) < 50:
-        fid_mask = is_c0_sub & np.isfinite(t0_down_tr)
+        fid_mask = np.isfinite(t0_down_c0)
 
     mu0_gauge = 0.0
     sig0_down_train = float("nan")
     if int(np.count_nonzero(fid_mask)) >= 20:
-        mu0_gauge, sig0_down_train, _ = _weighted_core_gauss(
-            t0_down_tr[fid_mask], ev["w0"][cat01_idx[fid_mask]]
-        )
+        mu0_gauge, sig0_down_train, _ = core_gauss_fn(t0_down_c0[fid_mask], w0_c0[fid_mask])
         if not math.isfinite(mu0_gauge):
             mu0_gauge = 0.0
 
     # Add exact same scalar mu0_gauge to ALL 14 channels' t_bar (dt_k invariant to 1e-15)
     for cname in CHANNELS:
         t_bar[cname] = t_bar[cname] + mu0_gauge
-    tcal_train = tcal_train - mu0_gauge
-    t0_down_tr = t0_down_tr - mu0_gauge
+    tcal_c0 = tcal_c0 - mu0_gauge
 
-    # Empirical SPD Covariance Model fit strictly on train single muons (is_c0_sub)
-    c0_rows = np.where(is_c0_sub)[0]
+    # Empirical SPD Covariance Model fit strictly on train single muons (c0_rows)
     dig2_c0 = ev["dig2_mask"][cat01_idx[c0_rows]] if "dig2_mask" in ev else None
     cov_model, cov_fit_diag = fit_empirical_covariance_model(
-        tcal_train[c0_rows],
-        sig_train[c0_rows],
+        tcal_c0,
+        sig_c0,
         ch_above_mip[c0_rows],
-        ev["w0"][cat01_idx[c0_rows]],
+        w0_c0,
         active,
         dig2_mask=dig2_c0,
     )
 
     # P1-4: Timing0..3 differential (dt_ref_ns, slope_lr_ns_per_mm) fitter (strictly on train)
-    # Gracefully emits {"valid": False, ...} if Pass-2 input lacks individual PMT branches.
     timing_pair_calib: dict[str, Any] = {}
     timing_pair_diag: dict[str, Any] = {}
     has_tpmt_bcid = all(f"Timing{p}_bcidtime" in ev for p in range(4)) and all(f"Timing{p}_status" in ev for p in range(4))
@@ -1966,12 +2327,12 @@ def _calibrate_one_period(period: str, ev: dict[str, np.ndarray]) -> tuple[str, 
             timing_pair_calib[pair_name] = _empty_timing_pair_entry()
             timing_pair_diag[pair_name] = {"n_used": 0, "iqr_sigma_ns": None, "reason": "missing_branches"}
 
-    # Train-split spatial flatness self-diagnostic (holdout flatness emitted separately when holdout > 0)
+    # Train-split spatial flatness self-diagnostic
     flatness_train = evaluate_spatial_flatness(
-        tcal_train[c0_rows],
-        trk_y[c0_rows],
+        tcal_c0,
+        trk_y[c0_rows].astype(np.float64),
         ch_above_mip[c0_rows],
-        ev["w0"][cat01_idx[c0_rows]],
+        w0_c0,
         active,
     )
 
@@ -2015,259 +2376,585 @@ def _calibrate_one_period_star(pair: tuple[str, dict[str, np.ndarray]]) -> tuple
     return _calibrate_one_period(pair[0], pair[1])
 
 
+def _uproot_zstd3_compression() -> Any:
+    zstd_cls = getattr(uproot, "ZSTD", None)
+    return zstd_cls(3) if zstd_cls is not None else None
+
+
+class _PeriodEventSpooler:
+    """
+    Streaming period-partitioned event spooler (7 period buckets backed by raw
+    binary files in $_CONDOR_SCRATCH_DIR / temp dir). Keeps ingestion RSS < 400 MB
+    across 16.77M Run-3 stratified calib_events while keeping small test datasets in RAM.
+    """
+
+    def __init__(self, flush_rows_per_period: int = 100_000, max_total_ram_rows: int = 250_000) -> None:
+        scratch_root = os.environ.get("_CONDOR_SCRATCH_DIR") or None
+        if scratch_root and not os.path.isdir(scratch_root):
+            scratch_root = None
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="t1_pass2_spool_", dir=scratch_root)
+        self._root = Path(self._tmpdir.name)
+        self._flush_rows = int(flush_rows_per_period)
+        self._max_total_ram_rows = int(max_total_ram_rows)
+
+        self.branch_names: list[str] = []
+        self.branch_specs: dict[str, tuple[np.dtype, tuple[int, ...]]] = {}
+        self.observed_runs: set[int] = set()
+        self.total_events: int = 0
+
+        self._ram_chunks: list[list[dict[str, np.ndarray]]] = [[] for _ in PERIOD_ORDER]
+        self._ram_rows: list[int] = [0 for _ in PERIOD_ORDER]
+        self._disk_rows: list[int] = [0 for _ in PERIOD_ORDER]
+        self._total_ram_rows: int = 0
+
+    def _bin_path(self, pid: int, branch: str) -> Path:
+        return self._root / f"p{pid}_{branch}.bin"
+
+    def _init_schema(self, chunk: dict[str, np.ndarray]) -> None:
+        self.branch_names = list(chunk.keys())
+        for k in self.branch_names:
+            arr = np.asarray(chunk[k])
+            self.branch_specs[k] = (arr.dtype, tuple(arr.shape[1:]))
+
+    def _flush_period(self, pid: int) -> None:
+        chunks = self._ram_chunks[pid]
+        if not chunks:
+            return
+        n_rows = self._ram_rows[pid]
+        for k in self.branch_names:
+            dt, _ = self.branch_specs[k]
+            path = self._bin_path(pid, k)
+            with open(path, "ab") as f:
+                for ch in chunks:
+                    arr = np.ascontiguousarray(ch[k], dtype=dt)
+                    f.write(arr.tobytes())
+        self._disk_rows[pid] += n_rows
+        self._total_ram_rows -= n_rows
+        self._ram_rows[pid] = 0
+        self._ram_chunks[pid].clear()
+
+    def _append_period(self, pid: int, sub: dict[str, np.ndarray]) -> None:
+        n_sub = int(len(sub["run"]))
+        if n_sub == 0:
+            return
+        self._ram_chunks[pid].append(sub)
+        self._ram_rows[pid] += n_sub
+        self._total_ram_rows += n_sub
+        if self._ram_rows[pid] >= self._flush_rows:
+            self._flush_period(pid)
+        elif self._total_ram_rows >= self._max_total_ram_rows:
+            # Flush the largest buffered period to keep RAM strictly bounded
+            largest_pid = max(range(len(PERIOD_ORDER)), key=lambda i: self._ram_rows[i])
+            if self._ram_rows[largest_pid] > 0:
+                self._flush_period(largest_pid)
+
+    def add_chunk(self, chunk: dict[str, np.ndarray]) -> None:
+        if not chunk or "run" not in chunk:
+            return
+        runs = chunk["run"]
+        n = int(len(runs))
+        if n == 0:
+            return
+        if not self.branch_names:
+            self._init_schema(chunk)
+        self.total_events += n
+        for r in np.unique(runs):
+            self.observed_runs.add(int(r))
+
+        pids = period_id_for_run_vec(runs)
+        first_pid = int(pids[0])
+        if bool(np.all(pids == first_pid)):
+            self._append_period(first_pid, {k: chunk[k] for k in self.branch_names})
+        else:
+            for pid_val in np.unique(pids):
+                pid = int(pid_val)
+                m = pids == pid_val
+                self._append_period(pid, {k: chunk[k][m] for k in self.branch_names})
+
+    def period_total_rows(self, pid: int) -> int:
+        return self._disk_rows[pid] + self._ram_rows[pid]
+
+    def pop_period(self, pid: int) -> dict[str, np.ndarray] | None:
+        n_tot = self.period_total_rows(pid)
+        if n_tot == 0:
+            return None
+        n_disk = self._disk_rows[pid]
+        ram_chunks = self._ram_chunks[pid]
+        per_ev: dict[str, np.ndarray] = {}
+
+        for k in self.branch_names:
+            dt, tail_shape = self.branch_specs[k]
+            parts: list[np.ndarray] = []
+            if n_disk > 0:
+                bpath = self._bin_path(pid, k)
+                arr_d = np.fromfile(bpath, dtype=dt).reshape((n_disk,) + tail_shape)
+                parts.append(arr_d)
+                try:
+                    bpath.unlink()
+                except OSError:
+                    pass
+            if ram_chunks:
+                for ch in ram_chunks:
+                    parts.append(np.asarray(ch[k], dtype=dt))
+            per_ev[k] = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+        self._total_ram_rows -= self._ram_rows[pid]
+        self._ram_rows[pid] = 0
+        self._disk_rows[pid] = 0
+        self._ram_chunks[pid].clear()
+        return per_ev
+
+    def close(self) -> None:
+        self._ram_chunks.clear()
+        self._tmpdir.cleanup()
+
+
+def _evaluate_period_holdout_diagnostics(
+    per: str,
+    per_ev: dict[str, np.ndarray],
+    is_hold_per: np.ndarray,
+    pout: dict[str, Any],
+) -> None:
+    """
+    Evaluate per-channel y-slope & peak-to-valley spatial flatness and fiducial
+    r < 95 mm t0_down check strictly on the unseen holdout split of one period.
+    """
+    mh = is_hold_per & (per_ev["is_cat0"] == 1)
+    if not np.any(mh):
+        return
+    active_p = active_channels_for_period(per)
+    t2_h = per_ev["t2"][mh].astype(np.float64)
+    q_h = per_ev["q_raw"][mh].astype(np.float64)
+    tx_h = per_ev["trk_x"][mh].astype(np.float64)
+    ty_h = per_ev["trk_y"][mh].astype(np.float64)
+    vm_h = per_ev["valid_mask"][mh]
+    w0_h = per_ev["w0"][mh].astype(np.float64)
+    n_h = len(w0_h)
+    tcal_h = np.full((n_h, len(CHANNELS)), np.nan, dtype=np.float64)
+    sig_h = np.full((n_h, len(CHANNELS)), 0.35, dtype=np.float64)
+    valid_mip_h = np.zeros((n_h, len(CHANNELS)), dtype=bool)
+    ch_map = pout["channels"]
+
+    for cname in active_p:
+        if cname not in ch_map:
+            continue
+        c_idx = CH_TO_IDX[cname]
+        cd = ch_map[cname]
+        p_idx = CHANNEL_PLANE_IDX[c_idx]
+        px, py = tx_h[:, p_idx], ty_h[:, p_idx]
+        pos_ok = np.isfinite(px) & np.isfinite(py) & (np.abs(px) < 150.0) & (np.abs(py) < 150.0)
+        if cname == "Timing01":
+            pos_ok &= py < 10.0
+        elif cname == "Timing23":
+            pos_ok &= py > -10.0
+        px_s = np.where(np.isfinite(px), px, GRID_MIN_MM)
+        py_s = np.where(np.isfinite(py), py, GRID_MIN_MM)
+        ix = np.clip(np.floor((px_s - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
+        iy = np.clip(np.floor((py_s - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
+        cells_h = ix * GRID_N + iy
+        tb_arr = np.asarray(cd["t_bar"], dtype=np.float64)
+        sg_arr = np.asarray(cd["sigma_2d"], dtype=np.float64)
+        tw_h = _eval_tw_vec(cd.get("time_walk_q", []), cd.get("time_walk_dt", []), q_h[:, c_idx])
+        tcal_h[:, c_idx] = t2_h[:, c_idx] - tb_arr[cells_h] - tw_h
+        sig_h[:, c_idx] = np.clip(sg_arr[cells_h], 0.08, 3.00)
+        valid_mip_h[:, c_idx] = (
+            ((vm_h & (1 << c_idx)) != 0)
+            & np.isfinite(tcal_h[:, c_idx])
+            & (q_h[:, c_idx] > MIP_THRESHOLDS[cname])
+            & pos_ok
+        )
+
+    pout["spatial_flatness_holdout"] = evaluate_spatial_flatness(
+        tcal_h, ty_h, valid_mip_h, w0_h, active_p
+    )
+    sw_h = np.zeros(n_h, dtype=np.float64)
+    swt_h = np.zeros(n_h, dtype=np.float64)
+    nd_h = np.zeros(n_h, dtype=np.uint8)
+    for j in range(2, len(CHANNELS)):
+        ok_j = valid_mip_h[:, j]
+        wj = np.where(ok_j, 1.0 / (sig_h[:, j] ** 2), 0.0)
+        sw_h += wj
+        swt_h += np.where(ok_j, wj * tcal_h[:, j], 0.0)
+        nd_h += (wj > 0.0).astype(np.uint8)
+    t0_h = np.where((nd_h >= 2) & (sw_h > 0.0), swt_h / np.maximum(sw_h, 1e-12), np.nan)
+    v2_ok_h = np.isfinite(tx_h[:, 2]) & np.isfinite(ty_h[:, 2]) & (np.abs(tx_h[:, 2]) < 150.0) & (np.abs(ty_h[:, 2]) < 150.0)
+    tr_ok_h = np.isfinite(tx_h[:, 3]) & np.isfinite(ty_h[:, 3]) & (np.abs(tx_h[:, 3]) < 150.0) & (np.abs(ty_h[:, 3]) < 150.0)
+    r_h = np.where(v2_ok_h, np.hypot(tx_h[:, 2], ty_h[:, 2]), np.where(tr_ok_h, np.hypot(tx_h[:, 3], ty_h[:, 3]), np.nan))
+    fid_h = np.isfinite(t0_h) & np.isfinite(r_h) & (r_h < 95.0)
+    if int(np.count_nonzero(fid_h)) >= 20:
+        mu_h0, sig_h0, _ = _weighted_core_gauss(t0_h[fid_h], w0_h[fid_h])
+        if math.isfinite(mu_h0) and math.isfinite(sig_h0):
+            pout["holdout_fiducial_mu_t0_down_ns"] = round(float(mu_h0), 5)
+            pout["holdout_fiducial_sigma_t0_down_ns"] = round(float(sig_h0), 5)
+
+
+def _sort_period_events_inplace(per_ev: dict[str, np.ndarray]) -> None:
+    """Canonical sort of one period's events by (run, eventID), one branch at a time."""
+    if len(per_ev["run"]) <= 1:
+        return
+    order = np.lexsort((per_ev["eventID"], per_ev["run"]))
+    for k in list(per_ev.keys()):
+        per_ev[k] = per_ev[k][order]
+
+
 def cmd_fit_pass2(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
+    input_dir = str(getattr(args, "input_dir", "") or "").strip()
+    input_merged = str(getattr(args, "input_merged", "") or "").strip()
+    if not input_dir and not input_merged:
+        raise ValueError("fit-pass2 requires either --input-dir or --input-merged")
+    if input_dir and input_merged:
+        raise ValueError("fit-pass2 accepts only one of --input-dir or --input-merged, not both")
+
+    merged_out_str = str(getattr(args, "merged_calib_events", "") or "").strip()
+    if input_merged and merged_out_str and os.path.abspath(merged_out_str) == os.path.abspath(input_merged):
+        raise ValueError("--merged-calib-events cannot point to the same path as --input-merged")
+
+    holdout_frac = float(getattr(args, "holdout_fraction", 0.0))
+    holdout_seed = int(getattr(args, "holdout_seed", 20261120))
+    also_holdout_frac = float(getattr(args, "also_fit_holdout", 0.0))
+    holdout_output = str(getattr(args, "holdout_output", "") or "").strip()
+    if not math.isfinite(also_holdout_frac) or also_holdout_frac < 0.0 or also_holdout_frac >= 1.0:
+        raise ValueError(f"--also-fit-holdout must be in [0, 1), got {also_holdout_frac}")
+    if also_holdout_frac > 0.0 and not holdout_output:
+        raise ValueError("--also-fit-holdout > 0 requires --holdout-output")
+    if holdout_output and also_holdout_frac <= 0.0:
+        raise ValueError("--holdout-output requires --also-fit-holdout > 0")
+    if holdout_output and os.path.abspath(holdout_output) == os.path.abspath(args.output):
+        raise ValueError("--holdout-output cannot point to the same path as --output")
+
+    native_info = get_native_calib_fit_info()
+    print(
+        f"[fit-pass2] Native fitter: loaded={native_info['loaded']} "
+        f"omp_max_threads={native_info['omp_max_threads']} path={native_info['path']}"
+    )
+
     with open(args.manifest) as f:
         manifest = json.load(f)
     expected_runs = {int(r) for r in manifest["runs"].keys()}
 
-    files = sorted(glob.glob(os.path.join(args.input_dir, "*.root")))
-    if not files:
-        raise RuntimeError(f"No Pass 2 shard files found in {args.input_dir}")
-    print(f"[fit-pass2] Reading {len(files)} Pass 2 shard files using {args.workers} workers...")
-
     merged_runs: dict[int, dict[str, Any]] = {}
     merged_h_unwrap: dict[int, dict[str, np.ndarray]] = defaultdict(dict)
-    event_chunks: list[dict[str, np.ndarray]] = []
+    merged_h_unwrap_by_per: dict[tuple[str, str], np.ndarray] = {}
     sum_keys = [
         "n_total", "n_grl_fail", "n_non_colliding", "n_blinded",
         "n_clean_1trk", "n_clean_2trk", "n_clean_3trk",
         "ch_n_unwrap_pass", "ch_n_unwrap_fail", "anchor_counts",
     ]
+    read_branches = None if merged_out_str else list(_CALIB_CORE_BRANCHES)
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
-        for res in ex.map(_read_pass2_file, files, chunksize=4):
-            for r, rs in res["runs"].items():
-                if r not in merged_runs:
-                    merged_runs[r] = rs
-                else:
-                    cur = merged_runs[r]
-                    for k in sum_keys:
-                        cur[k] = cur[k] + rs[k]
-            for r, rh in res["hists"].items():
-                dst = merged_h_unwrap[r]
-                for hname, arr in rh.items():
-                    if hname not in dst:
-                        dst[hname] = arr
+    spooler = _PeriodEventSpooler()
+    try:
+        if input_merged:
+            print(f"[fit-pass2] Streaming merged calib events from {input_merged}...")
+            with _open_uproot_retry(input_merged) as tf:
+                if "pass2_summary" in tf:
+                    p2s = tf["pass2_summary"].arrays(library="np")
+                    for idx in range(len(p2s["run"])):
+                        r = int(p2s["run"][idx])
+                        merged_runs[r] = {
+                            "run": r,
+                            "period": str(p2s["period"][idx]) if "period" in p2s else period_for_run(r),
+                            "n_total": int(p2s["n_total"][idx]),
+                            "n_grl_fail": int(p2s["n_grl_fail"][idx]),
+                            "n_non_colliding": int(p2s["n_non_colliding"][idx]),
+                            "n_blinded": int(p2s["n_blinded"][idx]),
+                            "n_clean_1trk": int(p2s["n_clean_1trk"][idx]),
+                            "n_clean_2trk": int(p2s["n_clean_2trk"][idx]),
+                            "n_clean_3trk": int(p2s["n_clean_3trk"][idx]),
+                            "ch_n_unwrap_pass": p2s["ch_n_unwrap_pass"][idx].astype(np.int64),
+                            "ch_n_unwrap_fail": p2s["ch_n_unwrap_fail"][idx].astype(np.int64),
+                            "anchor_counts": p2s["anchor_counts"][idx].astype(np.int64),
+                        }
+                if merged_out_str:
+                    for per in PERIOD_ORDER:
+                        for cname in CHANNELS:
+                            hk = f"h_r_unwrap_{per}_{cname}"
+                            if hk in tf:
+                                merged_h_unwrap_by_per[(per, cname)] = tf[hk].values(flow=False).astype(np.int64)
+                ce = tf["calib_events"]
+                avail = set(ce.keys())
+                expr = None if read_branches is None else [b for b in read_branches if b in avail]
+                for chunk in ce.iterate(expressions=expr, step_size="128 MB", library="np"):
+                    spooler.add_chunk(chunk)
+                    del chunk
+        else:
+            files = sorted(glob.glob(os.path.join(input_dir, "*.root")))
+            if not files:
+                raise RuntimeError(f"No Pass 2 shard files found in {input_dir}")
+            n_readers = max(1, min(int(args.workers), len(files)))
+            print(f"[fit-pass2] Streaming {len(files)} Pass 2 shard files using {n_readers} reader(s)...")
+
+            def _consume_shard(res: dict[str, Any]) -> None:
+                for r, rs in res["runs"].items():
+                    if r not in merged_runs:
+                        merged_runs[r] = rs
                     else:
-                        dst[hname] = dst[hname] + arr
-            if res["n_events"] > 0 and res["events"]:
-                event_chunks.append(res["events"])
+                        cur = merged_runs[r]
+                        for k in sum_keys:
+                            cur[k] = cur[k] + rs[k]
+                for r, rh in res["hists"].items():
+                    dst = merged_h_unwrap[r]
+                    for hname, arr in rh.items():
+                        if hname not in dst:
+                            dst[hname] = arr
+                        else:
+                            dst[hname] = dst[hname] + arr
+                if res["n_events"] > 0 and res["events"]:
+                    spooler.add_chunk(res["events"])
 
-    present_runs = set(merged_runs.keys())
-    missing_runs = sorted(expected_runs - present_runs)
-    print(f"[fit-pass2] Merged {len(present_runs)} runs (expected {len(expected_runs)}, missing={len(missing_runs)}).")
+            if n_readers == 1:
+                for fp in files:
+                    res = _read_pass2_file(fp, read_branches)
+                    _consume_shard(res)
+                    del res
+            else:
+                # Bounded-in-flight sliding window prevents buffering all 854 shards in RAM
+                max_in_flight = min(len(files), n_readers + 4)
+                file_iter = iter(files)
+                with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=n_readers,
+                    initializer=_worker_init_single_thread,
+                ) as ex:
+                    pending: set[concurrent.futures.Future[dict[str, Any]]] = set()
+                    for _ in range(max_in_flight):
+                        fp = next(file_iter, None)
+                        if fp is None:
+                            break
+                        pending.add(ex.submit(_read_pass2_file_task, (fp, read_branches)))
+                    while pending:
+                        done, pending = concurrent.futures.wait(
+                            pending, return_when=concurrent.futures.FIRST_COMPLETED
+                        )
+                        for fut in done:
+                            res = fut.result()
+                            _consume_shard(res)
+                            del res
+                            fp = next(file_iter, None)
+                            if fp is not None:
+                                pending.add(ex.submit(_read_pass2_file_task, (fp, read_branches)))
 
-    total_entries = sum(d["n_total"] for d in merged_runs.values())
-    total_blinded = sum(d["n_blinded"] for d in merged_runs.values())
-    total_1trk = sum(d["n_clean_1trk"] for d in merged_runs.values())
-    total_2trk = sum(d["n_clean_2trk"] for d in merged_runs.values())
-    total_3trk = sum(d["n_clean_3trk"] for d in merged_runs.values())
-    print(f"[fit-pass2] Entries={total_entries:,} Blinded={total_blinded:,} "
-          f"1-trk={total_1trk:,} 2-trk={total_2trk:,} 3-trk={total_3trk:,}")
+        n_tot_ev = spooler.total_events
+        if n_tot_ev == 0:
+            raise RuntimeError("No calib_events found in Pass 2 input")
 
-    # Concatenate all stratified calib_events
-    all_ev: dict[str, np.ndarray] = {}
-    branch_names = list(event_chunks[0].keys())
-    for k in branch_names:
-        all_ev[k] = np.concatenate([chunk[k] for chunk in event_chunks], axis=0)
-    # Canonical sort by (run, eventID)
-    order = np.lexsort((all_ev["eventID"], all_ev["run"]))
-    for k in branch_names:
-        all_ev[k] = all_ev[k][order]
-    n_tot_ev = len(all_ev["run"])
-    print(f"[fit-pass2] Total stratified calib_events={n_tot_ev:,}")
+        present_runs = set(merged_runs.keys()) if merged_runs else set(spooler.observed_runs)
+        missing_runs = sorted(expected_runs - present_runs)
+        print(f"[fit-pass2] Merged {len(present_runs)} runs (expected {len(expected_runs)}, missing={len(missing_runs)}).")
 
-    # Save compact merged calib_events + unwrap histograms for closure validation if requested
-    if args.merged_calib_events:
-        mpath = Path(args.merged_calib_events)
-        mpath.parent.mkdir(parents=True, exist_ok=True)
-        with uproot.recreate(str(mpath)) as outf:
-            # Write compressed merged calib_events TTree cleanly
-            outf["calib_events"] = {k: all_ev[k] for k in branch_names}
-            # Write pass2_summary aggregated by period & channel
-            per_list = []
-            for r in sorted(merged_runs.keys()):
-                per_list.append(period_for_run(r))
-            outf["pass2_summary"] = {
-                "run": np.array(sorted(merged_runs.keys()), dtype=np.int32),
-                "n_total": np.array([merged_runs[r]["n_total"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "n_grl_fail": np.array([merged_runs[r]["n_grl_fail"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "n_non_colliding": np.array([merged_runs[r]["n_non_colliding"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "n_blinded": np.array([merged_runs[r]["n_blinded"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "n_clean_1trk": np.array([merged_runs[r]["n_clean_1trk"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "n_clean_2trk": np.array([merged_runs[r]["n_clean_2trk"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "n_clean_3trk": np.array([merged_runs[r]["n_clean_3trk"] for r in sorted(merged_runs.keys())], dtype=np.uint64),
-                "ch_n_unwrap_pass": np.stack([merged_runs[r]["ch_n_unwrap_pass"] for r in sorted(merged_runs.keys())]),
-                "ch_n_unwrap_fail": np.stack([merged_runs[r]["ch_n_unwrap_fail"] for r in sorted(merged_runs.keys())]),
-                "anchor_counts": np.stack([merged_runs[r]["anchor_counts"] for r in sorted(merged_runs.keys())]),
-            }
-            # Aggregate r_unwrap histograms per period & channel
-            r_edges = np.linspace(0.0, HALF_CLOCK_PERIOD_NS, 126)
+        total_entries = sum(d["n_total"] for d in merged_runs.values()) if merged_runs else n_tot_ev
+        total_blinded = sum(d["n_blinded"] for d in merged_runs.values()) if merged_runs else 0
+        total_1trk = sum(d["n_clean_1trk"] for d in merged_runs.values()) if merged_runs else 0
+        total_2trk = sum(d["n_clean_2trk"] for d in merged_runs.values()) if merged_runs else 0
+        total_3trk = sum(d["n_clean_3trk"] for d in merged_runs.values()) if merged_runs else 0
+        print(
+            f"[fit-pass2] Entries={total_entries:,} Blinded={total_blinded:,} "
+            f"1-trk={total_1trk:,} 2-trk={total_2trk:,} 3-trk={total_3trk:,} "
+            f"stratified={n_tot_ev:,} ingest_wall={time.perf_counter() - t0:.2f}s"
+        )
+
+        # Write unwrap audit TSV (from merged_runs summaries)
+        if args.unwrap_tsv and merged_runs:
+            utsv = Path(args.unwrap_tsv)
+            utsv.parent.mkdir(parents=True, exist_ok=True)
+            urows = []
             for per in PERIOD_ORDER:
+                per_runs = [r for r in merged_runs if period_for_run(r) == per]
+                if not per_runs:
+                    continue
+                p_pass = np.sum([merged_runs[r]["ch_n_unwrap_pass"] for r in per_runs], axis=0)
+                p_fail = np.sum([merged_runs[r]["ch_n_unwrap_fail"] for r in per_runs], axis=0)
                 for c_idx, cname in enumerate(CHANNELS):
-                    acc = np.zeros(125, dtype=np.int64)
-                    hname = f"h_r_unwrap_{cname}"
-                    for r, rh in merged_h_unwrap.items():
-                        if period_for_run(r) == per and hname in rh:
-                            acc += rh[hname]
-                    if np.sum(acc) > 0:
-                        outf[f"h_r_unwrap_{per}_{cname}"] = (acc, r_edges)
-        print(f"[fit-pass2] Wrote compact merged validation file {mpath} ({mpath.stat().st_size / 1e6:.1f} MB)")
+                    tot_u = int(p_pass[c_idx] + p_fail[c_idx])
+                    if tot_u == 0:
+                        continue
+                    urows.append({
+                        "period": per,
+                        "channel": cname,
+                        "n_pass": int(p_pass[c_idx]),
+                        "n_fail": int(p_fail[c_idx]),
+                        "n_total": tot_u,
+                        "fail_rate_pct": f"{100.0 * p_fail[c_idx] / tot_u:.5f}",
+                    })
+            if urows:
+                with open(utsv, "w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=list(urows[0].keys()), delimiter="\t")
+                    writer.writeheader()
+                    writer.writerows(urows)
+                print(f"[fit-pass2] Wrote {utsv}")
 
-    # Write unwrap audit TSV
-    if args.unwrap_tsv:
-        utsv = Path(args.unwrap_tsv)
-        utsv.parent.mkdir(parents=True, exist_ok=True)
-        urows = []
-        for per in PERIOD_ORDER:
-            per_runs = [r for r in merged_runs if period_for_run(r) == per]
-            if not per_runs:
-                continue
-            p_pass = np.sum([merged_runs[r]["ch_n_unwrap_pass"] for r in per_runs], axis=0)
-            p_fail = np.sum([merged_runs[r]["ch_n_unwrap_fail"] for r in per_runs], axis=0)
-            for c_idx, cname in enumerate(CHANNELS):
-                tot_u = int(p_pass[c_idx] + p_fail[c_idx])
-                if tot_u == 0:
-                    continue
-                urows.append({
-                    "period": per,
-                    "channel": cname,
-                    "n_pass": int(p_pass[c_idx]),
-                    "n_fail": int(p_fail[c_idx]),
-                    "n_total": tot_u,
-                    "fail_rate_pct": f"{100.0 * p_fail[c_idx] / tot_u:.5f}",
-                })
-        if urows:
-            with open(utsv, "w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(urows[0].keys()), delimiter="\t")
-                writer.writeheader()
-                writer.writerows(urows)
-            print(f"[fit-pass2] Wrote {utsv}")
-
-    # Partition events by period (unified 2023/2024 boundary at 14000) and optional run-level holdout split
-    run_vec = all_ev["run"]
-    ev_periods = np.empty(n_tot_ev, dtype=object)
-    ev_periods[:] = "2026"
-    ev_periods[run_vec < 21500] = "2025"
-    ev_periods[run_vec < 18500] = "2024_postCaloNu"
-    ev_periods[run_vec <= 16924] = "2024_CaloNu"
-    ev_periods[run_vec < 15821] = "2024_preCaloNu"
-    ev_periods[run_vec < 14000] = "2023"
-    ev_periods[run_vec < 10000] = "2022"
-
-    holdout_split = split_runs_train_holdout(
-        run_vec,
-        holdout_fraction=float(getattr(args, "holdout_fraction", 0.0)),
-        seed=int(getattr(args, "holdout_seed", 20261120)),
-    )
-    train_run_set = {r for pinfo in holdout_split.values() for r in pinfo["train_runs"]}
-    is_train_ev = np.isin(run_vec, list(train_run_set))
-
-    period_tasks = []
-    for per in PERIOD_ORDER:
-        m = (ev_periods == per) & is_train_ev
-        if not np.any(m):
-            continue
-        sub_ev = {k: all_ev[k][m] for k in branch_names}
-        period_tasks.append((per, sub_ev))
-
-    periods_out: dict[str, Any] = {}
-    with concurrent.futures.ProcessPoolExecutor(max_workers=min(args.workers, max(1, len(period_tasks)))) as ex:
-        for per, pout in ex.map(_calibrate_one_period_star, period_tasks):
-            periods_out[per] = pout
-
-    # Evaluate per-channel y-slope & peak-to-valley spatial flatness strictly on the
-    # unseen holdout split (zero data leakage into calibration!) when holdout_fraction > 0.
-    is_hold_ev = ~is_train_ev
-    if np.any(is_hold_ev):
-        for per, pout in periods_out.items():
-            mh = (ev_periods == per) & is_hold_ev & (all_ev["is_cat0"] == 1)
-            if not np.any(mh):
-                continue
-            active_p = active_channels_for_period(per)
-            t2_h = all_ev["t2"][mh].astype(np.float64)
-            q_h = all_ev["q_raw"][mh].astype(np.float64)
-            tx_h = all_ev["trk_x"][mh].astype(np.float64)
-            ty_h = all_ev["trk_y"][mh].astype(np.float64)
-            vm_h = all_ev["valid_mask"][mh]
-            w0_h = all_ev["w0"][mh].astype(np.float64)
-            n_h = len(w0_h)
-            tcal_h = np.full((n_h, len(CHANNELS)), np.nan, dtype=np.float64)
-            sig_h = np.full((n_h, len(CHANNELS)), 0.35, dtype=np.float64)
-            valid_mip_h = np.zeros((n_h, len(CHANNELS)), dtype=bool)
-            ch_map = pout["channels"]
-            for cname in active_p:
-                if cname not in ch_map:
-                    continue
-                c_idx = CH_TO_IDX[cname]
-                cd = ch_map[cname]
-                p_idx = CHANNEL_PLANE_IDX[c_idx]
-                px, py = tx_h[:, p_idx], ty_h[:, p_idx]
-                pos_ok = np.isfinite(px) & np.isfinite(py) & (np.abs(px) < 150.0) & (np.abs(py) < 150.0)
-                if cname == "Timing01":
-                    pos_ok &= py < 10.0
-                elif cname == "Timing23":
-                    pos_ok &= py > -10.0
-                px_s = np.where(np.isfinite(px), px, GRID_MIN_MM)
-                py_s = np.where(np.isfinite(py), py, GRID_MIN_MM)
-                ix = np.clip(np.floor((px_s - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
-                iy = np.clip(np.floor((py_s - GRID_MIN_MM) / GRID_STEP_MM).astype(np.int32), 0, GRID_N - 1)
-                cells_h = ix * GRID_N + iy
-                tb_arr = np.asarray(cd["t_bar"], dtype=np.float64)
-                sg_arr = np.asarray(cd["sigma_2d"], dtype=np.float64)
-                tw_h = _eval_tw_vec(cd.get("time_walk_q", []), cd.get("time_walk_dt", []), q_h[:, c_idx])
-                tcal_h[:, c_idx] = t2_h[:, c_idx] - tb_arr[cells_h] - tw_h
-                sig_h[:, c_idx] = np.clip(sg_arr[cells_h], 0.08, 3.00)
-                valid_mip_h[:, c_idx] = (
-                    ((vm_h & (1 << c_idx)) != 0)
-                    & np.isfinite(tcal_h[:, c_idx])
-                    & (q_h[:, c_idx] > MIP_THRESHOLDS[cname])
-                    & pos_ok
-                )
-            pout["spatial_flatness_holdout"] = evaluate_spatial_flatness(
-                tcal_h, ty_h, valid_mip_h, w0_h, active_p
+        # Deterministic run-level splits computed from the exact observed event runs
+        obs_runs_sorted = sorted(spooler.observed_runs)
+        holdout_split = split_runs_train_holdout(
+            obs_runs_sorted,
+            holdout_fraction=holdout_frac,
+            seed=holdout_seed,
+        )
+        also_split = (
+            split_runs_train_holdout(
+                obs_runs_sorted,
+                holdout_fraction=also_holdout_frac,
+                seed=holdout_seed,
             )
-            # Fiducial r < 95 mm holdout t0_down check
-            wd_h = np.zeros((n_h, len(CHANNELS)), dtype=np.float64)
-            for j in range(2, len(CHANNELS)):
-                ok_j = valid_mip_h[:, j]
-                wd_h[:, j] = np.where(ok_j, 1.0 / (sig_h[:, j] ** 2), 0.0)
-            sw_h = np.sum(wd_h, axis=1)
-            swt_h = np.sum(wd_h * np.where(wd_h > 0.0, tcal_h, 0.0), axis=1)
-            nd_h = np.sum(wd_h > 0.0, axis=1)
-            t0_h = np.where((nd_h >= 2) & (sw_h > 0.0), swt_h / np.maximum(sw_h, 1e-12), np.nan)
-            v2_ok_h = np.isfinite(tx_h[:, 2]) & np.isfinite(ty_h[:, 2]) & (np.abs(tx_h[:, 2]) < 150.0) & (np.abs(ty_h[:, 2]) < 150.0)
-            tr_ok_h = np.isfinite(tx_h[:, 3]) & np.isfinite(ty_h[:, 3]) & (np.abs(tx_h[:, 3]) < 150.0) & (np.abs(ty_h[:, 3]) < 150.0)
-            r_h = np.where(v2_ok_h, np.hypot(tx_h[:, 2], ty_h[:, 2]), np.where(tr_ok_h, np.hypot(tx_h[:, 3], ty_h[:, 3]), np.nan))
-            fid_h = np.isfinite(t0_h) & np.isfinite(r_h) & (r_h < 95.0)
-            if int(np.count_nonzero(fid_h)) >= 20:
-                mu_h0, sig_h0, _ = _weighted_core_gauss(t0_h[fid_h], w0_h[fid_h])
-                if math.isfinite(mu_h0) and math.isfinite(sig_h0):
-                    pout["holdout_fiducial_mu_t0_down_ns"] = round(float(mu_h0), 5)
-                    pout["holdout_fiducial_sigma_t0_down_ns"] = round(float(sig_h0), 5)
+            if also_holdout_frac > 0.0
+            else None
+        )
 
-    out_json = {
-        "schema_version": 1,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "grid_n": GRID_N,
-        "grid_min_mm": GRID_MIN_MM,
-        "grid_max_mm": GRID_MAX_MM,
-        "n_calib_events": int(np.count_nonzero(is_train_ev)),
-        "n_total_stratified_events": n_tot_ev,
-        "n_total_entries": int(total_entries),
-        "n_blinded_entries": int(total_blinded),
-        "holdout_fraction": float(getattr(args, "holdout_fraction", 0.0)),
-        "holdout_seed": int(getattr(args, "holdout_seed", 20261120)),
-        "holdout_split": holdout_split,
-        "periods": {p: periods_out[p] for p in PERIOD_ORDER if p in periods_out},
-    }
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as f:
-        json.dump(out_json, f, separators=(",", ":"), allow_nan=False)
-    size_kb = out_path.stat().st_size / 1024.0
-    print(f"[fit-pass2] Wrote {out_path} ({size_kb:.1f} KB) in {time.perf_counter() - t0:.2f}s")
+        # Open kZSTD-3 merged ROOT writer if requested (streamed period-by-period!)
+        merged_outf = None
+        merged_tree_created = False
+        mpath: Path | None = None
+        if merged_out_str:
+            mpath = Path(merged_out_str)
+            mpath.parent.mkdir(parents=True, exist_ok=True)
+            comp = _uproot_zstd3_compression()
+            merged_outf = (
+                uproot.recreate(str(mpath), compression=comp)
+                if comp is not None
+                else uproot.recreate(str(mpath))
+            )
+
+        periods_out: dict[str, Any] = {}
+        also_periods_out: dict[str, Any] = {}
+        n_calib_primary = 0
+        n_calib_also = 0
+        calib_keys_set = set(_CALIB_CORE_BRANCHES)
+
+        try:
+            # Process strictly ONE period at a time in the main process (NO fork/pickle IPC!)
+            for pid, per in enumerate(PERIOD_ORDER):
+                per_ev = spooler.pop_period(pid)
+                if per_ev is None or len(per_ev["run"]) == 0:
+                    continue
+
+                _sort_period_events_inplace(per_ev)
+
+                # Stream sorted period events into kZSTD-3 merged calib_events TTree in 250k-row baskets
+                if merged_outf is not None:
+                    n_per_rows = int(len(per_ev["run"]))
+                    basket_rows = 250_000
+                    for s0 in range(0, n_per_rows, basket_rows):
+                        s1 = min(n_per_rows, s0 + basket_rows)
+                        chunk_out = {k: per_ev[k][s0:s1] for k in spooler.branch_names}
+                        if not merged_tree_created:
+                            merged_outf["calib_events"] = chunk_out
+                            merged_tree_created = True
+                        else:
+                            merged_outf["calib_events"].extend(chunk_out)
+
+                # Drop non-calibration branches immediately before fitting to keep peak RSS lean
+                for k in list(per_ev.keys()):
+                    if k not in calib_keys_set:
+                        del per_ev[k]
+
+                per_runs = per_ev["run"]
+                # 1) Primary fit (full 100% if holdout_frac == 0, else train split)
+                tr_runs_p = holdout_split.get(per, {}).get("train_runs", [])
+                if holdout_frac <= 0.0:
+                    n_calib_primary += len(per_runs)
+                    _, pout = _calibrate_one_period(per, per_ev)
+                    periods_out[per] = pout
+                else:
+                    is_tr_p = np.isin(per_runs, tr_runs_p)
+                    n_tr_p = int(np.count_nonzero(is_tr_p))
+                    if n_tr_p > 0:
+                        n_calib_primary += n_tr_p
+                        sub_tr = {k: v[is_tr_p] for k, v in per_ev.items()}
+                        _, pout = _calibrate_one_period(per, sub_tr)
+                        del sub_tr
+                        is_ho_p = ~is_tr_p
+                        if np.any(is_ho_p):
+                            _evaluate_period_holdout_diagnostics(per, per_ev, is_ho_p, pout)
+                        periods_out[per] = pout
+
+                # 2) Optional simultaneous holdout fit from the EXACT same single ingestion
+                if also_split is not None:
+                    tr_runs_a = also_split.get(per, {}).get("train_runs", [])
+                    is_tr_a = np.isin(per_runs, tr_runs_a)
+                    n_tr_a = int(np.count_nonzero(is_tr_a))
+                    if n_tr_a > 0:
+                        n_calib_also += n_tr_a
+                        sub_tr_a = {k: v[is_tr_a] for k, v in per_ev.items()}
+                        _, pout_a = _calibrate_one_period(per, sub_tr_a)
+                        del sub_tr_a
+                        is_ho_a = ~is_tr_a
+                        if np.any(is_ho_a):
+                            _evaluate_period_holdout_diagnostics(per, per_ev, is_ho_a, pout_a)
+                        also_periods_out[per] = pout_a
+
+                del per_ev
+                gc.collect()
+
+            # Write pass2_summary and aggregated r_unwrap histograms to merged ROOT file
+            if merged_outf is not None:
+                if merged_runs:
+                    sorted_r = sorted(merged_runs.keys())
+                    merged_outf["pass2_summary"] = {
+                        "run": np.array(sorted_r, dtype=np.int32),
+                        "n_total": np.array([merged_runs[r]["n_total"] for r in sorted_r], dtype=np.uint64),
+                        "n_grl_fail": np.array([merged_runs[r]["n_grl_fail"] for r in sorted_r], dtype=np.uint64),
+                        "n_non_colliding": np.array([merged_runs[r]["n_non_colliding"] for r in sorted_r], dtype=np.uint64),
+                        "n_blinded": np.array([merged_runs[r]["n_blinded"] for r in sorted_r], dtype=np.uint64),
+                        "n_clean_1trk": np.array([merged_runs[r]["n_clean_1trk"] for r in sorted_r], dtype=np.uint64),
+                        "n_clean_2trk": np.array([merged_runs[r]["n_clean_2trk"] for r in sorted_r], dtype=np.uint64),
+                        "n_clean_3trk": np.array([merged_runs[r]["n_clean_3trk"] for r in sorted_r], dtype=np.uint64),
+                        "ch_n_unwrap_pass": np.stack([merged_runs[r]["ch_n_unwrap_pass"] for r in sorted_r]),
+                        "ch_n_unwrap_fail": np.stack([merged_runs[r]["ch_n_unwrap_fail"] for r in sorted_r]),
+                        "anchor_counts": np.stack([merged_runs[r]["anchor_counts"] for r in sorted_r]),
+                    }
+                r_edges = np.linspace(0.0, HALF_CLOCK_PERIOD_NS, 126)
+                for per in PERIOD_ORDER:
+                    for cname in CHANNELS:
+                        if (per, cname) in merged_h_unwrap_by_per:
+                            acc = merged_h_unwrap_by_per[(per, cname)]
+                        else:
+                            acc = np.zeros(125, dtype=np.int64)
+                            hname = f"h_r_unwrap_{cname}"
+                            for r, rh in merged_h_unwrap.items():
+                                if period_for_run(r) == per and hname in rh:
+                                    acc += rh[hname]
+                        if np.sum(acc) > 0:
+                            merged_outf[f"h_r_unwrap_{per}_{cname}"] = (acc, r_edges)
+        finally:
+            if merged_outf is not None:
+                merged_outf.close()
+                if mpath is not None and mpath.exists():
+                    print(f"[fit-pass2] Wrote compact kZSTD-3 merged validation file {mpath} ({mpath.stat().st_size / 1e6:.1f} MB)")
+    finally:
+        spooler.close()
+
+    def _write_tof_json(
+        path_str: str,
+        n_calib: int,
+        h_frac: float,
+        h_split: dict[str, dict[str, list[int]]],
+        p_out: dict[str, Any],
+    ) -> None:
+        payload = {
+            "schema_version": 1,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "grid_n": GRID_N,
+            "grid_min_mm": GRID_MIN_MM,
+            "grid_max_mm": GRID_MAX_MM,
+            "n_calib_events": int(n_calib),
+            "n_total_stratified_events": int(n_tot_ev),
+            "n_total_entries": int(total_entries),
+            "n_blinded_entries": int(total_blinded),
+            "holdout_fraction": float(h_frac),
+            "holdout_seed": int(holdout_seed),
+            "holdout_split": h_split,
+            "periods": {p: p_out[p] for p in PERIOD_ORDER if p in p_out},
+        }
+        out_path = Path(path_str)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w") as f:
+            json.dump(payload, f, separators=(",", ":"), allow_nan=False)
+        size_kb = out_path.stat().st_size / 1024.0
+        print(f"[fit-pass2] Wrote {out_path} ({size_kb:.1f} KB, holdout={h_frac:g}) in {time.perf_counter() - t0:.2f}s")
+
+    _write_tof_json(args.output, n_calib_primary, holdout_frac, holdout_split, periods_out)
+    if also_split is not None:
+        _write_tof_json(holdout_output, n_calib_also, also_holdout_frac, also_split, also_periods_out)
 
 
 def main() -> None:
@@ -2282,7 +2969,8 @@ def main() -> None:
     p1.add_argument("--workers", type=int, default=28)
 
     p2 = sub.add_parser("fit-pass2", help="Run 5-iteration weighted LOSO calibration for Pass 2")
-    p2.add_argument("--input-dir", required=True)
+    p2.add_argument("--input-dir", default="", help="Directory containing Pass 2 per-shard ROOT files")
+    p2.add_argument("--input-merged", default="", help="Pre-merged calib_events ROOT file (e.g. pass2_merged_calib_events.root or Vault V2)")
     p2.add_argument("--manifest", default="AnalysisZipFramework/config/timing_calib/run3_timing_manifest.json")
     p2.add_argument("--ref-offsets", default="AnalysisZipFramework/config/timing_calib/ref_offsets_run3.json")
     p2.add_argument("--output", default="AnalysisZipFramework/config/timing_calib/tof_maps_run3.json")
@@ -2291,6 +2979,10 @@ def main() -> None:
     p2.add_argument("--holdout-fraction", type=float, default=0.0,
                     help="Fraction of runs per period held out from Pass 2 calibration for independent closure (e.g. 0.25)")
     p2.add_argument("--holdout-seed", type=int, default=20261120)
+    p2.add_argument("--also-fit-holdout", type=float, default=0.0,
+                    help="Simultaneously fit a run-level holdout split (e.g. 0.25) in the same single ingestion pass")
+    p2.add_argument("--holdout-output", default="",
+                    help="Output JSON path for the simultaneous holdout fit when --also-fit-holdout > 0")
     p2.add_argument("--workers", type=int, default=28)
 
     args = parser.parse_args()

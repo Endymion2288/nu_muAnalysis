@@ -51,6 +51,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+try:
+    import timing_bkg_likelihood_fast as tbl_fast  # type: ignore
+except ImportError:
+    tbl_fast = None
+
 _WORKTREE_ROOT = SCRIPT_DIR.parent.parent
 _DEFAULT_EOS_REPO = Path("/eos/home-x/xcheng/FASER/nu_muAnalysis")
 REPO_DIR = _WORKTREE_ROOT if (_WORKTREE_ROOT / "AnalysisZipFramework/config").exists() else _DEFAULT_EOS_REPO
@@ -90,6 +95,55 @@ def _t5_eval_s3_thr_worker(item: dict[str, Any]) -> dict[str, Any]:
 
 def _t5_eval_candidate_worker(wp: dict[str, Any]) -> dict[str, Any]:
     return _T5_FORK_CTX["eval_one_candidate"](wp)
+
+
+def _t5_prepare_candidate_worker(wp: dict[str, Any]) -> tuple[dict[str, float], dict[str, Any], dict[str, float]]:
+    return _T5_FORK_CTX["prepare_one_candidate"](wp)
+
+
+def _t5_eval_wp_scipy_worker(kw: dict[str, Any]) -> dict[str, Any]:
+    return evaluate_wp_from_counts(**kw)
+
+
+def evaluate_wp_batch_fast_dispatch(
+    kwargs_list: list[dict[str, Any]],
+    *,
+    likelihood_backend: str = "auto",
+    likelihood_device: str = "cpu",
+    run_zero_genie: bool = True,
+    gpu_mod: Any = None,
+    gpu_device: str = "auto",
+    gpu_batch_size: int = 64,
+) -> tuple[list[dict[str, Any]], str]:
+    """Dispatch a batch of `evaluate_wp_from_counts` kwargs to fast native/CuPy/GPU/SciPy backend."""
+    if not kwargs_list:
+        return [], str(likelihood_backend)
+    b_req = str(likelihood_backend).strip().lower()
+    if b_req != "scipy" and tbl_fast is not None:
+        eff_dev = "auto" if b_req == "cupy" else str(likelihood_device)
+        resolved = tbl_fast.resolve_fast_backend(b_req, eff_dev)
+        if resolved != "scipy":
+            res = tbl_fast.evaluate_wp_batch_from_counts_fast(
+                kwargs_list,
+                run_zero_genie=run_zero_genie,
+                backend=resolved,
+                device=eff_dev,
+            )
+            return res, resolved
+    if gpu_mod is not None and b_req != "scipy":
+        res = gpu_mod.evaluate_wp_batch_from_counts(
+            kwargs_list,
+            device=gpu_device,
+            batch_size=gpu_batch_size,
+            run_zero_genie=run_zero_genie,
+        )
+        return res, "gpu_torch"
+    out_sc = []
+    for kw in kwargs_list:
+        kw_use = dict(kw)
+        kw_use["run_zero_genie"] = run_zero_genie
+        out_sc.append(evaluate_wp_from_counts(**kw_use))
+    return out_sc, "scipy"
 
 PERIODS = ["2022", "2023", "2024_preCaloNu", "2024_CaloNu", "2024_postCaloNu", "2025", "2026"]
 DEAD_VETONU_RUNS = {20667, 20668, 20675, 20677}
@@ -1658,6 +1712,7 @@ class BackgroundEngine:
         wp: dict[str, Any],
         strict_edges: bool = True,
         run_zero_genie: bool = True,
+        gm_precomputed: dict[str, np.ndarray] | None = None,
     ) -> tuple[dict[str, Any], dict[str, float]]:
         """Extract exact `evaluate_wp_from_counts` kwargs and summary count metadata for `wp`."""
         if wp["strategy"] == "S0":
@@ -1748,7 +1803,7 @@ class BackgroundEngine:
 
         # 2. Mutually exclusive event-level evaluation on Data & GENIE CR-Geom, CR-EdgeVN, NonColl
         dm = eval_wp_mask(self.data_ev, wp)
-        gm = eval_wp_mask(self.genie_ev, wp)
+        gm = gm_precomputed if gm_precomputed is not None else eval_wp_mask(self.genie_ev, wp)
 
         m_d_2h = self.m_d_geom & dm["z2"]
         m_d_1h0 = self.m_d_geom & dm["z10"]
@@ -1877,10 +1932,50 @@ class BackgroundEngine:
         res["n_nc_b1_zb"] = float(meta["n_nc_b1_zb"])
         return res
 
-    def evaluate(self, wp: dict[str, Any], strict_edges: bool = True, run_zero_genie: bool = True) -> dict[str, Any]:
+    def evaluate(
+        self,
+        wp: dict[str, Any],
+        strict_edges: bool = True,
+        run_zero_genie: bool = True,
+        likelihood_backend: str = "auto",
+        likelihood_device: str = "cpu",
+    ) -> dict[str, Any]:
         kw, meta = self.build_wp_counts_kwargs(wp, strict_edges=strict_edges, run_zero_genie=run_zero_genie)
-        res = evaluate_wp_from_counts(**kw)
-        return self.finalize_eval_result(res, meta)
+        res_list, _ = evaluate_wp_batch_fast_dispatch(
+            [kw],
+            likelihood_backend=likelihood_backend,
+            likelihood_device=likelihood_device,
+            run_zero_genie=run_zero_genie,
+        )
+        return self.finalize_eval_result(res_list[0], meta)
+
+    def evaluate_batch(
+        self,
+        wps: list[dict[str, Any]],
+        *,
+        strict_edges: bool = True,
+        run_zero_genie: bool = True,
+        likelihood_backend: str = "auto",
+        likelihood_device: str = "cpu",
+        gpu_mod: Any = None,
+        gpu_device: str = "auto",
+        gpu_batch_size: int = 64,
+    ) -> tuple[list[dict[str, Any]], str]:
+        kw_meta_list = [
+            self.build_wp_counts_kwargs(wp, strict_edges=strict_edges, run_zero_genie=run_zero_genie)
+            for wp in wps
+        ]
+        raw_res, used_backend = evaluate_wp_batch_fast_dispatch(
+            [km[0] for km in kw_meta_list],
+            likelihood_backend=likelihood_backend,
+            likelihood_device=likelihood_device,
+            run_zero_genie=run_zero_genie,
+            gpu_mod=gpu_mod,
+            gpu_device=gpu_device,
+            gpu_batch_size=gpu_batch_size,
+        )
+        out = [self.finalize_eval_result(res, meta) for res, (_, meta) in zip(raw_res, kw_meta_list)]
+        return out, used_backend
 
 
 # ---------------------------------------------------------------------------
@@ -2356,6 +2451,115 @@ def save_f7_models_manifest(
     return manifest
 
 
+def load_frozen_wps_from_json(path: str | Path) -> dict[str, Any]:
+    """Load frozen working points (S0, WP_Primary, WP_Strict, WP_S2, optional S3) from a t5_summary.json."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Missing --frozen-wps-json file: {p}")
+    data = json.loads(p.read_text())
+    if not isinstance(data, dict) or "frozen_wps" not in data or not isinstance(data["frozen_wps"], dict):
+        raise ValueError(f"Invalid --frozen-wps-json schema in {p}: missing dict key 'frozen_wps'")
+    fwps = data["frozen_wps"]
+
+    def _require_finite_keys(lbl_name: str, wp_obj: dict[str, Any], keys: tuple[str, ...]) -> None:
+        for k in keys:
+            if k not in wp_obj:
+                raise ValueError(f"Invalid --frozen-wps-json in {p}: WP '{lbl_name}' missing required key '{k}'")
+            try:
+                v = float(wp_obj[k])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid --frozen-wps-json in {p}: WP '{lbl_name}' key '{k}' is not numeric") from exc
+            if not math.isfinite(v):
+                raise ValueError(f"Invalid --frozen-wps-json in {p}: WP '{lbl_name}' key '{k}' is non-finite ({v})")
+
+    required_labels = ("S0", "WP_Primary", "WP_Strict", "WP_S2")
+    for lbl in required_labels:
+        wp = fwps.get(lbl)
+        if not isinstance(wp, dict) or "name" not in wp or "strategy" not in wp:
+            raise ValueError(f"Invalid --frozen-wps-json in {p}: missing valid WP entry '{lbl}'")
+        strat = str(wp["strategy"])
+        if strat not in {"S0", "S1", "S2"}:
+            raise ValueError(f"Invalid --frozen-wps-json in {p}: WP '{lbl}' has unsupported strategy '{strat}'")
+        if lbl == "S0" and strat != "S0":
+            raise ValueError(f"Invalid --frozen-wps-json in {p}: 'S0' entry must have strategy 'S0', got '{strat}'")
+        if strat == "S1":
+            _require_finite_keys(lbl, wp, ("t2", "t1"))
+        elif strat == "S2":
+            _require_finite_keys(lbl, wp, ("dchi2", "z2", "z1"))
+    return {
+        "frozen_wps": {k: dict(v) for k, v in fwps.items() if isinstance(v, dict)},
+        "s1_frontier_meets_budget": bool(data.get("s1_frontier_meets_budget", False)),
+        "s1_frontier_bottleneck": str(data.get("s1_frontier_bottleneck", "unknown")),
+        "s3_benchmark": dict(data.get("s3_benchmark", {})) if isinstance(data.get("s3_benchmark"), dict) else {},
+    }
+
+
+def load_f7_models_from_dir(
+    load_dir: str | Path,
+    expected_features_62: list[str],
+    expected_features_58: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Load pre-trained 12 F7 XGBoost (.ubj) models and calibration offsets from a previous T5 run."""
+    base = Path(load_dir).expanduser()
+    if (base / "f7_models_manifest.json").is_file():
+        manifest_path = base / "f7_models_manifest.json"
+        models_dir = base / "f7_models"
+    elif base.name == "f7_models" and (base.parent / "f7_models_manifest.json").is_file():
+        manifest_path = base.parent / "f7_models_manifest.json"
+        models_dir = base
+    else:
+        raise FileNotFoundError(f"Could not find f7_models_manifest.json in {base} (or parent of f7_models/)")
+
+    manifest = json.loads(manifest_path.read_text())
+    models_meta = manifest.get("models", {})
+    expected_specs = [
+        ("M1_F7_62_trainS0", expected_features_62),
+        ("M2_F7_58_noVN_trainS0", expected_features_58),
+        ("M3_F7_58_noVN_trainS1", expected_features_58),
+        ("M4_F7_62_trainS1", expected_features_62),
+    ]
+    loaded: dict[str, dict[str, Any]] = {}
+    for mname, exp_feats in expected_specs:
+        if mname not in models_meta:
+            raise ValueError(f"Missing F7 model '{mname}' in {manifest_path}")
+        meta = models_meta[mname]
+        fnames = list(meta.get("feature_names", []))
+        if fnames != list(exp_feats):
+            raise ValueError(
+                f"Feature schema mismatch for '{mname}' in {manifest_path}: "
+                f"expected {len(exp_feats)} features, found {len(fnames)}"
+            )
+        artifacts = meta.get("artifacts", [])
+        if not artifacts:
+            raise ValueError(f"No .ubj artifacts listed for '{mname}' in {manifest_path}")
+        boosters: list[xgb.Booster] = []
+        seeds: list[int] = []
+        for art in artifacts:
+            fpath = models_dir / str(art["path"])
+            if not fpath.is_file():
+                raise FileNotFoundError(f"Missing F7 booster artifact: {fpath}")
+            bst = xgb.Booster()
+            bst.load_model(str(fpath))
+            boosters.append(bst)
+            seeds.append(int(art["seed"]))
+        cal_offset = float(meta["cal_offset"])
+        init_score = float(meta["init_score"])
+        if not math.isfinite(cal_offset) or not math.isfinite(init_score):
+            raise ValueError(
+                f"Non-finite cal_offset ({cal_offset}) or init_score ({init_score}) for '{mname}' in {manifest_path}"
+            )
+        loaded[mname] = {
+            "name": mname,
+            "boosters": boosters,
+            "seeds": seeds,
+            "feature_names": fnames,
+            "offset": cal_offset,
+            "init_score": init_score,
+            "fit_wall_s": 0.0,
+        }
+    return loaded
+
+
 # ---------------------------------------------------------------------------
 # 6. AUDIT-007 Part B — S3 Matched Delayed Support, Weights & 5x4 Nested CV
 # ---------------------------------------------------------------------------
@@ -2587,6 +2791,8 @@ def run_s3_nested_cv_evaluation(
     use_gpu_likelihood: bool = False,
     gpu_likelihood_device: str = "auto",
     gpu_batch_size: int = 64,
+    likelihood_backend: str = "auto",
+    likelihood_device: str = "cpu",
 ) -> dict[str, Any]:
     """
     Train & evaluate S3 on the IDENTICAL delayed timing support domain (max_active(dt) > 1.5 ns & < tmax)
@@ -2673,7 +2879,16 @@ def run_s3_nested_cv_evaluation(
     parent_to_outer_fold: dict[int, int] = {}
     feat_imps = np.zeros(len(S3_FEATURES), dtype=np.float64)
     tbl_gpu_mod = None
-    if use_gpu_likelihood:
+    eff_lik_req = str(likelihood_backend).strip().lower()
+    if use_gpu_likelihood and eff_lik_req == "auto":
+        eff_lik_req = "cupy"
+    eff_lik_dev = "auto" if eff_lik_req == "cupy" else str(likelihood_device)
+    fast_lik_resolved = (
+        tbl_fast.resolve_fast_backend(eff_lik_req, eff_lik_dev)
+        if (tbl_fast is not None and eff_lik_req != "scipy")
+        else "scipy"
+    )
+    if use_gpu_likelihood and eff_lik_req != "scipy" and fast_lik_resolved == "scipy":
         try:
             import timing_bkg_likelihood_gpu as tbl_gpu_mod  # type: ignore
         except ImportError:
@@ -2687,7 +2902,7 @@ def run_s3_nested_cv_evaluation(
 
     s3_scan_pool = (
         multiprocessing.get_context("forkserver").Pool(processes=max(1, min(int(n_threads), len(thr_grid))))
-        if (tbl_gpu_mod is None) and int(n_threads) > 1 and len(thr_grid) >= 8
+        if (fast_lik_resolved == "scipy") and (tbl_gpu_mod is None) and int(n_threads) > 1 and len(thr_grid) >= 8
         else None
     )
 
@@ -2754,12 +2969,15 @@ def run_s3_nested_cv_evaluation(
                 "n_prompt_leak": n_prompt_leak,
                 "kw": kw,
             })
-        if tbl_gpu_mod is not None:
-            jb_list = tbl_gpu_mod.evaluate_wp_batch_from_counts(
+        if fast_lik_resolved != "scipy" or (tbl_gpu_mod is not None and eff_lik_req != "scipy"):
+            jb_list, _ = evaluate_wp_batch_fast_dispatch(
                 [it["kw"] for it in scan_items],
-                device=gpu_likelihood_device,
-                batch_size=gpu_batch_size,
+                likelihood_backend=fast_lik_resolved if fast_lik_resolved != "scipy" else ("scipy" if eff_lik_req == "scipy" else "auto"),
+                likelihood_device=eff_lik_dev,
                 run_zero_genie=True,
+                gpu_mod=tbl_gpu_mod if eff_lik_req != "scipy" else None,
+                gpu_device=gpu_likelihood_device,
+                gpu_batch_size=gpu_batch_size,
             )
             rows = []
             for it, jb_res in zip(scan_items, jb_list):
@@ -3010,7 +3228,15 @@ def run_s3_nested_cv_evaluation(
         "mu_edge_genie": mu_ed_nested,
         "mu_edge_genie_sumw2": mu_ed_err_nested ** 2,
     })
-    nested_jb_res = evaluate_wp_from_counts(**kw_nested)
+    nested_jb_res = evaluate_wp_batch_fast_dispatch(
+        [kw_nested],
+        likelihood_backend=fast_lik_resolved if fast_lik_resolved != "scipy" else "scipy",
+        likelihood_device=eff_lik_dev,
+        run_zero_genie=True,
+        gpu_mod=tbl_gpu_mod if eff_lik_req != "scipy" else None,
+        gpu_device=gpu_likelihood_device,
+        gpu_batch_size=gpu_batch_size,
+    )[0][0]
     nested_b_over_srec = (nested_jb_res["B_tot_central"] / nested_s_rec * 100.0) if nested_s_rec > 0 else 999.0
     nested_eval_row = {
         "threshold": round(s3_best_thr_median, 6),
@@ -3703,6 +3929,342 @@ def save_30bin_matrix_artifacts(out_dir: Path, wp_label: str, cov_res: dict[str,
     }
 
 
+_NUMBA_JAC_KERNELS: dict[str, Any] | None = None
+_NUMBA_JAC_INIT_DONE: bool = False
+
+
+def _get_numba_jacobian_kernels() -> dict[str, Any] | None:
+    """Lazily compile strictly serial Numba @njit 30-bin Jacobian accumulators (safe single-core fallback)."""
+    global _NUMBA_JAC_KERNELS, _NUMBA_JAC_INIT_DONE
+    if _NUMBA_JAC_INIT_DONE:
+        return _NUMBA_JAC_KERNELS
+    _NUMBA_JAC_INIT_DONE = True
+    try:
+        if not os.environ.get("NUMBA_NUM_THREADS", "").strip():
+            os.environ["NUMBA_NUM_THREADS"] = "1"
+        import numba  # type: ignore
+
+        @numba.njit(cache=False, parallel=False)
+        def _jac_dense_with_class(
+            wp_bitmask: np.ndarray,
+            reco_bin30: np.ndarray,
+            truth_bin30: np.ndarray,
+            genie_class: np.ndarray,
+            weights_k: np.ndarray,
+            n_wps: int,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            n_ev = wp_bitmask.shape[0]
+            n_k = weights_k.shape[1]
+            Y_out = np.zeros((n_wps, 30, 30, n_k), dtype=np.float64)
+            B_nf_out = np.zeros((n_wps, 30, n_k), dtype=np.float64)
+            B_ot_out = np.zeros((n_wps, 30, n_k), dtype=np.float64)
+            for i in range(n_ev):
+                mask = wp_bitmask[i]
+                if mask == 0:
+                    continue
+                rb = reco_bin30[i]
+                if rb < 0 or rb >= 30:
+                    continue
+                gc = genie_class[i]
+                tb = truth_bin30[i]
+                if gc == 1:
+                    if tb < 0 or tb >= 30:
+                        continue
+                elif gc < 2:
+                    continue
+                rem = mask
+                w = 0
+                while rem != 0 and w < n_wps:
+                    if (rem & 1) != 0:
+                        if gc == 1:
+                            for k in range(n_k):
+                                wk = weights_k[i, k]
+                                if np.isfinite(wk) and wk > 0.0:
+                                    Y_out[w, rb, tb, k] += wk
+                        elif gc == 2:
+                            for k in range(n_k):
+                                wk = weights_k[i, k]
+                                if np.isfinite(wk) and wk > 0.0:
+                                    B_nf_out[w, rb, k] += wk
+                        else:
+                            for k in range(n_k):
+                                wk = weights_k[i, k]
+                                if np.isfinite(wk) and wk > 0.0:
+                                    B_ot_out[w, rb, k] += wk
+                    rem >>= 1
+                    w += 1
+            return Y_out, B_nf_out, B_ot_out
+
+        @numba.njit(cache=False, parallel=False)
+        def _jac_by_run_csr(
+            wp_bitmask: np.ndarray,
+            reco_bin30: np.ndarray,
+            truth_bin30: np.ndarray,
+            genie_class: np.ndarray,
+            run_idx: np.ndarray,
+            csr_offsets: np.ndarray,
+            csr_cols: np.ndarray,
+            csr_vals: np.ndarray,
+            n_wps: int,
+            n_k: int,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            n_ev = wp_bitmask.shape[0]
+            n_runs = csr_offsets.shape[0] - 1
+            Y_out = np.zeros((n_wps, 30, 30, n_k), dtype=np.float64)
+            B_nf_out = np.zeros((n_wps, 30, n_k), dtype=np.float64)
+            B_ot_out = np.zeros((n_wps, 30, n_k), dtype=np.float64)
+            if n_runs <= 0:
+                return Y_out, B_nf_out, B_ot_out
+            for i in range(n_ev):
+                mask = wp_bitmask[i]
+                if mask == 0:
+                    continue
+                rb = reco_bin30[i]
+                if rb < 0 or rb >= 30:
+                    continue
+                r = run_idx[i]
+                if r < 0 or r >= n_runs:
+                    continue
+                c_start = csr_offsets[r]
+                c_end = csr_offsets[r + 1]
+                if c_start == c_end:
+                    continue
+                gc = genie_class[i]
+                tb = truth_bin30[i]
+                if gc == 1:
+                    if tb < 0 or tb >= 30:
+                        continue
+                elif gc < 2:
+                    continue
+                rem = mask
+                w = 0
+                while rem != 0 and w < n_wps:
+                    if (rem & 1) != 0:
+                        if gc == 1:
+                            for ptr in range(c_start, c_end):
+                                Y_out[w, rb, tb, csr_cols[ptr]] += csr_vals[ptr]
+                        elif gc == 2:
+                            for ptr in range(c_start, c_end):
+                                B_nf_out[w, rb, csr_cols[ptr]] += csr_vals[ptr]
+                        else:
+                            for ptr in range(c_start, c_end):
+                                B_ot_out[w, rb, csr_cols[ptr]] += csr_vals[ptr]
+                    rem >>= 1
+                    w += 1
+            return Y_out, B_nf_out, B_ot_out
+
+        _NUMBA_JAC_KERNELS = {
+            "dense": _jac_dense_with_class,
+            "by_run": _jac_by_run_csr,
+        }
+    except Exception:
+        _NUMBA_JAC_KERNELS = None
+    return _NUMBA_JAC_KERNELS
+
+
+def accumulate_30bin_jacobian(
+    wp_bitmask: np.ndarray,
+    reco_bin30: np.ndarray,
+    truth_bin30: np.ndarray,
+    weights_66: np.ndarray,
+    *,
+    n_wps: int | None = None,
+    genie_class: np.ndarray | None = None,
+    use_numba: bool = True,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Single-pass 30x30xK systematic Jacobian accumulator with Numba @njit + pure-NumPy fallback.
+
+    Args:
+      wp_bitmask: (N,) uint64 bitmask where bit w indicates event passes WP/variation w.
+      reco_bin30: (N,) int32 reco bin index in [-1, 29].
+      truth_bin30: (N,) int32 truth bin index in [-1, 29].
+      weights_66: (N, K) or (N,) float64 event weights (only strictly positive weights > 0 contribute).
+      n_wps: Number of active bit positions W in [1..64] (inferred from max bitmask if omitted).
+      genie_class: Optional (N,) int32 class (1=fid signal, 2=nonfid, >=3=other).
+                   When omitted, returns Y_out (W, 30, 30, K) treating all events as class 1.
+                   When provided, returns (Y_out, B_nu_nonfid, B_nu_other) with shapes
+                   ((W, 30, 30, K), (W, 30, K), (W, 30, K)).
+    """
+    bm = np.ascontiguousarray(wp_bitmask, dtype=np.uint64)
+    rb = np.ascontiguousarray(reco_bin30, dtype=np.int32)
+    tb = np.ascontiguousarray(truth_bin30, dtype=np.int32)
+    wk = np.asarray(weights_66, dtype=np.float64)
+    if wk.ndim == 1:
+        wk = wk[:, None]
+    wk = np.ascontiguousarray(wk, dtype=np.float64)
+
+    n_ev = int(bm.shape[0])
+    n_k = int(wk.shape[1])
+    if n_wps is None:
+        max_bm = int(np.max(bm)) if n_ev > 0 else 0
+        w_cnt = max(1, max_bm.bit_length())
+    else:
+        w_cnt = int(n_wps)
+    if w_cnt < 1 or w_cnt > 64:
+        raise ValueError(f"n_wps must be in [1, 64], got {w_cnt}")
+
+    return_triple = genie_class is not None
+    gc = (
+        np.ascontiguousarray(genie_class, dtype=np.int32)
+        if genie_class is not None
+        else np.ones(n_ev, dtype=np.int32)
+    )
+
+    kernels = _get_numba_jacobian_kernels() if use_numba else None
+    if kernels is not None:
+        Y_out, B_nf_out, B_ot_out = kernels["dense"](bm, rb, tb, gc, wk, w_cnt)
+        return (Y_out, B_nf_out, B_ot_out) if return_triple else Y_out
+
+    # Pure-NumPy fallback using C-level np.bincount (exact FP64 parity)
+    Y_out = np.zeros((w_cnt, 30, 30, n_k), dtype=np.float64)
+    B_nf_out = np.zeros((w_cnt, 30, n_k), dtype=np.float64)
+    B_ot_out = np.zeros((w_cnt, 30, n_k), dtype=np.float64)
+
+    rb_ok = (rb >= 0) & (rb < 30)
+    is_sig_base = rb_ok & (gc == 1) & (tb >= 0) & (tb < 30)
+    is_nf_base = rb_ok & (gc == 2)
+    is_ot_base = rb_ok & (gc >= 3)
+    wk_pos = np.where(np.isfinite(wk) & (wk > 0.0), wk, 0.0)
+
+    for w in range(w_cnt):
+        bit_mask = (bm & (np.uint64(1) << np.uint64(w))) != 0
+        if not np.any(bit_mask):
+            continue
+        m_sig = bit_mask & is_sig_base
+        if np.any(m_sig):
+            flat_idx = rb[m_sig] * 30 + tb[m_sig]
+            w_sub = wk_pos[m_sig]
+            for k in range(n_k):
+                col = w_sub[:, k]
+                if np.any(col > 0.0):
+                    Y_out[w, :, :, k] = np.bincount(flat_idx, weights=col, minlength=900).reshape(30, 30)
+        if return_triple:
+            m_nf = bit_mask & is_nf_base
+            if np.any(m_nf):
+                rb_nf = rb[m_nf]
+                w_sub = wk_pos[m_nf]
+                for k in range(n_k):
+                    col = w_sub[:, k]
+                    if np.any(col > 0.0):
+                        B_nf_out[w, :, k] = np.bincount(rb_nf, weights=col, minlength=30)
+            m_ot = bit_mask & is_ot_base
+            if np.any(m_ot):
+                rb_ot = rb[m_ot]
+                w_sub = wk_pos[m_ot]
+                for k in range(n_k):
+                    col = w_sub[:, k]
+                    if np.any(col > 0.0):
+                        B_ot_out[w, :, k] = np.bincount(rb_ot, weights=col, minlength=30)
+
+    return (Y_out, B_nf_out, B_ot_out) if return_triple else Y_out
+
+
+def accumulate_30bin_jacobian_by_run(
+    wp_bitmask: np.ndarray,
+    reco_bin30: np.ndarray,
+    truth_bin30: np.ndarray,
+    genie_class: np.ndarray,
+    run_idx: np.ndarray,
+    run_weights_rk: np.ndarray,
+    *,
+    n_wps: int | None = None,
+    use_numba: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Zero-(N,K)-allocation single-pass 30x30xK accumulator when weights depend solely on run_idx.
+    Returns (Y_out, B_nu_nonfid, B_nu_other) with shapes ((W, 30, 30, K), (W, 30, K), (W, 30, K)).
+    """
+    bm = np.ascontiguousarray(wp_bitmask, dtype=np.uint64)
+    rb = np.ascontiguousarray(reco_bin30, dtype=np.int32)
+    tb = np.ascontiguousarray(truth_bin30, dtype=np.int32)
+    gc = np.ascontiguousarray(genie_class, dtype=np.int32)
+    ridx = np.ascontiguousarray(run_idx, dtype=np.int32)
+    rw_rk = np.ascontiguousarray(run_weights_rk, dtype=np.float64)
+    n_runs, n_k = int(rw_rk.shape[0]), int(rw_rk.shape[1])
+
+    n_ev = int(bm.shape[0])
+    if n_wps is None:
+        max_bm = int(np.max(bm)) if n_ev > 0 else 0
+        w_cnt = max(1, max_bm.bit_length())
+    else:
+        w_cnt = int(n_wps)
+    if w_cnt < 1 or w_cnt > 64:
+        raise ValueError(f"n_wps must be in [1, 64], got {w_cnt}")
+    if n_runs <= 0:
+        return (
+            np.zeros((w_cnt, 30, 30, n_k), dtype=np.float64),
+            np.zeros((w_cnt, 30, n_k), dtype=np.float64),
+            np.zeros((w_cnt, 30, n_k), dtype=np.float64),
+        )
+
+    kernels = _get_numba_jacobian_kernels() if use_numba else None
+    if kernels is not None:
+        # Build tiny CSR of strictly positive finite (k, w_rk) entries per unique run
+        offsets = np.zeros(n_runs + 1, dtype=np.int32)
+        cols_list: list[int] = []
+        vals_list: list[float] = []
+        for r in range(n_runs):
+            for k in range(n_k):
+                v = float(rw_rk[r, k])
+                if math.isfinite(v) and v > 0.0:
+                    cols_list.append(k)
+                    vals_list.append(v)
+            offsets[r + 1] = len(cols_list)
+        csr_cols = np.asarray(cols_list, dtype=np.int32)
+        csr_vals = np.asarray(vals_list, dtype=np.float64)
+        return kernels["by_run"](bm, rb, tb, gc, ridx, offsets, csr_cols, csr_vals, w_cnt, n_k)
+
+    # Pure-NumPy fallback: unweighted integer bincount per (cell, run) then BLAS @ rw_pos
+    rw_pos = np.where(np.isfinite(rw_rk) & (rw_rk > 0.0), rw_rk, 0.0)
+    Y_out = np.zeros((w_cnt, 30, 30, n_k), dtype=np.float64)
+    B_nf_out = np.zeros((w_cnt, 30, n_k), dtype=np.float64)
+    B_ot_out = np.zeros((w_cnt, 30, n_k), dtype=np.float64)
+
+    rb_ok = (rb >= 0) & (rb < 30) & (ridx >= 0) & (ridx < n_runs)
+    is_sig_base = rb_ok & (gc == 1) & (tb >= 0) & (tb < 30)
+    is_nf_base = rb_ok & (gc == 2)
+    is_ot_base = rb_ok & (gc >= 3)
+
+    for w in range(w_cnt):
+        bit_mask = (bm & (np.uint64(1) << np.uint64(w))) != 0
+        if not np.any(bit_mask):
+            continue
+        m_sig = bit_mask & is_sig_base
+        if np.any(m_sig):
+            flat = (rb[m_sig] * 30 + tb[m_sig]) * n_runs + ridx[m_sig]
+            cnt_sig = np.bincount(flat, minlength=900 * n_runs).astype(np.float64).reshape(30, 30, n_runs)
+            Y_out[w] = cnt_sig @ rw_pos
+        m_nf = bit_mask & is_nf_base
+        if np.any(m_nf):
+            flat_nf = rb[m_nf] * n_runs + ridx[m_nf]
+            cnt_nf = np.bincount(flat_nf, minlength=30 * n_runs).astype(np.float64).reshape(30, n_runs)
+            B_nf_out[w] = cnt_nf @ rw_pos
+        m_ot = bit_mask & is_ot_base
+        if np.any(m_ot):
+            flat_ot = rb[m_ot] * n_runs + ridx[m_ot]
+            cnt_ot = np.bincount(flat_ot, minlength=30 * n_runs).astype(np.float64).reshape(30, n_runs)
+            B_ot_out[w] = cnt_ot @ rw_pos
+    return Y_out, B_nf_out, B_ot_out
+
+
+def evaluate_gls_toys_batch(
+    K_proj: np.ndarray,
+    nu_nom: np.ndarray,
+    den_id: np.ndarray,
+    n_obs_30xT: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Exact batched 2D matrix algebra for GLS unfolded toys:
+      mu_hat = 1.0 + K_proj @ (n_obs_30xT - nu_nom[:, None])
+      S_hat  = den_id @ mu_hat
+    Returns (mu_hat_nEffxT, S_hat_T).
+    """
+    mu_hat = 1.0 + K_proj @ (n_obs_30xT - nu_nom[:, None])
+    S_hat = den_id @ mu_hat
+    return mu_hat, S_hat
+
+
 def run_paired_bootstrap_and_coverage_toys(
     *,
     parent_keys: np.ndarray | None = None,
@@ -3719,10 +4281,10 @@ def run_paired_bootstrap_and_coverage_toys(
     """
     1) Shared-parent paired bootstrap CI on delta(S_S1 - S_S0) and delta(sigma_xsec_S1 - sigma_xsec_S0):
        Resamples physical parents simultaneously across S0 and S1 so shared events cancel identically
-       (variance collapses to exact 0.0 when S1 == S0!).
+       (variance collapses to exact 0.0 when S1 == S0!), using chunked vectorized multinomial dot products.
     2) 30-bin Poisson + nuisance coverage toys:
-       Samples theta ~ N(0, I) and n_obs ~ Pois(nu_nom + J_nuis @ theta), computes GLS unfolded
-       estimates on identifiable truth bins, and verifies 68%/95% interval coverage including low-count bins.
+       Samples theta ~ N(0, I) and n_obs ~ Pois(nu_nom + J_nuis @ theta), computes batched GLS unfolded
+       estimates via mu_hat = 1.0 + K_proj @ (n_obs_30xT - nu_nom[:, None]), and verifies 68%/95% coverage.
     3) When `cov_res_s0` is also supplied alongside `cov_res` (S1), runs paired shared-ZoneA Poisson +
        shared-nuisance toys for the unfolded yield/xsec difference delta(hat_S_S1 - hat_S_S0).
     """
@@ -3741,11 +4303,17 @@ def run_paired_bootstrap_and_coverage_toys(
         diff_per_p = s1_per_p - s0_per_p
         denom_xsec = max(float(total_xsec_norm), 1e-12)
 
-        if n_par > 0:
+        if n_par > 0 and n_bootstrap > 0:
+            pvals = np.full(n_par, 1.0 / n_par, dtype=np.float64)
+            # Chunked vectorized multinomial draws (<= 32 MB temporary int64 buffer, exact same RNG stream)
+            chunk_sz = max(1, min(int(n_bootstrap), 4_000_000 // max(n_par, 1)))
             boot_deltas = np.empty(n_bootstrap, dtype=np.float64)
-            for b in range(n_bootstrap):
-                mult = rng.multinomial(n_par, np.full(n_par, 1.0 / n_par))
-                boot_deltas[b] = float(np.dot(mult, diff_per_p))
+            pos = 0
+            while pos < n_bootstrap:
+                c = min(chunk_sz, n_bootstrap - pos)
+                mult_chunk = rng.multinomial(n_par, pvals, size=c)
+                boot_deltas[pos : pos + c] = mult_chunk @ diff_per_p
+                pos += c
             boot_xsec = boot_deltas / denom_xsec
             out["paired_bootstrap"] = {
                 "n_parents": n_par,
@@ -3788,11 +4356,6 @@ def run_paired_bootstrap_and_coverage_toys(
         sig_tot_S = math.sqrt(max(float(np.sum(V_n_tot_sub)), 1e-12))
         S_true = float(np.sum(den_id))
 
-        cov68_tot = 0
-        cov95_tot = 0
-        cov68_bins = np.zeros(n_eff, dtype=np.int64)
-        cov95_bins = np.zeros(n_eff, dtype=np.int64)
-
         has_paired_s0 = cov_res_s0 is not None
         if has_paired_s0:
             _, _, J_nuis_0, nu_nom_0, den_id_0, K_proj_0 = _build_gls_proj(cov_res_s0)
@@ -3803,42 +4366,50 @@ def run_paired_bootstrap_and_coverage_toys(
             shared_pairs = [(i0, idx_1_by_name[nm]) for i0, nm in enumerate(names_0) if nm in idx_1_by_name]
             only_0 = [i0 for i0, nm in enumerate(names_0) if nm not in idx_1_by_name]
             denom_xsec_u = max(float(total_xsec_norm) if total_xsec_norm != 1.0 else S_true, 1e-12)
-            diff_S_toys = np.empty(n_toys, dtype=np.float64)
 
-        for t_i in range(n_toys):
-            theta_t = rng.normal(0.0, 1.0, size=L_nuis) if L_nuis > 0 else np.empty(0)
-            lam_t = np.maximum(0.0, nu_nom + (J_nuis @ theta_t if L_nuis > 0 else 0.0))
+        if n_toys > 0:
+            # Batched 2D matrix algebra for all n_toys simultaneously
+            theta_all = rng.normal(0.0, 1.0, size=(L_nuis, n_toys)) if L_nuis > 0 else np.empty((0, n_toys), dtype=np.float64)
+            delta_lam = J_nuis @ theta_all if L_nuis > 0 else np.zeros((nu_nom.shape[0], n_toys), dtype=np.float64)
+            lam_all = np.maximum(0.0, nu_nom[:, None] + delta_lam)
             if not has_paired_s0:
-                n_obs_t = rng.poisson(lam_t).astype(np.float64)
+                n_obs_30xT = rng.poisson(lam_all).astype(np.float64)
             else:
-                theta_0 = np.zeros(J_nuis_0.shape[1], dtype=np.float64)
-                for i0, i1 in shared_pairs:
-                    theta_0[i0] = theta_t[i1]
-                for i0 in only_0:
-                    theta_0[i0] = rng.normal(0.0, 1.0)
-                lam_0 = np.maximum(0.0, nu_nom_0 + (J_nuis_0 @ theta_0 if J_nuis_0.shape[1] > 0 else 0.0))
+                L_nuis_0 = J_nuis_0.shape[1]
+                theta_0_all = np.zeros((L_nuis_0, n_toys), dtype=np.float64)
+                if shared_pairs:
+                    i0_sh = [p[0] for p in shared_pairs]
+                    i1_sh = [p[1] for p in shared_pairs]
+                    theta_0_all[i0_sh, :] = theta_all[i1_sh, :]
+                if only_0:
+                    theta_0_all[only_0, :] = rng.normal(0.0, 1.0, size=(len(only_0), n_toys))
+                delta_lam_0 = J_nuis_0 @ theta_0_all if L_nuis_0 > 0 else np.zeros((nu_nom_0.shape[0], n_toys), dtype=np.float64)
+                lam_0_all = np.maximum(0.0, nu_nom_0[:, None] + delta_lam_0)
                 # Shared Zone-A Poisson component + disjoint rescued excess/deficit
-                lam_common = np.minimum(lam_0, lam_t)
+                lam_common = np.minimum(lam_0_all, lam_all)
                 n_common = rng.poisson(lam_common).astype(np.float64)
-                n_extra_1 = rng.poisson(np.maximum(0.0, lam_t - lam_common)).astype(np.float64)
-                n_extra_0 = rng.poisson(np.maximum(0.0, lam_0 - lam_common)).astype(np.float64)
-                n_obs_t = n_common + n_extra_1
-                n_obs_0 = n_common + n_extra_0
-                mu_hat_0 = 1.0 + K_proj_0 @ (n_obs_0 - nu_nom_0)
-                S_hat_0 = float(np.dot(den_id_0, mu_hat_0))
+                n_extra_1 = rng.poisson(np.maximum(0.0, lam_all - lam_common)).astype(np.float64)
+                n_extra_0 = rng.poisson(np.maximum(0.0, lam_0_all - lam_common)).astype(np.float64)
+                n_obs_30xT = n_common + n_extra_1
+                n_obs_0_30xT = n_common + n_extra_0
+                _, S_hat_0_all = evaluate_gls_toys_batch(K_proj_0, nu_nom_0, den_id_0, n_obs_0_30xT)
 
-            mu_hat = 1.0 + K_proj @ (n_obs_t - nu_nom)
-            z_bins = np.abs(mu_hat - 1.0) / sig_mu_id
-            cov68_bins += (z_bins <= 1.0).astype(np.int64)
-            cov95_bins += (z_bins <= 1.959964).astype(np.int64)
-            S_hat = float(np.dot(den_id, mu_hat))
+            mu_hat_all, S_hat_all = evaluate_gls_toys_batch(K_proj, nu_nom, den_id, n_obs_30xT)
+            z_bins_all = np.abs(mu_hat_all - 1.0) / sig_mu_id[:, None]
+            cov68_bins = np.sum(z_bins_all <= 1.0, axis=1, dtype=np.int64)
+            cov95_bins = np.sum(z_bins_all <= 1.959964, axis=1, dtype=np.int64)
+            z_tot_all = np.abs(S_hat_all - S_true) / sig_tot_S
+            cov68_tot = int(np.count_nonzero(z_tot_all <= 1.0))
+            cov95_tot = int(np.count_nonzero(z_tot_all <= 1.959964))
             if has_paired_s0:
-                diff_S_toys[t_i] = (S_hat - S_true) - (S_hat_0 - S_true_0)
-            z_tot = abs(S_hat - S_true) / sig_tot_S
-            if z_tot <= 1.0:
-                cov68_tot += 1
-            if z_tot <= 1.959964:
-                cov95_tot += 1
+                diff_S_toys = (S_hat_all - S_true) - (S_hat_0_all - S_true_0)
+        else:
+            cov68_tot = 0
+            cov95_tot = 0
+            cov68_bins = np.zeros(n_eff, dtype=np.int64)
+            cov95_bins = np.zeros(n_eff, dtype=np.int64)
+            if has_paired_s0:
+                diff_S_toys = np.empty(0, dtype=np.float64)
 
         col_sums = np.sum(Y_sub, axis=0)
         low_count_mask = col_sums < 30.0
@@ -3855,7 +4426,7 @@ def run_paired_bootstrap_and_coverage_toys(
             "per_bin_cov68_pct": np.round(cov68_rate_bins * 100.0, 2).tolist(),
             "per_bin_cov95_pct": np.round(cov95_rate_bins * 100.0, 2).tolist(),
         }
-        if has_paired_s0:
+        if has_paired_s0 and n_toys > 0:
             diff_xsec = diff_S_toys / denom_xsec_u
             out["paired_unfolded_toy_diff"] = {
                 "n_toys": int(n_toys),
@@ -3883,19 +4454,47 @@ def main() -> None:
     parser.add_argument("--ul90-budget", type=float, default=0.50)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
                         help="XGBoost / GPU likelihood compute device (auto detects CUDA, falls back cleanly to CPU).")
+    parser.add_argument("--likelihood-backend", choices=["auto", "native", "cupy", "scipy"], default="auto",
+                        help="Profile-likelihood backend: auto (native C++17 OpenMP with automatic SciPy fallback), native, cupy, or scipy.")
     parser.add_argument("--gpu-likelihood", action="store_true",
-                        help="Delegate heavy WP grid and S3 threshold profile-likelihood sweeps to timing_bkg_likelihood_gpu.py.")
+                        help="Delegate heavy WP grid and S3 threshold profile-likelihood sweeps to CuPy/GPU likelihood backend.")
     parser.add_argument("--gpu-batch-size", type=int, default=64,
-                        help="Chunk size for timing_bkg_likelihood_gpu.py (default: 64, VRAM < 1.5 GB).")
+                        help="Chunk size for GPU likelihood fallback (default: 64).")
+    parser.add_argument("--skip-wp-scan", action="store_true", default=False,
+                        help="Skip the 1,651-WP scan & S3 CV and load frozen WPs from --frozen-wps-json for fast 30-bin unfolding/xsec.")
+    parser.add_argument("--frozen-wps-json", default="",
+                        help="Path to a previous t5_summary.json containing frozen_wps (required when --skip-wp-scan is set).")
+    parser.add_argument("--retrain-f7", action="store_true", default=False,
+                        help="Force retraining all 12 F7 XGBoost energy models even if --load-f7-dir is supplied.")
+    parser.add_argument("--load-f7-dir", default="",
+                        help="Directory containing pre-trained f7_models_manifest.json + f7_models/*.ubj for fast F7 inference.")
     args = parser.parse_args()
     EOS_BASE = args.eos_base
 
-    use_gpu_likelihood = False
+    if args.skip_wp_scan and not str(args.frozen_wps_json).strip():
+        parser.error("--skip-wp-scan requires --frozen-wps-json <path>")
+
+    # Enforce OpenMP / Numba thread limits cleanly (strictly 1 thread when --workers <= 1)
+    env_omp = os.environ.get("OMP_NUM_THREADS", "").strip()
+    if int(args.workers) <= 1:
+        os.environ["OMP_NUM_THREADS"] = "1"
+        os.environ["NUMBA_NUM_THREADS"] = "1"
+    else:
+        if not env_omp:
+            os.environ["OMP_NUM_THREADS"] = str(int(args.workers))
+        if not os.environ.get("NUMBA_NUM_THREADS", "").strip():
+            os.environ["NUMBA_NUM_THREADS"] = "1"
+
+    lik_backend_req = str(args.likelihood_backend).strip().lower()
+    if args.gpu_likelihood and lik_backend_req == "auto":
+        lik_backend_req = "cupy"
+    lik_device_req = "cpu" if args.device == "cpu" else ("auto" if lik_backend_req == "cupy" else "cpu")
+
+    use_gpu_likelihood = bool((args.gpu_likelihood or lik_backend_req == "cupy") and lik_backend_req != "scipy")
     tbl_gpu_mod = None
-    if args.gpu_likelihood:
+    if args.gpu_likelihood and lik_backend_req != "scipy" and tbl_fast is None:
         try:
             import timing_bkg_likelihood_gpu as tbl_gpu_mod  # type: ignore
-            use_gpu_likelihood = True
         except ImportError as exc:
             print(
                 f"[Device] WARNING: --gpu-likelihood requested but timing_bkg_likelihood_gpu unavailable ({exc}); "
@@ -3904,14 +4503,9 @@ def main() -> None:
                 flush=True,
             )
 
-    # Defer torch/CUDA probing until AFTER Task 5.1's POSIX fork pool unless --gpu-likelihood is active
-    # (when use_gpu_likelihood is True, Task 5.1 runs batched on GPU and never calls POSIX fork()).
+    # Defer torch/CUDA & OpenMP probing until AFTER any Task 5.1 POSIX fork pool exits
     device_resolved = False
-    if use_gpu_likelihood:
-        xgb_device, torch_device = resolve_compute_device(args.device, probe_xgb_cuda=True)
-        device_resolved = True
-    else:
-        xgb_device, torch_device = "cpu", "cpu"
+    xgb_device, torch_device = "cpu", "cpu"
 
     t_start = time.perf_counter()
     out_dir = Path(args.out_dir)
@@ -3920,9 +4514,9 @@ def main() -> None:
 
     print("=== Stage T5 (Post-Audit) Zero-Muon-Bkg Optimization, Systematics & ML Coupling ===", flush=True)
     print(
-        f"[Device] requested={args.device}, xgb_device={xgb_device}, torch_device={torch_device}, "
-        f"gpu_likelihood={use_gpu_likelihood} (batch_size={args.gpu_batch_size}, "
-        f"deferred_post_fork={not device_resolved})",
+        f"[Device] requested={args.device}, likelihood_backend={lik_backend_req} (device={lik_device_req}), "
+        f"skip_wp_scan={args.skip_wp_scan}, load_f7_dir={args.load_f7_dir or 'none'}, retrain_f7={args.retrain_f7}, "
+        f"omp={os.environ.get('OMP_NUM_THREADS', 'unset')}",
         flush=True,
     )
     data_agg, fluka_agg, genie_agg, load_s = load_all_t5_shards(args.workers)
@@ -3984,8 +4578,11 @@ def main() -> None:
     wcn_nom = _ev_weights(g4_wmaps[("2024_CaloNu", "FTFP_BERT")])
     mcn_nom = m_fid_sr & (wcn_nom > 0)
 
-    def _quick_signal_and_matched_g4(wp: dict[str, Any]) -> dict[str, float]:
-        res = eval_wp_mask(mc, wp)
+    def _quick_signal_and_matched_g4(
+        wp: dict[str, Any],
+        gm_precomputed: dict[str, np.ndarray] | None = None,
+    ) -> dict[str, float]:
+        res = gm_precomputed if gm_precomputed is not None else eval_wp_mask(mc, wp)
         m_s0 = res["s0"] & m_fid_sr & (w_nom > 0)
         m_all = res["pass"] & m_fid_sr & (w_nom > 0)
         m_zb = res["zb"] & m_fid_sr & (w_nom > 0)
@@ -4023,50 +4620,6 @@ def main() -> None:
     if 18.0 not in avail_tmax:
         print("[Notice] 18.0 ns is not an exact edge in legacy t5_scanner t_edges; restricting histogram grid to exact edges:", avail_tmax, flush=True)
 
-    wp_s0 = {"name": "S0_baseline", "strategy": "S0", "wmax": 12.0, "q2hit_max": 180.0, "tmax": avail_tmax[0]}
-    candidates = [wp_s0]
-
-    first_data_hm = next(iter(data_agg["hists"].values()), {})
-    wmax_grid = [10.0, 12.0, 16.0] if "h_den_sr_u_w10p0" in first_data_hm else [12.0, 16.0]
-    for wmax in wmax_grid:
-        for tmax in avail_tmax:
-            for t1 in [2.5, 3.0, 3.5, 4.0]:
-                candidates.append({
-                    "name": f"S1_1hitOnly_t1_{t1}_w{int(wmax)}_tm{int(tmax)}",
-                    "strategy": "S1", "allow_2hit": False, "allow_1hit": True, "enable_1hit": True,
-                    "t2": 99.0, "t1": t1, "q2hit_max": 0.0, "wmax": wmax, "tmax": tmax,
-                })
-            for drop2526 in [False, True]:
-                dtag = "no2526_" if drop2526 else ""
-                for qmax in [130.0, 150.0, 180.0, 1e9]:
-                    for t2 in [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0]:
-                        candidates.append({
-                            "name": f"S1_2hitOnly_{dtag}t2_{t2}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
-                            "strategy": "S1", "allow_2hit": True, "allow_1hit": False, "enable_1hit": False,
-                            "drop_2526_2hit": drop2526, "t2": t2, "t1": 99.0,
-                            "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
-                        })
-                        if t2 <= 5.0:
-                            for t1 in [2.5, 3.0, 3.5, 4.0]:
-                                candidates.append({
-                                    "name": f"S1_{dtag}t2_{t2}_t1_{t1}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
-                                    "strategy": "S1", "allow_2hit": True, "allow_1hit": True, "enable_1hit": True,
-                                    "drop_2526_2hit": drop2526, "t2": t2, "t1": t1,
-                                    "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
-                                })
-
-    for wmax in [12.0]:
-        for tmax in [avail_tmax[0]]:
-            for qmax in [150.0, 180.0]:
-                for dchi2 in [25.0, 36.0, 49.0]:
-                    for z2 in [4.5, 5.0, 5.5, 6.0, 6.5]:
-                        for z1 in [4.5, 5.0, 6.0]:
-                            candidates.append({
-                                "name": f"S2_dc{int(dchi2)}_z2_{z2}_z1_{z1}_Q{int(qmax)}_w{int(wmax)}",
-                                "strategy": "S2", "allow_2hit": True, "dchi2": dchi2, "z2": z2, "z1": z1,
-                                "t2_floor": 1.5, "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
-                            })
-
     def _pack_candidate_row(wp: dict[str, Any], sig_m: dict[str, float], bkg_m: dict[str, Any]) -> dict[str, Any]:
         s_rec = sig_m["S_rec_336fb"]
         b_c = bkg_m["B_tot_central"]
@@ -4097,191 +4650,325 @@ def main() -> None:
             "B_UL90_over_Srec_pct": round(b_ul90_over_srec, 3),
         }
 
+    def _prepare_one_candidate(wp: dict[str, Any]) -> tuple[dict[str, float], dict[str, Any], dict[str, float]]:
+        gm = eval_wp_mask(mc, wp)
+        sig_m = _quick_signal_and_matched_g4(wp, gm_precomputed=gm)
+        kw, meta = bkg_eng.build_wp_counts_kwargs(wp, strict_edges=True, run_zero_genie=True, gm_precomputed=gm)
+        return sig_m, kw, meta
+
     def _eval_one_candidate(wp: dict[str, Any]) -> dict[str, Any]:
-        sig_m = _quick_signal_and_matched_g4(wp)
-        bkg_m = bkg_eng.evaluate(wp, strict_edges=True)
+        sig_m, kw, meta = _prepare_one_candidate(wp)
+        bkg_m = bkg_eng.finalize_eval_result(evaluate_wp_from_counts(**kw), meta)
         return _pack_candidate_row(wp, sig_m, bkg_m)
 
     t_51_0 = time.perf_counter()
-    if use_gpu_likelihood and tbl_gpu_mod is not None:
-        sig_list = [_quick_signal_and_matched_g4(wp) for wp in candidates]
-        kw_meta_list = [bkg_eng.build_wp_counts_kwargs(wp, strict_edges=True, run_zero_genie=True) for wp in candidates]
-        raw_bkg_list = tbl_gpu_mod.evaluate_wp_batch_from_counts(
-            [km[0] for km in kw_meta_list],
-            device=torch_device,
-            batch_size=args.gpu_batch_size,
-            run_zero_genie=True,
-        )
-        grid_rows = [
-            _pack_candidate_row(wp, sig_m, bkg_eng.finalize_eval_result(res, meta))
-            for wp, sig_m, res, (_, meta) in zip(candidates, sig_list, raw_bkg_list, kw_meta_list)
-        ]
-    elif args.workers > 1 and len(candidates) > 1:
-        _T5_FORK_CTX["eval_one_candidate"] = _eval_one_candidate
-        try:
-            with multiprocessing.get_context("fork").Pool(processes=max(1, min(args.workers, len(candidates)))) as pool:
-                grid_rows = pool.map(_t5_eval_candidate_worker, candidates, chunksize=8)
-        finally:
-            _T5_FORK_CTX.clear()
-    else:
-        grid_rows = [_eval_one_candidate(wp) for wp in candidates]
-
-    # Now that Task 5.1's POSIX fork pool has exited, safely resolve XGBoost/CUDA device ONCE
-    if not device_resolved:
+    resolved_lik_backend = lik_backend_req
+    prev_frozen_meta: dict[str, Any] = {}
+    if args.skip_wp_scan:
+        prev_frozen_meta = load_frozen_wps_from_json(args.frozen_wps_json)
+        fwps = prev_frozen_meta["frozen_wps"]
+        wp_s0 = fwps["S0"]
+        wp_primary = fwps["WP_Primary"]
+        wp_strict = fwps["WP_Strict"]
+        wp_s2 = fwps["WP_S2"]
+        frozen_4 = [wp_s0, wp_primary, wp_strict, wp_s2]
+        prep_4 = [_prepare_one_candidate(wp) for wp in frozen_4]
         xgb_device, torch_device = resolve_compute_device(args.device, probe_xgb_cuda=True)
         device_resolved = True
-        print(f"[Device] Post-fork resolved: xgb_device={xgb_device}, torch_device={torch_device}", flush=True)
+        raw_bkg_4, resolved_lik_backend = evaluate_wp_batch_fast_dispatch(
+            [p[1] for p in prep_4],
+            likelihood_backend=lik_backend_req,
+            likelihood_device=lik_device_req,
+            run_zero_genie=True,
+            gpu_mod=tbl_gpu_mod,
+            gpu_device=torch_device,
+            gpu_batch_size=args.gpu_batch_size,
+        )
+        frozen_bkg_by_name = {
+            wp["name"]: bkg_eng.finalize_eval_result(res, meta)
+            for wp, (_, _, meta), res in zip(frozen_4, prep_4, raw_bkg_4)
+        }
+        grid_rows = [
+            _pack_candidate_row(wp, sig_m, frozen_bkg_by_name[wp["name"]])
+            for wp, (sig_m, _, _) in zip(frozen_4, prep_4)
+        ]
+        s1_frontier = {
+            "meets_budget": prev_frozen_meta["s1_frontier_meets_budget"],
+            "bottleneck_component": prev_frozen_meta["s1_frontier_bottleneck"],
+        }
+        best_s1_row = next(r for r in grid_rows if r["name"] == wp_primary["name"])
+        print(
+            f"[Task 5.1 SKIPPED] Loaded 4 frozen WPs from {args.frozen_wps_json} in "
+            f"{time.perf_counter() - t_51_0:.2f}s (backend={resolved_lik_backend}): "
+            f"Primary={wp_primary['name']} (S_rec={best_s1_row['S_rec_336fb']:.2f}, B_UL90={best_s1_row['B_tot_UL90']:.3f})",
+            flush=True,
+        )
+    else:
+        wp_s0 = {"name": "S0_baseline", "strategy": "S0", "wmax": 12.0, "q2hit_max": 180.0, "tmax": avail_tmax[0]}
+        candidates = [wp_s0]
 
-    write_tsv(out_dir / "s0_s1_s2_grid_scan.tsv", grid_rows)
-    print(f"[Task 5.1] Evaluated {len(grid_rows)} candidate working points in {time.perf_counter() - t_51_0:.2f}s (workers={args.workers}, gpu_likelihood={use_gpu_likelihood}).", flush=True)
+        first_data_hm = next(iter(data_agg["hists"].values()), {})
+        wmax_grid = [10.0, 12.0, 16.0] if "h_den_sr_u_w10p0" in first_data_hm else [12.0, 16.0]
+        for wmax in wmax_grid:
+            for tmax in avail_tmax:
+                for t1 in [2.5, 3.0, 3.5, 4.0]:
+                    candidates.append({
+                        "name": f"S1_1hitOnly_t1_{t1}_w{int(wmax)}_tm{int(tmax)}",
+                        "strategy": "S1", "allow_2hit": False, "allow_1hit": True, "enable_1hit": True,
+                        "t2": 99.0, "t1": t1, "q2hit_max": 0.0, "wmax": wmax, "tmax": tmax,
+                    })
+                for drop2526 in [False, True]:
+                    dtag = "no2526_" if drop2526 else ""
+                    for qmax in [130.0, 150.0, 180.0, 1e9]:
+                        for t2 in [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0]:
+                            candidates.append({
+                                "name": f"S1_2hitOnly_{dtag}t2_{t2}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
+                                "strategy": "S1", "allow_2hit": True, "allow_1hit": False, "enable_1hit": False,
+                                "drop_2526_2hit": drop2526, "t2": t2, "t1": 99.0,
+                                "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
+                            })
+                            if t2 <= 5.0:
+                                for t1 in [2.5, 3.0, 3.5, 4.0]:
+                                    candidates.append({
+                                        "name": f"S1_{dtag}t2_{t2}_t1_{t1}_Q{int(qmax) if qmax<1e8 else 'inf'}_w{int(wmax)}_tm{int(tmax)}",
+                                        "strategy": "S1", "allow_2hit": True, "allow_1hit": True, "enable_1hit": True,
+                                        "drop_2526_2hit": drop2526, "t2": t2, "t1": t1,
+                                        "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
+                                    })
 
-    # Gate strictly on B_tot_UL90 via select_zero_muon_frontier (NEVER clipped B_tot point estimate!)
-    s1_pool = [r for r in grid_rows if r["strategy"] == "S1" and r["drop_2526_2hit"] == 0]
-    s1_frontier = select_zero_muon_frontier(s1_pool, ul90_budget=args.ul90_budget, min_s_rec=50.0, s_key="S_rec_336fb")
-    best_s1_row = s1_frontier["best_in_budget"] if s1_frontier["best_in_budget"] is not None else s1_frontier["min_ul90_candidate"]
-    wp_primary = next(c for c in candidates if c["name"] == best_s1_row["name"])
+        for wmax in [12.0]:
+            for tmax in [avail_tmax[0]]:
+                for qmax in [150.0, 180.0]:
+                    for dchi2 in [25.0, 36.0, 49.0]:
+                        for z2 in [4.5, 5.0, 5.5, 6.0, 6.5]:
+                            for z1 in [4.5, 5.0, 6.0]:
+                                candidates.append({
+                                    "name": f"S2_dc{int(dchi2)}_z2_{z2}_z1_{z1}_Q{int(qmax)}_w{int(wmax)}",
+                                    "strategy": "S2", "allow_2hit": True, "dchi2": dchi2, "z2": z2, "z1": z1,
+                                    "t2_floor": 1.5, "q2hit_max": qmax, "wmax": wmax, "tmax": tmax,
+                                })
 
-    strict_pool = [
-        r for r in s1_pool
-        if r["param1"] >= best_s1_row["param1"] and r["param2"] >= best_s1_row["param2"]
-        and r["wmax"] <= 12.0 and r["tmax"] <= 16.0 and r["q2hit_max"] <= 150.0
-    ]
-    strict_frontier = select_zero_muon_frontier(strict_pool or s1_pool, ul90_budget=min(0.10, args.ul90_budget), min_s_rec=45.0, s_key="S_rec_336fb")
-    best_strict_row = strict_frontier["best_in_budget"] if strict_frontier["best_in_budget"] is not None else strict_frontier["min_ul90_candidate"]
-    wp_strict = next(c for c in candidates if c["name"] == best_strict_row["name"])
+        # Pure-NumPy fork prep BEFORE any OpenMP/CUDA initialization (zero fork-after-OMP/CUDA hazard!)
+        if lik_backend_req == "scipy" and args.workers > 1 and len(candidates) > 1:
+            _T5_FORK_CTX["eval_one_candidate"] = _eval_one_candidate
+            try:
+                with multiprocessing.get_context("fork").Pool(processes=max(1, min(args.workers, len(candidates)))) as pool:
+                    grid_rows = pool.map(_t5_eval_candidate_worker, candidates, chunksize=8)
+            finally:
+                _T5_FORK_CTX.clear()
+            resolved_lik_backend = "scipy"
+            frozen_bkg_by_name = {}
+        else:
+            if args.workers > 1 and len(candidates) > 1:
+                _T5_FORK_CTX["prepare_one_candidate"] = _prepare_one_candidate
+                try:
+                    with multiprocessing.get_context("fork").Pool(processes=max(1, min(args.workers, len(candidates)))) as pool:
+                        prep_list = pool.map(_t5_prepare_candidate_worker, candidates, chunksize=8)
+                finally:
+                    _T5_FORK_CTX.clear()
+            else:
+                prep_list = [_prepare_one_candidate(wp) for wp in candidates]
 
-    s2_pool = [r for r in grid_rows if r["strategy"] == "S2"]
-    s2_frontier = select_zero_muon_frontier(s2_pool, ul90_budget=args.ul90_budget, min_s_rec=50.0, s_key="S_rec_336fb")
-    best_s2_row = s2_frontier["best_in_budget"] if s2_frontier["best_in_budget"] is not None else s2_frontier["min_ul90_candidate"]
-    wp_s2 = next(c for c in candidates if c["name"] == best_s2_row["name"])
+            # Post-fork: safely resolve CUDA/XGBoost device ONCE before batched likelihood & ML
+            xgb_device, torch_device = resolve_compute_device(args.device, probe_xgb_cuda=True)
+            device_resolved = True
+            print(f"[Device] Post-fork resolved: xgb_device={xgb_device}, torch_device={torch_device}", flush=True)
 
-    print(
-        f"[WP Freeze] Primary: {wp_primary['name']} (S_rec={best_s1_row['S_rec_336fb']:.2f}, "
-        f"B_c={best_s1_row['B_tot_central']:.3f}, B_UL90={best_s1_row['B_tot_UL90']:.3f}, "
-        f"B_UL95={best_s1_row['B_tot_UL95']:.3f}, meets_budget={s1_frontier['meets_budget']}, bottleneck={s1_frontier['bottleneck_component']})",
-        flush=True,
-    )
+            t_lik51_0 = time.perf_counter()
+            raw_bkg_list, resolved_lik_backend = evaluate_wp_batch_fast_dispatch(
+                [p[1] for p in prep_list],
+                likelihood_backend=lik_backend_req,
+                likelihood_device=lik_device_req,
+                run_zero_genie=True,
+                gpu_mod=tbl_gpu_mod,
+                gpu_device=torch_device,
+                gpu_batch_size=args.gpu_batch_size,
+            )
+            print(
+                f"[Task 5.1] Batched {len(candidates)} WP likelihoods via backend={resolved_lik_backend} "
+                f"in {time.perf_counter() - t_lik51_0:.2f}s.",
+                flush=True,
+            )
+            frozen_bkg_by_name = {}
+            grid_rows = []
+            for wp, (sig_m, _, meta), res in zip(candidates, prep_list, raw_bkg_list):
+                fin = bkg_eng.finalize_eval_result(res, meta)
+                frozen_bkg_by_name[wp["name"]] = fin
+                grid_rows.append(_pack_candidate_row(wp, sig_m, fin))
+
+        if not device_resolved:
+            xgb_device, torch_device = resolve_compute_device(args.device, probe_xgb_cuda=True)
+            device_resolved = True
+            print(f"[Device] Post-fork resolved: xgb_device={xgb_device}, torch_device={torch_device}", flush=True)
+
+        write_tsv(out_dir / "s0_s1_s2_grid_scan.tsv", grid_rows)
+        print(
+            f"[Task 5.1] Evaluated {len(grid_rows)} candidate working points in {time.perf_counter() - t_51_0:.2f}s "
+            f"(workers={args.workers}, backend={resolved_lik_backend}).",
+            flush=True,
+        )
+
+        # Gate strictly on B_tot_UL90 via select_zero_muon_frontier (NEVER clipped B_tot point estimate!)
+        s1_pool = [r for r in grid_rows if r["strategy"] == "S1" and r["drop_2526_2hit"] == 0]
+        s1_frontier = select_zero_muon_frontier(s1_pool, ul90_budget=args.ul90_budget, min_s_rec=50.0, s_key="S_rec_336fb")
+        best_s1_row = s1_frontier["best_in_budget"] if s1_frontier["best_in_budget"] is not None else s1_frontier["min_ul90_candidate"]
+        wp_primary = next(c for c in candidates if c["name"] == best_s1_row["name"])
+
+        strict_pool = [
+            r for r in s1_pool
+            if r["param1"] >= best_s1_row["param1"] and r["param2"] >= best_s1_row["param2"]
+            and r["wmax"] <= 12.0 and r["tmax"] <= 16.0 and r["q2hit_max"] <= 150.0
+        ]
+        strict_frontier = select_zero_muon_frontier(strict_pool or s1_pool, ul90_budget=min(0.10, args.ul90_budget), min_s_rec=45.0, s_key="S_rec_336fb")
+        best_strict_row = strict_frontier["best_in_budget"] if strict_frontier["best_in_budget"] is not None else strict_frontier["min_ul90_candidate"]
+        wp_strict = next(c for c in candidates if c["name"] == best_strict_row["name"])
+
+        s2_pool = [r for r in grid_rows if r["strategy"] == "S2"]
+        s2_frontier = select_zero_muon_frontier(s2_pool, ul90_budget=args.ul90_budget, min_s_rec=50.0, s_key="S_rec_336fb")
+        best_s2_row = s2_frontier["best_in_budget"] if s2_frontier["best_in_budget"] is not None else s2_frontier["min_ul90_candidate"]
+        wp_s2 = next(c for c in candidates if c["name"] == best_s2_row["name"])
+
+        print(
+            f"[WP Freeze] Primary: {wp_primary['name']} (S_rec={best_s1_row['S_rec_336fb']:.2f}, "
+            f"B_c={best_s1_row['B_tot_central']:.3f}, B_UL90={best_s1_row['B_tot_UL90']:.3f}, "
+            f"B_UL95={best_s1_row['B_tot_UL95']:.3f}, meets_budget={s1_frontier['meets_budget']}, bottleneck={s1_frontier['bottleneck_component']})",
+            flush=True,
+        )
 
     # -----------------------------------------------------------------------
     # 2. Task 5.2: S3 Matched Delayed Support, True Weights & 5x4 Nested CV
     # -----------------------------------------------------------------------
-    t_sr_cr_tot = bkg_eng.sr_prompt_tot / max(bkg_eng.geom_prompt_tot, 1.0)
-    t_sr_cr_rel_err = math.hypot(
-        1.0 / math.sqrt(max(bkg_eng.sr_prompt_tot, 1.0)),
-        1.0 / math.sqrt(max(bkg_eng.geom_prompt_tot, 1.0)),
-    )
-    act0_s3_d, act1_s3_d, n_act_s3_d = _zone_a_mask(dev, mode="era")
-    m_d_geom_1h_s3 = bkg_eng.m_d_geom & (n_act_s3_d == 1)
-    n_cr_1h0_prompt_s3 = float(np.count_nonzero(m_d_geom_1h_s3 & act0_s3_d))
-    n_cr_1h1_prompt_s3 = float(np.count_nonzero(m_d_geom_1h_s3 & act1_s3_d))
-    s3_tmax_acc = 18.0 if np.any(np.abs(bkg_eng.t_edges - 18.0) <= 1e-9) else float(bkg_eng.t_edges[-1])
-    acc_b1_s3 = 0.0
-    acc_eu_s3 = 0.0
-    for hm in bkg_eng.data_agg["hists"].values():
-        if "h_acc_b1_vn0_w16p0" in hm:
-            acc_b1_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_b1_vn0_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
-            acc_b1_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_b1_vn1_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
-            acc_eu_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_eu_vn0_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
-            acc_eu_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_eu_vn1_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
-    s3_res = run_s3_nested_cv_evaluation(
-        mc=mc, w_nom=w_nom, m_fid_sr=m_fid_sr, dev=dev, fev=fev,
-        t_sr_cr_tot=t_sr_cr_tot, t_sr_cr_rel_err=t_sr_cr_rel_err,
-        edge_vn_tot=bkg_eng.edge_vn_tot, n_outer=5, n_inner=4, n_threads=args.workers,
-        num_boost_round=250, wmax=16.0, tmax=18.0, q2hit_max=180.0, ul90_budget=args.ul90_budget,
-        device=xgb_device,
-        use_gpu_likelihood=use_gpu_likelihood,
-        gpu_likelihood_device=torch_device,
-        gpu_batch_size=args.gpu_batch_size,
-        b1_b5_base_kwargs={
-            "n_sr_1hit_prompt_0": bkg_eng.sr_1hit0_tot,
-            "n_sr_1hit_prompt_1": bkg_eng.sr_1hit1_tot,
-            "n_cr_1hit_prompt_0": n_cr_1h0_prompt_s3,
-            "n_cr_1hit_prompt_1": n_cr_1h1_prompt_s3,
-            "n_sr_za_obs": bkg_eng.sr_za_era_tot,
-            "mu_sr_za_genie": bkg_eng.genie_sr_za,
-            "mu_sr_za_genie_sumw2": bkg_eng.genie_sr_za_err ** 2,
-            "n_acc_hits_beam1": acc_b1_s3,
-            "n_acc_denom_beam1": max(bkg_eng.acc_denom_b1, 1.0),
-            "n_acc_hits_emp_unp": acc_eu_s3,
-            "n_acc_denom_emp_unp": max(bkg_eng.acc_denom_eu, 1.0),
-        },
-    )
-    s3_best_thr = float(s3_res["best_thr"])
-    wp_s3 = {
-        "name": f"S3_GBDT_thr_{s3_best_thr:.4f}",
-        "strategy": "S3",
-        "thr": s3_best_thr,
-        "wmax": 16.0,
-        "tmax": 18.0,
-        "q2hit_max": 180.0,
-        "score_fn": s3_res["score_with_heldout_models"],
-        "thr_fn": s3_res["threshold_for_events"],
-    }
-    s3_score_mc = s3_res["s3_score_mc"]
+    s3_res: dict[str, Any] | None = None
+    wp_s3: dict[str, Any] | None = None
+    s3_best_thr: float = 0.0
+    s3_g4_spread_pct: float = 0.0
+    s3_cv_rows: list[dict[str, Any]] = []
+    s3_roc_rows: list[dict[str, Any]] = []
 
-    # Matched G4 spread for S3 using held-out outer models & held-out fold thresholds (never OOF-retuned median threshold!)
-    s3_g4_22 = []
-    s3_g4_24 = []
-    for g4 in G4_MODELS:
-        w22, m22 = g4_matched_masks_2223[g4]
-        w24, m24 = g4_matched_masks_24no[g4]
-        sub22_s3 = {k: v[m22] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
-        sub24_s3 = {k: v[m24] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
-        sc22 = s3_res["score_with_heldout_models"](sub22_s3, "genie")
-        sc24 = s3_res["score_with_heldout_models"](sub24_s3, "genie")
-        thr22 = s3_res["threshold_for_events"](sub22_s3, "genie")
-        thr24 = s3_res["threshold_for_events"](sub24_s3, "genie")
-        sup22 = build_s3_support_mask({k: v[m22] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
-        sup24 = build_s3_support_mask({k: v[m24] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
-        s0_22 = eval_wp_mask({k: v[m22] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-        s0_24 = eval_wp_mask({k: v[m24] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-        s3_g4_22.append(float(np.sum(w22[m22][s0_22 | (sup22 & (sc22 >= thr22))])))
-        s3_g4_24.append(float(np.sum(w24[m24][s0_24 | (sup24 & (sc24 >= thr24))])))
-
-    s3_cn_md = []
-    for g4 in G4_ALT_MODELS:
-        wcn_m, mcn_m = g4_matched_masks_24cn_md[g4]
-        subcn_s3 = {k: v[mcn_m] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
-        sccn = s3_res["score_with_heldout_models"](subcn_s3, "genie")
-        thrcn = s3_res["threshold_for_events"](subcn_s3, "genie")
-        supcn = build_s3_support_mask({k: v[mcn_m] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
-        s0_cn = eval_wp_mask({k: v[mcn_m] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-        s3_cn_md.append(float(np.sum(wcn_m[mcn_m][s0_cn | (supcn & (sccn >= thrcn))])))
-    subcn_nom_s3 = {k: v[mcn_nom] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
-    sccn_nom = s3_res["score_with_heldout_models"](subcn_nom_s3, "genie")
-    thrcn_nom = s3_res["threshold_for_events"](subcn_nom_s3, "genie")
-    supcn_nom = build_s3_support_mask({k: v[mcn_nom] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
-    s0_cn_nom = eval_wp_mask({k: v[mcn_nom] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
-    s3_cn_nom_y = float(np.sum(wcn_nom[mcn_nom][s0_cn_nom | (supcn_nom & (sccn_nom >= thrcn_nom))]))
-    mean_s3_cn_md = float(np.mean(s3_cn_md)) if s3_cn_md else 1.0
-    s3_matched_tot = [
-        s3_g4_22[i] + s3_g4_24[i] + (s3_cn_nom_y if i == 0 else s3_cn_nom_y * (s3_cn_md[i - 1] / max(mean_s3_cn_md, 1e-9)))
-        for i in range(len(G4_MODELS))
-    ]
-    s3_g4_spread_pct = (max(s3_matched_tot) - min(s3_matched_tot)) / max(np.mean(s3_matched_tot), 1.0) * 100.0
-
-    s3_cv_rows = [
-        {
-            "feature": fn,
-            "gain_importance": round(float(imp), 5),
-            "auc_delayed_support": round(s3_res["auc_delayed_support"], 5),
-            "auc_delayed_logreg": round(s3_res["auc_delayed_logreg"], 5),
-            "auc_full_zoneb_reference": round(s3_res["auc_full_zoneb_reference"], 5),
-            "s3_wall_s": round(s3_res["s3_wall_s"], 3),
+    if not args.skip_wp_scan:
+        t_sr_cr_tot = bkg_eng.sr_prompt_tot / max(bkg_eng.geom_prompt_tot, 1.0)
+        t_sr_cr_rel_err = math.hypot(
+            1.0 / math.sqrt(max(bkg_eng.sr_prompt_tot, 1.0)),
+            1.0 / math.sqrt(max(bkg_eng.geom_prompt_tot, 1.0)),
+        )
+        act0_s3_d, act1_s3_d, n_act_s3_d = _zone_a_mask(dev, mode="era")
+        m_d_geom_1h_s3 = bkg_eng.m_d_geom & (n_act_s3_d == 1)
+        n_cr_1h0_prompt_s3 = float(np.count_nonzero(m_d_geom_1h_s3 & act0_s3_d))
+        n_cr_1h1_prompt_s3 = float(np.count_nonzero(m_d_geom_1h_s3 & act1_s3_d))
+        s3_tmax_acc = 18.0 if np.any(np.abs(bkg_eng.t_edges - 18.0) <= 1e-9) else float(bkg_eng.t_edges[-1])
+        acc_b1_s3 = 0.0
+        acc_eu_s3 = 0.0
+        for hm in bkg_eng.data_agg["hists"].values():
+            if "h_acc_b1_vn0_w16p0" in hm:
+                acc_b1_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_b1_vn0_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+                acc_b1_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_b1_vn1_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+                acc_eu_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_eu_vn0_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+                acc_eu_s3 += float(np.sum(integrate_hist_exact(hm["h_acc_eu_vn1_w16p0"][:, :5], bkg_eng.t_edges, 1.5, s3_tmax_acc, axis=0)))
+        s3_res = run_s3_nested_cv_evaluation(
+            mc=mc, w_nom=w_nom, m_fid_sr=m_fid_sr, dev=dev, fev=fev,
+            t_sr_cr_tot=t_sr_cr_tot, t_sr_cr_rel_err=t_sr_cr_rel_err,
+            edge_vn_tot=bkg_eng.edge_vn_tot, n_outer=5, n_inner=4, n_threads=args.workers,
+            num_boost_round=250, wmax=16.0, tmax=18.0, q2hit_max=180.0, ul90_budget=args.ul90_budget,
+            device=xgb_device,
+            use_gpu_likelihood=use_gpu_likelihood,
+            gpu_likelihood_device=torch_device,
+            gpu_batch_size=args.gpu_batch_size,
+            likelihood_backend=lik_backend_req,
+            likelihood_device=lik_device_req,
+            b1_b5_base_kwargs={
+                "n_sr_1hit_prompt_0": bkg_eng.sr_1hit0_tot,
+                "n_sr_1hit_prompt_1": bkg_eng.sr_1hit1_tot,
+                "n_cr_1hit_prompt_0": n_cr_1h0_prompt_s3,
+                "n_cr_1hit_prompt_1": n_cr_1h1_prompt_s3,
+                "n_sr_za_obs": bkg_eng.sr_za_era_tot,
+                "mu_sr_za_genie": bkg_eng.genie_sr_za,
+                "mu_sr_za_genie_sumw2": bkg_eng.genie_sr_za_err ** 2,
+                "n_acc_hits_beam1": acc_b1_s3,
+                "n_acc_denom_beam1": max(bkg_eng.acc_denom_b1, 1.0),
+                "n_acc_hits_emp_unp": acc_eu_s3,
+                "n_acc_denom_emp_unp": max(bkg_eng.acc_denom_eu, 1.0),
+            },
+        )
+        s3_best_thr = float(s3_res["best_thr"])
+        wp_s3 = {
+            "name": f"S3_GBDT_thr_{s3_best_thr:.4f}",
+            "strategy": "S3",
+            "thr": s3_best_thr,
+            "wmax": 16.0,
+            "tmax": 18.0,
+            "q2hit_max": 180.0,
+            "score_fn": s3_res["score_with_heldout_models"],
+            "thr_fn": s3_res["threshold_for_events"],
         }
-        for fn, imp in zip(S3_FEATURES, s3_res["feat_importances"])
-    ]
-    write_tsv(out_dir / "s3_cv_benchmark.tsv", s3_cv_rows)
-    write_tsv(out_dir / "s3_roc_scan.tsv", s3_res["roc_rows"])
-    print(
-        f"[Task 5.2 S3 Nested 5x4] AUC_delayed={s3_res['auc_delayed_support']:.4f} (ref_full={s3_res['auc_full_zoneb_reference']:.4f}), "
-        f"thr_med={s3_best_thr:.4f}, B_UL90={s3_res['nested_eval_row']['B_tot_UL90']:.4f}, matched_G4_spread={s3_g4_spread_pct:.2f}%",
-        flush=True,
-    )
+
+        # Matched G4 spread for S3 using held-out outer models & held-out fold thresholds (never OOF-retuned median threshold!)
+        s3_g4_22 = []
+        s3_g4_24 = []
+        for g4 in G4_MODELS:
+            w22, m22 = g4_matched_masks_2223[g4]
+            w24, m24 = g4_matched_masks_24no[g4]
+            sub22_s3 = {k: v[m22] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+            sub24_s3 = {k: v[m24] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+            sc22 = s3_res["score_with_heldout_models"](sub22_s3, "genie")
+            sc24 = s3_res["score_with_heldout_models"](sub24_s3, "genie")
+            thr22 = s3_res["threshold_for_events"](sub22_s3, "genie")
+            thr24 = s3_res["threshold_for_events"](sub24_s3, "genie")
+            sup22 = build_s3_support_mask({k: v[m22] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
+            sup24 = build_s3_support_mask({k: v[m24] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
+            s0_22 = eval_wp_mask({k: v[m22] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
+            s0_24 = eval_wp_mask({k: v[m24] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
+            s3_g4_22.append(float(np.sum(w22[m22][s0_22 | (sup22 & (sc22 >= thr22))])))
+            s3_g4_24.append(float(np.sum(w24[m24][s0_24 | (sup24 & (sc24 >= thr24))])))
+
+        s3_cn_md = []
+        for g4 in G4_ALT_MODELS:
+            wcn_m, mcn_m = g4_matched_masks_24cn_md[g4]
+            subcn_s3 = {k: v[mcn_m] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+            sccn = s3_res["score_with_heldout_models"](subcn_s3, "genie")
+            thrcn = s3_res["threshold_for_events"](subcn_s3, "genie")
+            supcn = build_s3_support_mask({k: v[mcn_m] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
+            s0_cn = eval_wp_mask({k: v[mcn_m] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
+            s3_cn_md.append(float(np.sum(wcn_m[mcn_m][s0_cn | (supcn & (sccn >= thrcn))])))
+        subcn_nom_s3 = {k: v[mcn_nom] for k, v in mc.items() if k in ("run", "eventID") or k in S3_FEATURES}
+        sccn_nom = s3_res["score_with_heldout_models"](subcn_nom_s3, "genie")
+        thrcn_nom = s3_res["threshold_for_events"](subcn_nom_s3, "genie")
+        supcn_nom = build_s3_support_mask({k: v[mcn_nom] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down")}, wmax=16.0, tmax=18.0, q2hit_max=180.0)["support"]
+        s0_cn_nom = eval_wp_mask({k: v[mcn_nom] for k, v in mc.items() if k in ("flags", "q0_raw", "q1_raw", "q0_red", "q1_red", "dt0", "dt1", "w0", "w1", "t0_down", "chi2_ndof_down", "pull0", "pull1", "dchi2_back", "run", "eventID")}, wp_s0)["s0"]
+        s3_cn_nom_y = float(np.sum(wcn_nom[mcn_nom][s0_cn_nom | (supcn_nom & (sccn_nom >= thrcn_nom))]))
+        mean_s3_cn_md = float(np.mean(s3_cn_md)) if s3_cn_md else 1.0
+        s3_matched_tot = [
+            s3_g4_22[i] + s3_g4_24[i] + (s3_cn_nom_y if i == 0 else s3_cn_nom_y * (s3_cn_md[i - 1] / max(mean_s3_cn_md, 1e-9)))
+            for i in range(len(G4_MODELS))
+        ]
+        s3_g4_spread_pct = (max(s3_matched_tot) - min(s3_matched_tot)) / max(np.mean(s3_matched_tot), 1.0) * 100.0
+
+        s3_cv_rows = [
+            {
+                "feature": fn,
+                "gain_importance": round(float(imp), 5),
+                "auc_delayed_support": round(s3_res["auc_delayed_support"], 5),
+                "auc_delayed_logreg": round(s3_res["auc_delayed_logreg"], 5),
+                "auc_full_zoneb_reference": round(s3_res["auc_full_zoneb_reference"], 5),
+                "s3_wall_s": round(s3_res["s3_wall_s"], 3),
+            }
+            for fn, imp in zip(S3_FEATURES, s3_res["feat_importances"])
+        ]
+        s3_roc_rows = s3_res["roc_rows"]
+        write_tsv(out_dir / "s3_cv_benchmark.tsv", s3_cv_rows)
+        write_tsv(out_dir / "s3_roc_scan.tsv", s3_roc_rows)
+        print(
+            f"[Task 5.2 S3 Nested 5x4] AUC_delayed={s3_res['auc_delayed_support']:.4f} (ref_full={s3_res['auc_full_zoneb_reference']:.4f}), "
+            f"thr_med={s3_best_thr:.4f}, B_UL90={s3_res['nested_eval_row']['B_tot_UL90']:.4f}, matched_G4_spread={s3_g4_spread_pct:.2f}%",
+            flush=True,
+        )
+    else:
+        wp_s3 = prev_frozen_meta.get("frozen_wps", {}).get("S3_GBDT")
+        print("[Task 5.2 S3 SKIPPED] Running fast 30-bin unfolding & cross-section on 4 frozen analytical WPs.", flush=True)
 
     # -----------------------------------------------------------------------
     # 3. Task 5.3: Full 30-Bin 2D Unfolding & Decoupled Systematic Covariance
     # -----------------------------------------------------------------------
+    t_53_0 = time.perf_counter()
     y_mu_nom, qop_nom, reco_b30_nom = reco_bin30_arrays(mc, los_sign=canon_sign)
     truth_b30 = mc[canon_tb_key]
 
@@ -4294,8 +4981,13 @@ def main() -> None:
     den30_tot = den30_box + den30_lead
     f_lead_30 = np.where(den30_tot > 0, den30_lead / np.maximum(den30_tot, 1e-12), 0.0)
 
-    def _build_wp_pass_with_var(
+    def _build_wp_pass_on_ev(
+        ev_d: dict[str, np.ndarray],
         wp: dict[str, Any],
+        *,
+        kin_ok_fixed: np.ndarray | None = None,
+        dt_old_term_fixed: np.ndarray | None = None,
+        rb30_fixed: np.ndarray | None = None,
         dt_shift: float = 0.0,
         dt0_shift: float = 0.0,
         dt1_shift: float = 0.0,
@@ -4314,50 +5006,66 @@ def main() -> None:
         rvn_max: float = 120.0,
         misalign_sig: float = 0.0,
         los_sign_override: float | None = None,
-        run_subset_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        dt0_v = mc["dt0_cone75"] if use_cone75 else mc["dt0_unsmeared"] + smear_scale * (mc["dt0"] - mc["dt0_unsmeared"]) + dt_shift + dt0_shift
-        dt1_v = mc["dt1_cone75"] if use_cone75 else mc["dt1_unsmeared"] + smear_scale * (mc["dt1"] - mc["dt1_unsmeared"]) + dt_shift + dt1_shift
-        sig0_v = mc["sig_dt0_cone75"] if use_cone75 else mc["sig_dt0"]
-        sig1_v = mc["sig_dt1_cone75"] if use_cone75 else mc["sig_dt1"]
-        pull0_v = dt0_v / np.maximum(sig0_v, 0.05)
-        pull1_v = dt1_v / np.maximum(sig1_v, 0.05)
-
-        dt_old_term = np.where(np.isfinite(mc["dt0"]), (mc["dt0"] / np.maximum(mc["sig_dt0"], 0.05)) ** 2, 0.0) + \
-                      np.where(np.isfinite(mc["dt1"]), (mc["dt1"] / np.maximum(mc["sig_dt1"], 0.05)) ** 2, 0.0)
-        dt_new_term = np.where(np.isfinite(dt0_v), pull0_v ** 2, 0.0) + np.where(np.isfinite(dt1_v), pull1_v ** 2, 0.0)
-        dchi2_v = mc["dchi2_back"] + (dt_new_term - dt_old_term)
-
-        kin_ok, _ = fast_kin_sr_mask(
-            mc, v20_thr=v20_thr, tim_thr=tim_thr, ps_thr=ps_thr,
-            theta_max=theta_max, rmax_max=rmax_max, rift_max=rift_max, rvn_max=rvn_max,
-            misalign_sigma_qop=misalign_sig,
-        )
-        if run_subset_mask is not None:
-            kin_ok = kin_ok & run_subset_mask
-
-        eff_los = canon_sign if los_sign_override is None else float(los_sign_override)
-        if misalign_sig > 0.0:
-            qop_raw = mc["lead_q"] / np.maximum(mc["p0_gev"], 1.0)
-            qop_s = qop_raw + misalign_sig * mc["z_misalign"]
-            y_m, _, _ = reco_bin30_arrays(mc, los_sign=eff_los)
-            qop_prime = np.sign(qop_s) * (np.abs(qop_s) * 0.8)
-            ie_s = np.digitize(qop_prime, QOP_EDGES) - 1
-            iy_s = np.digitize(y_m, Y_EDGES) - 1
-            rb30 = np.where((iy_s >= 0) & (iy_s < 5) & (ie_s >= 0) & (ie_s < 6) & np.isfinite(qop_prime), iy_s * 6 + ie_s, -1)
-        elif los_sign_override is not None:
-            _, _, rb30 = reco_bin30_arrays(mc, los_sign=eff_los)
+        is_nom_timing = (not use_cone75) and (smear_scale == 1.0) and (dt_shift == 0.0) and (dt0_shift == 0.0) and (dt1_shift == 0.0)
+        if is_nom_timing:
+            dt0_v = ev_d["dt0"]
+            dt1_v = ev_d["dt1"]
+            sig0_v = ev_d["sig_dt0"]
+            sig1_v = ev_d["sig_dt1"]
+            pull0_v = ev_d["pull0"]
+            pull1_v = ev_d["pull1"]
+            dchi2_v = ev_d["dchi2_back"]
         else:
-            rb30 = reco_b30_nom
+            dt0_v = ev_d["dt0_cone75"] if use_cone75 else ev_d["dt0_unsmeared"] + smear_scale * (ev_d["dt0"] - ev_d["dt0_unsmeared"]) + dt_shift + dt0_shift
+            dt1_v = ev_d["dt1_cone75"] if use_cone75 else ev_d["dt1_unsmeared"] + smear_scale * (ev_d["dt1"] - ev_d["dt1_unsmeared"]) + dt_shift + dt1_shift
+            sig0_v = ev_d["sig_dt0_cone75"] if use_cone75 else ev_d["sig_dt0"]
+            sig1_v = ev_d["sig_dt1_cone75"] if use_cone75 else ev_d["sig_dt1"]
+            pull0_v = dt0_v / np.maximum(sig0_v, 0.05)
+            pull1_v = dt1_v / np.maximum(sig1_v, 0.05)
+            if dt_old_term_fixed is not None:
+                dt_old_term = dt_old_term_fixed
+            else:
+                dt_old_term = np.where(np.isfinite(ev_d["dt0"]), (ev_d["dt0"] / np.maximum(ev_d["sig_dt0"], 0.05)) ** 2, 0.0) + \
+                              np.where(np.isfinite(ev_d["dt1"]), (ev_d["dt1"] / np.maximum(ev_d["sig_dt1"], 0.05)) ** 2, 0.0)
+            dt_new_term = np.where(np.isfinite(dt0_v), pull0_v ** 2, 0.0) + np.where(np.isfinite(dt1_v), pull1_v ** 2, 0.0)
+            dchi2_v = ev_d["dchi2_back"] + (dt_new_term - dt_old_term)
+
+        if kin_ok_fixed is not None:
+            kin_ok = kin_ok_fixed
+        else:
+            kin_ok, _ = fast_kin_sr_mask(
+                ev_d, v20_thr=v20_thr, tim_thr=tim_thr, ps_thr=ps_thr,
+                theta_max=theta_max, rmax_max=rmax_max, rift_max=rift_max, rvn_max=rvn_max,
+                misalign_sigma_qop=misalign_sig,
+            )
+
+        if rb30_fixed is not None:
+            rb30 = rb30_fixed
+        else:
+            eff_los = canon_sign if los_sign_override is None else float(los_sign_override)
+            if misalign_sig > 0.0:
+                qop_raw = ev_d["lead_q"] / np.maximum(ev_d["p0_gev"], 1.0)
+                qop_s = qop_raw + misalign_sig * ev_d["z_misalign"]
+                y_m, _, _ = reco_bin30_arrays(ev_d, los_sign=eff_los)
+                qop_prime = np.sign(qop_s) * (np.abs(qop_s) * 0.8)
+                ie_s = np.digitize(qop_prime, QOP_EDGES) - 1
+                iy_s = np.digitize(y_m, Y_EDGES) - 1
+                rb30 = np.where((iy_s >= 0) & (iy_s < 5) & (ie_s >= 0) & (ie_s < 6) & np.isfinite(qop_prime), iy_s * 6 + ie_s, -1)
+            elif los_sign_override is not None:
+                _, _, rb30 = reco_bin30_arrays(ev_d, los_sign=eff_los)
+            else:
+                rb30 = reco_b30_nom
 
         wp_v = dict(wp)
         if wmax_shift != 0.0:
             wp_v["wmax"] = float(wp.get("wmax", 12.0)) + wmax_shift
 
         if wp_v["strategy"] == "S3":
-            _, _, nact = _zone_a_mask(mc, za_mode)
+            assert s3_res is not None
+            _, _, nact = _zone_a_mask(ev_d, za_mode)
             s3_sup = build_s3_support_mask(
-                mc,
+                ev_d,
                 wmax=float(wp_v.get("wmax", 16.0)),
                 tmax=float(wp_v.get("tmax", 18.0)),
                 q2hit_max=float(wp_v.get("q2hit_max", 180.0)) + q2_shift,
@@ -4367,16 +5075,16 @@ def main() -> None:
                 dt1_override=dt1_v,
             )
             m_s3_ev = kin_ok & s3_sup["support"]
-            s3_sc = np.zeros(len(mc["run"]), dtype=np.float64)
-            s3_thr_vec = np.ones(len(mc["run"]), dtype=np.float64)
+            s3_sc = np.zeros(len(ev_d["run"]), dtype=np.float64)
+            s3_thr_vec = np.ones(len(ev_d["run"]), dtype=np.float64)
             if np.any(m_s3_ev):
                 x_var = np.column_stack([
-                    mc["q0_raw"][m_s3_ev], mc["q1_raw"][m_s3_ev],
+                    ev_d["q0_raw"][m_s3_ev], ev_d["q1_raw"][m_s3_ev],
                     dt0_v[m_s3_ev], dt1_v[m_s3_ev], sig0_v[m_s3_ev], sig1_v[m_s3_ev],
-                    mc["w0"][m_s3_ev], mc["w1"][m_s3_ev],
-                    mc["chi2_ndof_down"][m_s3_ev], mc["r_vn"][m_s3_ev],
+                    ev_d["w0"][m_s3_ev], ev_d["w1"][m_s3_ev],
+                    ev_d["chi2_ndof_down"][m_s3_ev], ev_d["r_vn"][m_s3_ev],
                 ]).astype(np.float32)
-                sub_s3_ev = {k: v[m_s3_ev] for k, v in mc.items() if k in ("run", "eventID")}
+                sub_s3_ev = {k: v[m_s3_ev] for k, v in ev_d.items() if k in ("run", "eventID")}
                 s3_sc[m_s3_ev] = s3_res["score_with_heldout_models"](
                     sub_s3_ev,
                     "genie",
@@ -4387,37 +5095,164 @@ def main() -> None:
             sel = kin_ok & ((nact == 0) | zb)
         else:
             r = eval_wp_mask(
-                mc, wp_v, dt0_override=dt0_v, dt1_override=dt1_v,
-                pull0_override=pull0_v, pull1_override=pull1_v, dchi2_override=dchi2_v,
+                ev_d, wp_v,
+                dt0_override=None if is_nom_timing else dt0_v,
+                dt1_override=None if is_nom_timing else dt1_v,
+                pull0_override=None if is_nom_timing else pull0_v,
+                pull1_override=None if is_nom_timing else pull1_v,
+                dchi2_override=None if is_nom_timing else dchi2_v,
                 za_mode=za_mode, down_chi2_max=down_chi2_max, q2_shift=q2_shift,
             )
             sel = kin_ok & r["pass"]
             zb = kin_ok & r["zb"]
         return sel, zb, rb30
 
-    def _compute_2d_components(wp: dict[str, Any], rw: dict[int, float] = nom_run_w, **var_kw: Any) -> dict[str, Any]:
-        wg = _ev_weights(rw) if rw is not nom_run_w else w_nom
-        sel, zb, rb30 = _build_wp_pass_with_var(wp, **var_kw)
-        m_valid = sel & (wg > 0) & (rb30 >= 0)
-        m_sig = m_valid & (mc["genie_class"] == 1) & (truth_b30 >= 0)
-        Y_ik = np.zeros((30, 30), dtype=np.float64)
-        np.add.at(Y_ik, (rb30[m_sig], truth_b30[m_sig]), wg[m_sig])
-        B_nu_nonfid = np.bincount(rb30[m_valid & (mc["genie_class"] == 2)], weights=wg[m_valid & (mc["genie_class"] == 2)], minlength=30)
-        B_nu_other = np.bincount(rb30[m_valid & (mc["genie_class"] >= 3)], weights=wg[m_valid & (mc["genie_class"] >= 3)], minlength=30)
-        return {
-            "Y_ik": Y_ik,
-            "B_nu_nonfid": B_nu_nonfid,
-            "B_nu_other": B_nu_other,
-            "zb_yield": float(np.sum(wg[zb & (wg > 0) & (mc["genie_class"] == 1)])),
-        }
-
-    wp_suite = [
+    wp_suite: list[tuple[str, dict[str, Any]]] = [
         ("S0", wp_s0),
         ("WP_Primary", wp_primary),
         ("WP_Strict", wp_strict),
         ("WP_S2", wp_s2),
-        ("S3_GBDT", wp_s3),
     ]
+    if s3_res is not None and wp_s3 is not None:
+        wp_suite.append(("S3_GBDT", wp_s3))
+
+    # Precompute nominal selection masks ONCE across all WPs on full mc (for weight-only G4/Flux Jacobian)
+    kin_ok_nom_full, _ = fast_kin_sr_mask(mc)
+    sel_nom_by_wp: dict[str, np.ndarray] = {}
+    zb_nom_by_wp: dict[str, np.ndarray] = {}
+    wp_bitmask_nom_full = np.zeros(len(mc["run"]), dtype=np.uint64)
+    for wi_s, (lbl_s, wp_s) in enumerate(wp_suite):
+        sel_s, zb_s, _ = _build_wp_pass_on_ev(mc, wp_s, kin_ok_fixed=kin_ok_nom_full, rb30_fixed=reco_b30_nom)
+        sel_nom_by_wp[lbl_s] = sel_s
+        zb_nom_by_wp[lbl_s] = zb_s
+        wp_bitmask_nom_full |= (sel_s.astype(np.uint64) << np.uint64(wi_s))
+
+    # Build run-weight table for ALL 22 weight-only maps (1 nom + 15 G4 + 6 Flux) -> single-pass Jacobian!
+    weight_map_list: list[dict[int, float]] = [nom_run_w]
+    weight_map_col: dict[frozenset[tuple[int, float]], int] = {frozenset(nom_run_w.items()): 0}
+
+    def _register_rw(rw_d: dict[int, float]) -> int:
+        key = frozenset(rw_d.items())
+        if key not in weight_map_col:
+            weight_map_col[key] = len(weight_map_list)
+            weight_map_list.append(rw_d)
+        return weight_map_col[key]
+
+    for g4_m in G4_MODELS:
+        _register_rw(g4_wmaps[("2022_2023", g4_m)])
+        _register_rw(g4_wmaps[("2024_noCaloNu", g4_m)])
+    _register_rw(g4_wmaps[("2024_CaloNu", "FTFP_BERT")])
+    for g4_m in G4_ALT_MODELS:
+        _register_rw(g4_wmaps[("2024_CaloNu", g4_m)])
+    flux_names_order = ["EPOS_central", "SIBYLL", "QGSJET", "PythiaForward", "CharmMin", "CharmMax"]
+    flux_rw_cols: dict[str, int] = {}
+    flux_den30_by_name: dict[str, np.ndarray] = {}
+    for fname in flux_names_order:
+        rw_f: dict[int, float] = {}
+        den30_f = np.zeros(30, dtype=np.float64)
+        for geom in FLUX_VARIANTS:
+            r_map = flux_wmaps[(geom, fname)]
+            rw_f.update(r_map)
+            for rn, wt in r_map.items():
+                th = genie_agg["truth"][rn]
+                den30_f += wt * (th[canon_tbox_key] + th[canon_tlead_key])
+        flux_rw_cols[fname] = _register_rw(rw_f)
+        flux_den30_by_name[fname] = den30_f
+
+    uniq_runs_mc, run_idx_mc = np.unique(mc["run"], return_inverse=True)
+    run_weights_rk = np.zeros((len(uniq_runs_mc), len(weight_map_list)), dtype=np.float64)
+    run_to_uid = {int(r): i for i, r in enumerate(uniq_runs_mc.tolist())}
+    for col_i, rw_d in enumerate(weight_map_list):
+        for rn, wt in rw_d.items():
+            uid = run_to_uid.get(int(rn))
+            if uid is not None:
+                run_weights_rk[uid, col_i] = float(wt)
+
+    Y_all_wk, B_nf_all_wk, B_ot_all_wk = accumulate_30bin_jacobian_by_run(
+        wp_bitmask_nom_full,
+        reco_b30_nom,
+        truth_b30,
+        mc["genie_class"],
+        run_idx_mc,
+        run_weights_rk,
+        n_wps=len(wp_suite),
+    )
+
+    # Precompute nominal-only slice (9 nominal FTFP_BERT runs where w_nom > 0; ~7.5x smaller than full mc!)
+    # and shared kinematic/LOS/Misalignment masks ONCE for ALL Group B variations across all WPs!
+    nom_idx = np.flatnonzero(w_nom > 0)
+    mc_nom = {k: v[nom_idx] for k, v in mc.items() if k != "x_ml"}
+    w_nom_sub = w_nom[nom_idx]
+    rb30_nom_sub = reco_b30_nom[nom_idx]
+    tb30_nom_sub = truth_b30[nom_idx]
+    gc_nom_sub = mc["genie_class"][nom_idx]
+
+    dt_old_term_sub = (
+        np.where(np.isfinite(mc_nom["dt0"]), (mc_nom["dt0"] / np.maximum(mc_nom["sig_dt0"], 0.05)) ** 2, 0.0)
+        + np.where(np.isfinite(mc_nom["dt1"]), (mc_nom["dt1"] / np.maximum(mc_nom["sig_dt1"], 0.05)) ** 2, 0.0)
+    )
+    kin_ok_nom_sub = kin_ok_nom_full[nom_idx]
+    kin_ok_scint_up, _ = fast_kin_sr_mask(mc_nom, v20_thr=48.0, tim_thr=24.0, ps_thr=3.0)
+    kin_ok_scint_dn, _ = fast_kin_sr_mask(mc_nom, v20_thr=32.0, tim_thr=16.0, ps_thr=2.0)
+    kin_ok_th_up, _ = fast_kin_sr_mask(mc_nom, theta_max=26.0)
+    kin_ok_th_dn, _ = fast_kin_sr_mask(mc_nom, theta_max=24.0)
+    kin_ok_rmax_up, _ = fast_kin_sr_mask(mc_nom, rmax_max=96.0)
+    kin_ok_rmax_dn, _ = fast_kin_sr_mask(mc_nom, rmax_max=94.0)
+    kin_ok_rift_up, _ = fast_kin_sr_mask(mc_nom, rift_max=98.0)
+    kin_ok_rift_dn, _ = fast_kin_sr_mask(mc_nom, rift_max=92.0)
+    kin_ok_rvn_up, _ = fast_kin_sr_mask(mc_nom, rvn_max=125.0)
+    kin_ok_rvn_dn, _ = fast_kin_sr_mask(mc_nom, rvn_max=115.0)
+    kin_ok_mis, _ = fast_kin_sr_mask(mc_nom, misalign_sigma_qop=2.6e-4)
+
+    qop_raw_sub = mc_nom["lead_q"] / np.maximum(mc_nom["p0_gev"], 1.0)
+    qop_s_sub = qop_raw_sub + 2.6e-4 * mc_nom["z_misalign"]
+    qop_prime_sub = np.sign(qop_s_sub) * (np.abs(qop_s_sub) * 0.8)
+    ie_mis_sub = np.digitize(qop_prime_sub, QOP_EDGES) - 1
+    iy_mis_sub = np.digitize(y_mu_nom[nom_idx], Y_EDGES) - 1
+    rb30_mis_sub = np.where(
+        (iy_mis_sub >= 0) & (iy_mis_sub < 5) & (ie_mis_sub >= 0) & (ie_mis_sub < 6) & np.isfinite(qop_prime_sub),
+        iy_mis_sub * 6 + ie_mis_sub,
+        -1,
+    )
+    _, _, rb30_los_p1_sub = reco_bin30_arrays(mc_nom, los_sign=canon_sign + 1.0)
+    _, _, rb30_los_m1_sub = reco_bin30_arrays(mc_nom, los_sign=canon_sign - 1.0)
+
+    geom_names_order = list(GEOM_TRIPLETS.keys())
+    weights_nom_geom = np.zeros((len(nom_idx), 1 + len(geom_names_order)), dtype=np.float64)
+    weights_nom_geom[:, 0] = w_nom_sub
+    for gi, geom in enumerate(geom_names_order):
+        rw_g = g4_wmaps[(geom, "FTFP_BERT")]
+        for rn, wt in rw_g.items():
+            m_rg = mc_nom["run"] == rn
+            if np.any(m_rg):
+                weights_nom_geom[m_rg, 1 + gi] = float(wt)
+
+    kin_var_specs = [
+        ("scint_up", kin_ok_scint_up), ("scint_dn", kin_ok_scint_dn),
+        ("th_up", kin_ok_th_up), ("th_dn", kin_ok_th_dn),
+        ("rmax_up", kin_ok_rmax_up), ("rmax_dn", kin_ok_rmax_dn),
+        ("rift_up", kin_ok_rift_up), ("rift_dn", kin_ok_rift_dn),
+        ("rvn_up", kin_ok_rvn_up), ("rvn_dn", kin_ok_rvn_dn),
+    ]
+    kin_superset_sub = kin_ok_nom_sub | kin_ok_mis
+    for _, km in kin_var_specs:
+        kin_superset_sub = kin_superset_sub | km
+
+    # Batch any missing non-S3 frozen WP background evaluations once
+    missing_bkg_wps = [wp for lbl, wp in wp_suite if lbl != "S3_GBDT" and wp["name"] not in frozen_bkg_by_name]
+    if missing_bkg_wps:
+        extra_bkg, _ = bkg_eng.evaluate_batch(
+            missing_bkg_wps,
+            strict_edges=True,
+            run_zero_genie=True,
+            likelihood_backend=lik_backend_req,
+            likelihood_device=lik_device_req,
+            gpu_mod=tbl_gpu_mod,
+            gpu_device=torch_device,
+            gpu_batch_size=args.gpu_batch_size,
+        )
+        for wp_m, res_m in zip(missing_bkg_wps, extra_bkg):
+            frozen_bkg_by_name[wp_m["name"]] = res_m
 
     active_period_lumi = compute_active_period_luminosities_fb(manifest)
     geom_active_lumi: dict[str, float] = {}
@@ -4430,13 +5265,22 @@ def main() -> None:
     wp_summary_metrics: dict[str, Any] = {}
     cov_results: dict[str, dict[str, Any]] = {}
 
-    for label, wp in wp_suite:
+    for wi_s, (label, wp) in enumerate(wp_suite):
         print(f"[Task 5.3] Building full 30-bin covariance & signable matrices for {label}...", flush=True)
-        nom = _compute_2d_components(wp)
-        Y_nom = nom["Y_ik"]
+        Y_nom = Y_all_wk[wi_s, :, :, 0]
+        B_nu_nf_nom = B_nf_all_wk[wi_s, :, 0]
+        B_nu_ot_nom = B_ot_all_wk[wi_s, :, 0]
+        zb_nom_yield = float(np.sum(w_nom[zb_nom_by_wp[label] & (w_nom > 0) & (mc["genie_class"] == 1)]))
+        nom = {
+            "Y_ik": Y_nom,
+            "B_nu_nonfid": B_nu_nf_nom,
+            "B_nu_other": B_nu_ot_nom,
+            "zb_yield": zb_nom_yield,
+        }
 
         # Zone-B data-driven mu background + UL90 sigma + Data CR shape (NEVER GENIE signal shape!)
         if label == "S3_GBDT":
+            assert s3_res is not None
             b_eval = s3_res["nested_eval_row"]
             b_zb_tot = float(b_eval["B_tot_central"])
             b_zb_err = float(b_eval["B_tot_err_sym"] if "B_tot_err_sym" in b_eval else b_eval["B_SR_err"])
@@ -4444,7 +5288,7 @@ def main() -> None:
             b_zb_ul95 = float(b_eval["B_tot_UL95"])
             b_zb_zg90 = float(b_eval["B_tot_zero_genie_UL90"])
         else:
-            b_eval = bkg_eng.evaluate(wp, strict_edges=True)
+            b_eval = frozen_bkg_by_name[wp["name"]]
             b_zb_tot = float(b_eval["B_tot_central"])
             b_zb_err = float(b_eval["B_tot_err_sym"])
             b_zb_ul90 = float(b_eval["B_tot_UL90"])
@@ -4455,63 +5299,135 @@ def main() -> None:
         B_mu_zb, B_mu_zb_ul_vec, B_cr_shape_vec = build_cr_data_driven_bkg_shape(
             dev, wp, b_zb_tot, b_zb_ul90_sig, los_sign=canon_sign
         )
-        nu_nom_sig_bkg = np.sum(Y_nom, axis=1) + nom["B_nu_nonfid"] + nom["B_nu_other"]
+        nu_nom_sig_bkg = np.sum(Y_nom, axis=1) + B_nu_nf_nom + B_nu_ot_nom
 
         nuisances: list[tuple[str, str, np.ndarray]] = []
 
-        # 1. Matched-geometry Geant4 Physics List + separate CaloNu_Geom_Emulsion (AUDIT-011)
+        # 1. Matched-geometry Geant4 Physics List + separate CaloNu_Geom_Emulsion (from single-pass Jacobian!)
+        def _lookup_precomp_2d(rw: dict[int, float], _wi: int = wi_s) -> dict[str, np.ndarray]:
+            col_i = weight_map_col[frozenset(rw.items())]
+            return {
+                "Y_ik": Y_all_wk[_wi, :, :, col_i],
+                "B_nu_nonfid": B_nf_all_wk[_wi, :, col_i],
+                "B_nu_other": B_ot_all_wk[_wi, :, col_i],
+            }
+
         g4_decoupled = compute_matched_g4_and_calonu_nuisances(
-            lambda rw: _compute_2d_components(wp, rw=rw),
+            _lookup_precomp_2d,
             genie_agg["truth"], canon_tbox_key, canon_tlead_key, g4_wmaps,
         )
         nuisances.extend(g4_decoupled["g4_modes"])
         nuisances.append(("CaloNu_Geom_Emulsion", "CaloNu_Geom_Emulsion", g4_decoupled["calonu_shift_vec"]))
 
-        # 2. Forward Neutrino Flux
+        # 2. Forward Neutrino Flux (from single-pass Jacobian!)
         flux_vecs = []
-        for fname in ["EPOS_central", "SIBYLL", "QGSJET", "PythiaForward", "CharmMin", "CharmMax"]:
-            rw = {}
-            den30_f = np.zeros(30, dtype=np.float64)
-            for geom in FLUX_VARIANTS:
-                r_map = flux_wmaps[(geom, fname)]
-                rw.update(r_map)
-                for rn, wt in r_map.items():
-                    th = genie_agg["truth"][rn]
-                    den30_f += wt * (th[canon_tbox_key] + th[canon_tlead_key])
-            comp_f = _compute_2d_components(wp, rw=rw)
+        for fname in flux_names_order:
+            col_f = flux_rw_cols[fname]
+            den30_f = flux_den30_by_name[fname]
             scale_k = np.where(den30_f > 0, den30_tot / np.maximum(den30_f, 1.0), 1.0)
-            Y_f_scaled = comp_f["Y_ik"] * scale_k[None, :]
-            flux_vecs.append(np.sum(Y_f_scaled, axis=1) + comp_f["B_nu_nonfid"] + comp_f["B_nu_other"])
+            Y_f_scaled = Y_all_wk[wi_s, :, :, col_f] * scale_k[None, :]
+            flux_vecs.append(np.sum(Y_f_scaled, axis=1) + B_nf_all_wk[wi_s, :, col_f] + B_ot_all_wk[wi_s, :, col_f])
         f_nom = flux_vecs[0]
         for fname, idx in [("Flux_SIBYLL", 1), ("Flux_QGSJET", 2), ("Flux_Pythia", 3)]:
             nuisances.append((fname, "Forward_Flux", (flux_vecs[idx] - f_nom) / math.sqrt(3.0)))
         nuisances.append(("Flux_Charm", "Forward_Flux", 0.5 * (flux_vecs[5] - flux_vecs[4])))
 
-        def _diff_sym(kw_up: dict[str, Any], kw_dn: dict[str, Any] | None = None) -> np.ndarray:
-            cu = _compute_2d_components(wp, **kw_up)
-            vu = np.sum(cu["Y_ik"], axis=1) + cu["B_nu_nonfid"] + cu["B_nu_other"]
-            if kw_dn is not None:
-                cd = _compute_2d_components(wp, **kw_dn)
-                vd = np.sum(cd["Y_ik"], axis=1) + cd["B_nu_nonfid"] + cd["B_nu_other"]
-                return 0.5 * (vu - vd)
-            return vu - nu_nom_sig_bkg
+        # 3 & 4. Group B Systematic Variations on nominal-only slice via single-pass bitmask Jacobian!
+        # Precompute WP pass mask on kin_superset_sub ONCE for all 11 kinematic/misalign variations
+        if wp["strategy"] == "S3":
+            sel_sup_s3, _, _ = _build_wp_pass_on_ev(mc_nom, wp, kin_ok_fixed=kin_superset_sub, rb30_fixed=rb30_nom_sub)
+            wp_pass_sup_sub = sel_sup_s3
+        else:
+            wp_pass_sup_sub = eval_wp_mask(mc_nom, wp)["pass"]
+
+        var_masks: dict[str, np.ndarray] = {}
+        var_order: list[str] = []
+
+        def _add_var_mask(vkey: str, mask_arr: np.ndarray) -> None:
+            var_masks[vkey] = mask_arr
+            var_order.append(vkey)
+
+        has_q2_syst = (label != "S0") and (wp.get("q2hit_max", 1e9) < 1e8)
+        if label != "S0":
+            for vkey, vkw in [
+                ("dt_up", {"dt_shift": +0.15}),
+                ("dt_dn", {"dt_shift": -0.15}),
+                ("res_up", {"smear_scale": 1.15}),
+                ("res_dn", {"smear_scale": 0.85}),
+                ("cone75", {"use_cone75": True}),
+                ("c2_up", {"down_chi2_max": 10.0 / 1.49}),
+                ("c2_dn", {"down_chi2_max": 10.0 * 1.49}),
+                ("asym_up", {"dt0_shift": +0.15, "dt1_shift": -0.15}),
+                ("asym_dn", {"dt0_shift": -0.15, "dt1_shift": +0.15}),
+                ("wmax_up", {"wmax_shift": +1.0}),
+                ("wmax_dn", {"wmax_shift": -1.0}),
+            ]:
+                s_v, _, _ = _build_wp_pass_on_ev(
+                    mc_nom, wp, kin_ok_fixed=kin_ok_nom_sub, dt_old_term_fixed=dt_old_term_sub,
+                    rb30_fixed=rb30_nom_sub, **vkw,
+                )
+                _add_var_mask(vkey, s_v)
+            if has_q2_syst:
+                for vkey, qsh in [("q2_up", +10.0), ("q2_dn", -10.0)]:
+                    s_v, _, _ = _build_wp_pass_on_ev(
+                        mc_nom, wp, kin_ok_fixed=kin_ok_nom_sub, dt_old_term_fixed=dt_old_term_sub,
+                        rb30_fixed=rb30_nom_sub, q2_shift=qsh,
+                    )
+                    _add_var_mask(vkey, s_v)
+
+        for vkey, zmod in [("za_up", "era_p2"), ("za_dn", "era_m2")]:
+            s_v, _, _ = _build_wp_pass_on_ev(
+                mc_nom, wp, kin_ok_fixed=kin_ok_nom_sub, dt_old_term_fixed=dt_old_term_sub,
+                rb30_fixed=rb30_nom_sub, za_mode=zmod,
+            )
+            _add_var_mask(vkey, s_v)
+
+        for kname, km in kin_var_specs:
+            _add_var_mask(kname, km & wp_pass_sup_sub)
+
+        var_bitmask = np.zeros(len(nom_idx), dtype=np.uint64)
+        var_bit_of: dict[str, int] = {}
+        for bi_v, vkey in enumerate(var_order):
+            var_bit_of[vkey] = bi_v
+            var_bitmask |= (var_masks[vkey].astype(np.uint64) << np.uint64(bi_v))
+
+        # Single-pass vectorized accumulation over ALL rb30_nom variations + 3 geometry columns for Timing_Era_Offsets!
+        Y_var, B_nf_var, B_ot_var = accumulate_30bin_jacobian(
+            var_bitmask,
+            rb30_nom_sub,
+            tb30_nom_sub,
+            weights_nom_geom,
+            n_wps=len(var_order),
+            genie_class=gc_nom_sub,
+        )
+
+        def _vec_var(vkey: str, col: int = 0) -> np.ndarray:
+            bi_v = var_bit_of[vkey]
+            return np.sum(Y_var[bi_v, :, :, col], axis=1) + B_nf_var[bi_v, :, col] + B_ot_var[bi_v, :, col]
+
+        def _vec_rb30_override(mask_arr: np.ndarray, rb_arr: np.ndarray) -> np.ndarray:
+            Yv, Bnf, Bot = accumulate_30bin_jacobian(
+                mask_arr.astype(np.uint64),
+                rb_arr,
+                tb30_nom_sub,
+                w_nom_sub,
+                n_wps=1,
+                genie_class=gc_nom_sub,
+            )
+            return np.sum(Yv[0, :, :, 0], axis=1) + Bnf[0, :, 0] + Bot[0, :, 0]
 
         # 3. Timing Systematics (Scale, Res, Cone75, DownChi2, Era Offsets, VN0/VN1 Asym, Width Window, ZoneB UL90/CR Shape)
         if label != "S0":
-            nuisances.append(("Timing_Scale_0p15ns", "Timing_Calib", _diff_sym({"dt_shift": +0.15}, {"dt_shift": -0.15})))
-            nuisances.append(("Timing_Res_15pct", "Timing_Calib", _diff_sym({"smear_scale": 1.15}, {"smear_scale": 0.85})))
-            nuisances.append(("Timing_ConeLookup_75mm", "Timing_Calib", _diff_sym({"use_cone75": True})))
-            nuisances.append(("Timing_DownChi2SF", "Timing_Calib", _diff_sym({"down_chi2_max": 10.0 / 1.49}, {"down_chi2_max": 10.0 * 1.49})))
-            nuisances.append(("Timing_Channel_VN0_VN1_Asym", "Timing_Calib", _diff_sym({"dt0_shift": +0.15, "dt1_shift": -0.15}, {"dt0_shift": -0.15, "dt1_shift": +0.15})))
-            nuisances.append(("Waveform_Width_Window", "Timing_Calib", _diff_sym({"wmax_shift": +1.0}, {"wmax_shift": -1.0})))
-            # 7-period Timing_Era_Offsets (manifest-driven active period luminosities & geometry-specific +-0.15 ns shifts)
+            nuisances.append(("Timing_Scale_0p15ns", "Timing_Calib", 0.5 * (_vec_var("dt_up") - _vec_var("dt_dn"))))
+            nuisances.append(("Timing_Res_15pct", "Timing_Calib", 0.5 * (_vec_var("res_up") - _vec_var("res_dn"))))
+            nuisances.append(("Timing_ConeLookup_75mm", "Timing_Calib", _vec_var("cone75") - nu_nom_sig_bkg))
+            nuisances.append(("Timing_DownChi2SF", "Timing_Calib", 0.5 * (_vec_var("c2_up") - _vec_var("c2_dn"))))
+            nuisances.append(("Timing_Channel_VN0_VN1_Asym", "Timing_Calib", 0.5 * (_vec_var("asym_up") - _vec_var("asym_dn"))))
+            nuisances.append(("Waveform_Width_Window", "Timing_Calib", 0.5 * (_vec_var("wmax_up") - _vec_var("wmax_dn"))))
+            # 7-period Timing_Era_Offsets (directly from geometry columns 1..3 of dt_up/dt_dn!)
             delta_dt_by_geom: dict[str, np.ndarray] = {}
-            for geom in GEOM_TRIPLETS:
-                cu_g = _compute_2d_components(wp, rw=g4_wmaps[(geom, "FTFP_BERT")], dt_shift=+0.15)
-                cd_g = _compute_2d_components(wp, rw=g4_wmaps[(geom, "FTFP_BERT")], dt_shift=-0.15)
-                vu_geom = np.sum(cu_g["Y_ik"], axis=1) + cu_g["B_nu_nonfid"] + cu_g["B_nu_other"]
-                vd_geom = np.sum(cd_g["Y_ik"], axis=1) + cd_g["B_nu_nonfid"] + cd_g["B_nu_other"]
-                delta_dt_by_geom[geom] = 0.5 * (vu_geom - vd_geom)
+            for gi, geom in enumerate(geom_names_order):
+                delta_dt_by_geom[geom] = 0.5 * (_vec_var("dt_up", 1 + gi) - _vec_var("dt_dn", 1 + gi))
             for p_name in PERIODS:
                 geom = PERIOD_TO_GEOM[p_name]
                 frac_p = active_period_lumi[p_name] / max(geom_active_lumi.get(geom, 1.0), 1e-12)
@@ -4530,44 +5446,43 @@ def main() -> None:
                 nuisances.append((f"Timing_Era_Offsets_{p_name}", "Timing_Era_Offsets", np.zeros(30, dtype=np.float64)))
 
         # 4. Event Selection, Detector, LOS Survey & 2025-2026 Upgrade Bridge
-        nuisances.append(("VetoNu_ZoneA_2pC", "Detector_Selection", _diff_sym({"za_mode": "era_p2"}, {"za_mode": "era_m2"})))
-        if label != "S0" and wp.get("q2hit_max", 1e9) < 1e8:
-            nuisances.append(("VetoNu_Q2hit_10pC", "Detector_Selection", _diff_sym({"q2_shift": +10.0}, {"q2_shift": -10.0})))
-        nuisances.append(("Downstream_Scint_20pct", "Detector_Selection",
-                          _diff_sym({"v20_thr": 48.0, "tim_thr": 24.0, "ps_thr": 3.0},
-                                    {"v20_thr": 32.0, "tim_thr": 16.0, "ps_thr": 2.0})))
-        nuisances.append(("Track_Theta_1mrad", "Detector_Selection", _diff_sym({"theta_max": 26.0}, {"theta_max": 24.0})))
-        nuisances.append(("Track_Rmax_1mm", "Detector_Selection", _diff_sym({"rmax_max": 96.0}, {"rmax_max": 94.0})))
-        nuisances.append(("Track_RIFT_3mm", "Detector_Selection", _diff_sym({"rift_max": 98.0}, {"rift_max": 92.0})))
-        nuisances.append(("Track_RVetoNu_5mm", "Detector_Selection", _diff_sym({"rvn_max": 125.0}, {"rvn_max": 115.0})))
+        nuisances.append(("VetoNu_ZoneA_2pC", "Detector_Selection", 0.5 * (_vec_var("za_up") - _vec_var("za_dn"))))
+        if has_q2_syst:
+            nuisances.append(("VetoNu_Q2hit_10pC", "Detector_Selection", 0.5 * (_vec_var("q2_up") - _vec_var("q2_dn"))))
+        nuisances.append(("Downstream_Scint_20pct", "Detector_Selection", 0.5 * (_vec_var("scint_up") - _vec_var("scint_dn"))))
+        nuisances.append(("Track_Theta_1mrad", "Detector_Selection", 0.5 * (_vec_var("th_up") - _vec_var("th_dn"))))
+        nuisances.append(("Track_Rmax_1mm", "Detector_Selection", 0.5 * (_vec_var("rmax_up") - _vec_var("rmax_dn"))))
+        nuisances.append(("Track_RIFT_3mm", "Detector_Selection", 0.5 * (_vec_var("rift_up") - _vec_var("rift_dn"))))
+        nuisances.append(("Track_RVetoNu_5mm", "Detector_Selection", 0.5 * (_vec_var("rvn_up") - _vec_var("rvn_dn"))))
         nuisances.append(("Tracking_Eff_1p8pct", "Detector_Selection", 0.018 * nu_nom_sig_bkg))
         nuisances.append(("Early_Trig_0p5pct", "Detector_Selection", 0.005 * nu_nom_sig_bkg))
-        nuisances.append(("Misalign_qOp_PRD", "Misalignment", _diff_sym({"misalign_sig": 2.6e-4})))
-        nuisances.append(("LOS_Survey_1mm", "Alignment_LOS", _diff_sym({"los_sign_override": canon_sign + 1.0}, {"los_sign_override": canon_sign - 1.0})))
+        v_mis = _vec_rb30_override(kin_ok_mis & wp_pass_sup_sub, rb30_mis_sub)
+        nuisances.append(("Misalign_qOp_PRD", "Misalignment", v_mis - nu_nom_sig_bkg))
+        sel_nom_sub = sel_nom_by_wp[label][nom_idx]
+        v_los_p1 = _vec_rb30_override(sel_nom_sub, rb30_los_p1_sub)
+        v_los_m1 = _vec_rb30_override(sel_nom_sub, rb30_los_m1_sub)
+        nuisances.append(("LOS_Survey_1mm", "Alignment_LOS", 0.5 * (v_los_p1 - v_los_m1)))
 
         # Explicit Upgrade_2025_2026_Bridge nuisance (mc24_noCaloNu -> 2025/2026 PS2/3 & VetoGm extrapolation)
         f_2526 = UPGRADE_2025_2026_LUMI_FB / sum(RUN3_GEOM_LUMI_FB.values())
         upgrade_bridge_vec = f_2526 * (0.02 * nu_nom_sig_bkg + 0.5 * np.abs(g4_decoupled["calonu_shift_vec"]))
         nuisances.append(("Upgrade_2025_2026_Bridge", "Upgrade_2025_2026_Bridge", upgrade_bridge_vec))
 
-        # 5. Correlated MC truth/reco statistical covariance (efficiency & migration MC stat propagation)
-        sel_nom, _, rb30_mc = _build_wp_pass_with_var(wp)
-        m_mc_v = sel_nom & (w_nom > 0) & (rb30_mc >= 0)
+        # 5. Correlated MC truth/reco statistical covariance (reusing sel_nom_sub!)
+        m_mc_v = sel_nom_sub & (rb30_nom_sub >= 0)
         mc_stat_cov = np.zeros((30, 30), dtype=np.float64)
-        # Diagonal reco sum(w^2) + within-truth-bin correlated migration uncertainty
-        reco_w2 = np.bincount(rb30_mc[m_mc_v], weights=w_nom[m_mc_v] ** 2, minlength=30)
+        w2_sub = w_nom_sub ** 2
+        reco_w2 = np.bincount(rb30_nom_sub[m_mc_v], weights=w2_sub[m_mc_v], minlength=30)
         np.fill_diagonal(mc_stat_cov, reco_w2)
-        m_sig_v = m_mc_v & (mc["genie_class"] == 1) & (truth_b30 >= 0)
+        m_sig_v = m_mc_v & (gc_nom_sub == 1) & (tb30_nom_sub >= 0)
         if np.any(m_sig_v):
-            # Add correlated truth-denominator finite-MC fluctuation across reco bins fed by the same truth bin k
-            Y_w2 = np.zeros((30, 30), dtype=np.float64)
-            np.add.at(Y_w2, (rb30_mc[m_sig_v], truth_b30[m_sig_v]), w_nom[m_sig_v] ** 2)
+            flat_w2 = rb30_nom_sub[m_sig_v] * 30 + tb30_nom_sub[m_sig_v]
+            Y_w2 = np.bincount(flat_w2, weights=w2_sub[m_sig_v], minlength=900).reshape(30, 30)
             col_s = np.sum(Y_nom, axis=0)
             for k in range(30):
                 if col_s[k] > 0 and den30_tot[k] > 0:
                     eps_k = min(1.0, col_s[k] / den30_tot[k])
                     col_vec = Y_nom[:, k] / col_s[k]
-                    # Finite-MC truth-bin variance term (1 - eps_k) * sum_i Y_w2[i,k] / den_k^2 projected to reco
                     var_truth_k = float(np.sum(Y_w2[:, k])) * (1.0 - eps_k) / max(col_s[k], 1.0)
                     mc_stat_cov += var_truth_k * np.outer(col_vec, col_vec)
 
@@ -4644,12 +5559,13 @@ def main() -> None:
             flush=True,
         )
 
+    print(f"[Task 5.3] Vectorized 30-bin unfolding & covariance ({len(wp_suite)} WPs) finished in {time.perf_counter() - t_53_0:.2f}s.", flush=True)
     write_tsv(out_dir / "unfolding_30bin_comparison.tsv", unfolding_rows)
     write_tsv(out_dir / "systematics_breakdown.tsv", syst_breakdown_rows)
 
-    # Shared-parent paired bootstrap & 30-bin coverage toys (S0 vs WP_Primary)
-    sel_s0_mc, _, _ = _build_wp_pass_with_var(wp_s0)
-    sel_p1_mc, _, _ = _build_wp_pass_with_var(wp_primary)
+    # Shared-parent paired bootstrap & 30-bin coverage toys (S0 vs WP_Primary; reuse sel_nom_by_wp!)
+    sel_s0_mc = sel_nom_by_wp["S0"]
+    sel_p1_mc = sel_nom_by_wp["WP_Primary"]
     m_fid_w = m_fid_sr & (w_nom > 0)
     mc_parent_keys = assign_unified_parent_group_ids(
         {"run": mc["run"][m_fid_w], "eventID": mc["eventID"][m_fid_w]},
@@ -4669,7 +5585,7 @@ def main() -> None:
     (out_dir / "paired_bootstrap_and_toys.json").write_text(json.dumps(boot_toys, indent=2) + "\n")
 
     # -----------------------------------------------------------------------
-    # 4. 6D Phase Space Efficiency & Matched G4 Spread Curves
+    # 4. 6D Phase Space Efficiency & Matched G4 Spread Curves (vectorized bincount!)
     # -----------------------------------------------------------------------
     e_edges = np.array([100, 150, 200, 250, 300, 400, 500, 650, 800, 1000, 1250, 1500, 1800, 2200, 2600, 3000, 3600, 4200, 5000, 6000, 7500, 9000, 11000, 15000, 20000], dtype=np.float64)
     pz_edges = np.array([100, 140, 180, 230, 300, 380, 480, 600, 750, 950, 1200, 1500, 1900, 2400, 3000, 3800, 4800, 6000, 7500, 9500, 12000, 15000, 18000, 22000, 30000], dtype=np.float64)
@@ -4692,35 +5608,62 @@ def main() -> None:
         ("q_mu", None, q_mu_edges, "fid_q_mu"),
     ]
     rows_6d: list[dict[str, Any]] = []
-    wp_6d_masks = {lbl: _build_wp_pass_with_var(wp)[0] for lbl, wp in wp_suite[:4]}
+    wp_6d_labels = ["S0", "WP_Primary", "WP_Strict", "WP_S2"]
+    wp_6d_masks = {lbl: sel_nom_by_wp[lbl] for lbl in wp_6d_labels}
     q_idx_mc = np.where(mc["truth_pdg"] > 0, 0, 1).astype(np.float64)
 
     for vname, col, edges, dkey in var_specs:
         vals = q_idx_mc if col is None else mc[col]
         den_v = den_6d[dkey]
-        for bi in range(len(edges) - 1):
-            in_b = m_fid_sr & np.isfinite(vals) & (vals >= edges[bi]) & (vals < edges[bi + 1])
-            if col == "truth_y_inel":
-                in_b = in_b & (mc["primary_valid"] == 1)
+        n_b = len(edges) - 1
+        in_range = m_fid_sr & np.isfinite(vals) & (vals >= edges[0]) & (vals < edges[-1])
+        if col == "truth_y_inel":
+            in_range = in_range & (mc["primary_valid"] == 1)
+        b_idx_all = np.full(len(vals), -1, dtype=np.int32)
+        if np.any(in_range):
+            b_idx_all[in_range] = np.searchsorted(edges, vals[in_range], side="right") - 1
+
+        h_nom_by_lbl: dict[str, np.ndarray] = {}
+        h_g4_sp_by_lbl: dict[str, np.ndarray] = {}
+        for lbl in wp_6d_labels:
+            base_l = in_range & wp_6d_masks[lbl]
+            m_n = base_l & (w_nom > 0)
+            h_nom_by_lbl[lbl] = np.bincount(b_idx_all[m_n], weights=w_nom[m_n], minlength=n_b)
+
+            h22 = [
+                np.bincount(b_idx_all[base_l & g4_matched_masks_2223[g4][1]], weights=g4_matched_masks_2223[g4][0][base_l & g4_matched_masks_2223[g4][1]], minlength=n_b)
+                for g4 in G4_MODELS
+            ]
+            h24 = [
+                np.bincount(b_idx_all[base_l & g4_matched_masks_24no[g4][1]], weights=g4_matched_masks_24no[g4][0][base_l & g4_matched_masks_24no[g4][1]], minlength=n_b)
+                for g4 in G4_MODELS
+            ]
+            hcn_n = np.bincount(b_idx_all[base_l & mcn_nom], weights=wcn_nom[base_l & mcn_nom], minlength=n_b)
+            hcn_m = [
+                np.bincount(b_idx_all[base_l & g4_matched_masks_24cn_md[g4][1]], weights=g4_matched_masks_24cn_md[g4][0][base_l & g4_matched_masks_24cn_md[g4][1]], minlength=n_b)
+                for g4 in G4_ALT_MODELS
+            ]
+            m_cn_vec = np.mean(hcn_m, axis=0) if hcn_m else np.zeros(n_b, dtype=np.float64)
+            g4_stack = np.vstack([
+                h22[i] + h24[i] + (hcn_n if i == 0 else np.where(m_cn_vec > 0.0, hcn_n * hcn_m[i - 1] / np.where(m_cn_vec > 0.0, m_cn_vec, 1.0), hcn_n))
+                for i in range(len(G4_MODELS))
+            ])
+            g4_mean = np.mean(g4_stack, axis=0)
+            g4_sp_vec = np.where(
+                g4_mean > 0.0,
+                (np.max(g4_stack, axis=0) - np.min(g4_stack, axis=0)) / np.maximum(g4_mean, 1e-6) * 100.0,
+                0.0,
+            )
+            h_g4_sp_by_lbl[lbl] = g4_sp_vec
+
+        for bi in range(n_b):
             row = {"variable": vname, "bin": bi, "edge_lo": float(edges[bi]), "edge_hi": float(edges[bi + 1]), "N_fid": round(float(den_v[bi]), 3)}
-            for lbl in ["S0", "WP_Primary", "WP_Strict", "WP_S2"]:
-                m_sel = in_b & wp_6d_masks[lbl] & (w_nom > 0)
-                num = float(np.sum(w_nom[m_sel]))
+            for lbl in wp_6d_labels:
+                num = float(h_nom_by_lbl[lbl][bi])
                 eps = (num / den_v[bi] * 100.0) if den_v[bi] > 0 else 0.0
-                # Matched-geometry 5-model spread in bin
-                y22 = [float(np.sum(g4_matched_masks_2223[g4][0][in_b & wp_6d_masks[lbl] & g4_matched_masks_2223[g4][1]])) for g4 in G4_MODELS]
-                y24 = [float(np.sum(g4_matched_masks_24no[g4][0][in_b & wp_6d_masks[lbl] & g4_matched_masks_24no[g4][1]])) for g4 in G4_MODELS]
-                ycn_n = float(np.sum(wcn_nom[in_b & wp_6d_masks[lbl] & mcn_nom]))
-                ycn_m = [float(np.sum(g4_matched_masks_24cn_md[g4][0][in_b & wp_6d_masks[lbl] & g4_matched_masks_24cn_md[g4][1]])) for g4 in G4_ALT_MODELS]
-                m_cn = float(np.mean(ycn_m)) if ycn_m else 0.0
-                g4_y = [
-                    y22[i] + y24[i] + (ycn_n if i == 0 else (ycn_n * ycn_m[i - 1] / m_cn if m_cn > 0 else ycn_n))
-                    for i in range(len(G4_MODELS))
-                ]
-                g4_sp = (max(g4_y) - min(g4_y)) / max(np.mean(g4_y), 1e-6) * 100.0 if np.mean(g4_y) > 0 else 0.0
                 row[f"{lbl}_yield"] = round(num, 3)
                 row[f"{lbl}_eps_pct"] = round(eps, 3)
-                row[f"{lbl}_g4_spread_matched_pct"] = round(g4_sp, 3)
+                row[f"{lbl}_g4_spread_matched_pct"] = round(float(h_g4_sp_by_lbl[lbl][bi]), 3)
             rows_6d.append(row)
     write_tsv(out_dir / "phase_space_6d_gains.tsv", rows_6d)
 
@@ -4812,33 +5755,96 @@ def main() -> None:
         "tree_method": "hist", "device": xgb_device, "nthread": args.workers,
     }
 
-    def _fit_predict_f7(X_mat: np.ndarray, f_names: list[str], train_mask: np.ndarray, cal_mask: np.ndarray) -> tuple[np.ndarray, float, list[xgb.Booster], float, float]:
-        t0_f = time.perf_counter()
-        init_score = float(np.average(ml_y[train_mask], weights=ml_w[train_mask]))
-        dtr = xgb.DMatrix(X_mat[train_mask], label=ml_y[train_mask], weight=ml_w[train_mask], feature_names=f_names)
-        dall = xgb.DMatrix(X_mat, feature_names=f_names)
-        preds = []
-        boosters = []
-        for sd in seeds_199:
-            bst = xgb.train(dict(xgb_f7_params, seed=sd, base_score=init_score, boost_from_average=0), dtr, num_boost_round=400)
-            preds.append(bst.predict(dall))
-            boosters.append(bst)
-        raw = np.mean(preds, axis=0)
-        offset = float(np.average(ml_y[cal_mask] - raw[cal_mask], weights=ml_w[cal_mask]))
-        return np.exp(raw + offset), time.perf_counter() - t0_f, boosters, offset, init_score
-
+    # Share 2 pre-constructed inference DMatrix objects (62f and 58f noVN) across M1..M4
+    dall_62 = xgb.DMatrix(ml_X62, feature_names=f7_names, nthread=args.workers)
+    dall_58 = xgb.DMatrix(ml_X58, feature_names=f58_names, nthread=args.workers)
+    use_loaded_f7 = bool(str(args.load_f7_dir).strip()) and (not args.retrain_f7)
     pred_m0 = ml_pz / 0.8
-    pred_m1, t_m1, bst_m1, off_m1, init_m1 = _fit_predict_f7(ml_X62, f7_names, tr_all & ml_is_s0, cal_all & ml_is_s0)
-    pred_m2, t_m2, bst_m2, off_m2, init_m2 = _fit_predict_f7(ml_X58, f58_names, tr_all & ml_is_s0, cal_all & ml_is_s0)
-    pred_m3, t_m3, bst_m3, off_m3, init_m3 = _fit_predict_f7(ml_X58, f58_names, tr_all & ml_is_s1, cal_all & ml_is_s1)
-    pred_m4, t_m4, bst_m4, off_m4, init_m4 = _fit_predict_f7(ml_X62, f7_names, tr_all & ml_is_s1, cal_all & ml_is_s1)
 
-    f7_manifest = save_f7_models_manifest(out_dir, [
-        {"name": "M1_F7_62_trainS0", "boosters": bst_m1, "seeds": seeds_199, "feature_names": f7_names, "offset": off_m1, "init_score": init_m1, "fit_wall_s": t_m1},
-        {"name": "M2_F7_58_noVN_trainS0", "boosters": bst_m2, "seeds": seeds_199, "feature_names": f58_names, "offset": off_m2, "init_score": init_m2, "fit_wall_s": t_m2},
-        {"name": "M3_F7_58_noVN_trainS1", "boosters": bst_m3, "seeds": seeds_199, "feature_names": f58_names, "offset": off_m3, "init_score": init_m3, "fit_wall_s": t_m3},
-        {"name": "M4_F7_62_trainS1", "boosters": bst_m4, "seeds": seeds_199, "feature_names": f7_names, "offset": off_m4, "init_score": init_m4, "fit_wall_s": t_m4},
-    ])
+    if use_loaded_f7:
+        t0_load_f7 = time.perf_counter()
+        loaded_f7 = load_f7_models_from_dir(args.load_f7_dir, f7_names, f58_names)
+
+        def _predict_loaded(m_spec: dict[str, Any], dall_shared: xgb.DMatrix) -> tuple[np.ndarray, float, list[xgb.Booster], float, float]:
+            t0_p = time.perf_counter()
+            boosters_m = m_spec["boosters"]
+            for bst in boosters_m:
+                bst.set_param({"device": xgb_device, "nthread": args.workers})
+            raw = np.mean([bst.predict(dall_shared) for bst in boosters_m], axis=0)
+            off = float(m_spec["offset"])
+            return np.exp(raw + off), time.perf_counter() - t0_p, boosters_m, off, float(m_spec["init_score"])
+
+        pred_m1, t_m1, bst_m1, off_m1, init_m1 = _predict_loaded(loaded_f7["M1_F7_62_trainS0"], dall_62)
+        pred_m2, t_m2, bst_m2, off_m2, init_m2 = _predict_loaded(loaded_f7["M2_F7_58_noVN_trainS0"], dall_58)
+        pred_m3, t_m3, bst_m3, off_m3, init_m3 = _predict_loaded(loaded_f7["M3_F7_58_noVN_trainS1"], dall_58)
+        pred_m4, t_m4, bst_m4, off_m4, init_m4 = _predict_loaded(loaded_f7["M4_F7_62_trainS1"], dall_62)
+        seeds_m1 = list(loaded_f7["M1_F7_62_trainS0"]["seeds"])
+        seeds_m2 = list(loaded_f7["M2_F7_58_noVN_trainS0"]["seeds"])
+        seeds_m3 = list(loaded_f7["M3_F7_58_noVN_trainS1"]["seeds"])
+        seeds_m4 = list(loaded_f7["M4_F7_62_trainS1"]["seeds"])
+        print(f"[Task 5.4] Loaded 12 pre-trained F7 models from {args.load_f7_dir} & ran inference in {time.perf_counter() - t0_load_f7:.2f}s.", flush=True)
+    else:
+        # Share QuantileDMatrix across the 3 seeds of each model on CUDA (or DMatrix reuse cleanly on CPU)
+        use_qdm = (xgb_device == "cuda") and hasattr(xgb, "QuantileDMatrix")
+
+        def _fit_predict_f7(
+            X_mat: np.ndarray,
+            f_names: list[str],
+            train_mask: np.ndarray,
+            cal_mask: np.ndarray,
+            dall_shared: xgb.DMatrix,
+        ) -> tuple[np.ndarray, float, list[xgb.Booster], float, float]:
+            t0_f = time.perf_counter()
+            init_score = float(np.average(ml_y[train_mask], weights=ml_w[train_mask]))
+            if use_qdm:
+                dtr = xgb.QuantileDMatrix(
+                    X_mat[train_mask],
+                    label=ml_y[train_mask],
+                    weight=ml_w[train_mask],
+                    feature_names=f_names,
+                    nthread=args.workers,
+                )
+            else:
+                dtr = xgb.DMatrix(
+                    X_mat[train_mask],
+                    label=ml_y[train_mask],
+                    weight=ml_w[train_mask],
+                    feature_names=f_names,
+                    nthread=args.workers,
+                )
+            preds = []
+            boosters = []
+            for sd in seeds_199:
+                bst = xgb.train(dict(xgb_f7_params, seed=sd, base_score=init_score, boost_from_average=0), dtr, num_boost_round=400)
+                preds.append(bst.predict(dall_shared))
+                boosters.append(bst)
+            raw = np.mean(preds, axis=0)
+            offset = float(np.average(ml_y[cal_mask] - raw[cal_mask], weights=ml_w[cal_mask]))
+            return np.exp(raw + offset), time.perf_counter() - t0_f, boosters, offset, init_score
+
+        pred_m1, t_m1, bst_m1, off_m1, init_m1 = _fit_predict_f7(ml_X62, f7_names, tr_all & ml_is_s0, cal_all & ml_is_s0, dall_62)
+        pred_m2, t_m2, bst_m2, off_m2, init_m2 = _fit_predict_f7(ml_X58, f58_names, tr_all & ml_is_s0, cal_all & ml_is_s0, dall_58)
+        pred_m3, t_m3, bst_m3, off_m3, init_m3 = _fit_predict_f7(ml_X58, f58_names, tr_all & ml_is_s1, cal_all & ml_is_s1, dall_58)
+        pred_m4, t_m4, bst_m4, off_m4, init_m4 = _fit_predict_f7(ml_X62, f7_names, tr_all & ml_is_s1, cal_all & ml_is_s1, dall_62)
+        seeds_m1 = seeds_m2 = seeds_m3 = seeds_m4 = list(seeds_199)
+
+    f7_same_dir = False
+    if use_loaded_f7:
+        load_base_res = Path(args.load_f7_dir).expanduser().resolve()
+        out_res = out_dir.resolve()
+        f7_same_dir = (load_base_res == out_res) or (load_base_res == (out_res / "f7_models"))
+
+    if f7_same_dir and (out_dir / "f7_models_manifest.json").is_file():
+        mpath_existing = out_dir / "f7_models_manifest.json"
+        f7_manifest = json.loads(mpath_existing.read_text())
+        f7_manifest["manifest_sha256"] = _sha256_file(mpath_existing)
+    else:
+        f7_manifest = save_f7_models_manifest(out_dir, [
+            {"name": "M1_F7_62_trainS0", "boosters": bst_m1, "seeds": seeds_m1, "feature_names": f7_names, "offset": off_m1, "init_score": init_m1, "fit_wall_s": t_m1},
+            {"name": "M2_F7_58_noVN_trainS0", "boosters": bst_m2, "seeds": seeds_m2, "feature_names": f58_names, "offset": off_m2, "init_score": init_m2, "fit_wall_s": t_m2},
+            {"name": "M3_F7_58_noVN_trainS1", "boosters": bst_m3, "seeds": seeds_m3, "feature_names": f58_names, "offset": off_m3, "init_score": init_m3, "fit_wall_s": t_m3},
+            {"name": "M4_F7_62_trainS1", "boosters": bst_m4, "seeds": seeds_m4, "feature_names": f7_names, "offset": off_m4, "init_score": init_m4, "fit_wall_s": t_m4},
+        ])
 
     eval_strata = [
         ("Test_ZoneA_S0", te_all & ml_is_s0),
@@ -4880,8 +5886,8 @@ def main() -> None:
 
     if len(g4_idx) > 0:
         x58_g4 = x62_g4[:, f58_idx]
-        d62_g4 = xgb.DMatrix(x62_g4, feature_names=f7_names)
-        d58_g4 = xgb.DMatrix(x58_g4, feature_names=f58_names)
+        d62_g4 = xgb.DMatrix(x62_g4, feature_names=f7_names, nthread=args.workers)
+        d58_g4 = xgb.DMatrix(x58_g4, feature_names=f58_names, nthread=args.workers)
         w_g4 = np.ones(len(g4_idx), dtype=np.float64)
         et_g4 = mc["truth_E_gev"][g4_idx].astype(np.float64)
         g4_preds = [
@@ -4914,16 +5920,17 @@ def main() -> None:
     write_tsv(out_dir / "energy_ml_f7_ablation.tsv", ml_rows)
     write_tsv(out_dir / "energy_ml_f7_stratified.tsv", stratified_rows)
 
-    d_m3_mc = xgb.DMatrix(mc["x_ml"][:, f58_idx].astype(np.float32), feature_names=f58_names)
-    raw_m3_mc = np.mean([b.predict(d_m3_mc) for b in bst_m3], axis=0)
-    e_hat_m3_mc = np.exp(raw_m3_mc + off_m3)
-    _, _, rb30_m3 = reco_bin30_arrays(mc, los_sign=canon_sign, use_direct_e=e_hat_m3_mc)
-
-    te_s1_gi = ml_idx[te_all & ml_is_s1]
+    # Reuse pred_m3 directly on te_s1_gi (identical to predicting M3 over all mc and slicing te_s1_gi!)
+    m_te_s1_local = te_all & ml_is_s1
+    te_s1_gi = ml_idx[m_te_s1_local]
+    mc_te_s1 = {
+        k: mc[k][te_s1_gi]
+        for k in ("x_vn_mm", "y_vn_mm", "x_v1_mm", "y_v1_mm", "crossing_angle_urad", "run", "lead_q", "p0_gev")
+    }
+    _, _, rb_m3_te = reco_bin30_arrays(mc_te_s1, los_sign=canon_sign, use_direct_e=pred_m3[m_te_s1_local])
     tb_te = truth_b30[te_s1_gi]
     rb_m0_te = reco_b30_nom[te_s1_gi]
-    rb_m3_te = rb30_m3[te_s1_gi]
-    w_te = ml_w[te_all & ml_is_s1]
+    w_te = ml_w[m_te_s1_local]
     Y_m0_te = np.zeros((30, 30))
     Y_m3_te = np.zeros((30, 30))
     ok0 = (tb_te >= 0) & (rb_m0_te >= 0)
@@ -4956,6 +5963,7 @@ def main() -> None:
                 "B_over_Srec_pct": r_match["B_over_Srec_pct"],
             }
         else:
+            assert s3_res is not None
             b_eval_s3 = s3_res["nested_eval_row"]
             b_comp = {
                 "B1": float(b_eval_s3.get("B1_central", 0.0)),
@@ -4988,32 +5996,10 @@ def main() -> None:
         })
     write_tsv(out_dir / "frozen_working_points.tsv", frozen_rows)
 
-    _make_figures(out_dir, grid_rows, frozen_rows, s3_res["roc_rows"], s3_cv_rows, wp_summary_metrics, unfolding_rows, syst_breakdown_rows, rows_6d, ml_rows, M_m0_diag, M_m3_diag)
+    _make_figures(out_dir, grid_rows, frozen_rows, s3_roc_rows, s3_cv_rows, wp_summary_metrics, unfolding_rows, syst_breakdown_rows, rows_6d, ml_rows, M_m0_diag, M_m3_diag)
 
-    summary = {
-        "stage": "T5_post_audit",
-        "using_external_timing_bkg_likelihood": USING_EXTERNAL_BKG_LIKELIHOOD,
-        "device_requested": args.device,
-        "xgb_device": xgb_device,
-        "torch_device": torch_device,
-        "using_gpu_likelihood": use_gpu_likelihood,
-        "load_wall_s": round(load_s, 3),
-        "total_wall_s": round(time.perf_counter() - t_start, 3),
-        "n_data_runs_active": n_data_runs_active,
-        "n_data_events_active": n_data_events_active,
-        "n_data_blinded_sr_zoneb_skipped": n_data_blinded_tot,
-        "canonical_los_sign_mm": canon_sign,
-        "s1_frontier_meets_budget": s1_frontier["meets_budget"],
-        "s1_frontier_bottleneck": s1_frontier["bottleneck_component"],
-        "frozen_wps": {
-            "S0": wp_s0,
-            "WP_Primary": wp_primary,
-            "WP_Strict": wp_strict,
-            "WP_S2": wp_s2,
-            "S3_GBDT": {k: v for k, v in wp_s3.items() if not callable(v)},
-        },
-        "frozen_metrics": frozen_rows,
-        "s3_benchmark": {
+    s3_bench_payload = (
+        {
             "auc_delayed_support": s3_res["auc_delayed_support"],
             "auc_delayed_logreg": s3_res["auc_delayed_logreg"],
             "auc_full_zoneb_reference": s3_res["auc_full_zoneb_reference"],
@@ -5023,7 +6009,40 @@ def main() -> None:
             "nested_s_rec_336fb": s3_res["nested_s_rec_336fb"],
             "nested_eval_row": s3_res["nested_eval_row"],
             "g4_spread_matched_pct": s3_g4_spread_pct,
-        },
+        }
+        if s3_res is not None
+        else prev_frozen_meta.get("s3_benchmark", {})
+    )
+    frozen_wps_payload: dict[str, Any] = {
+        "S0": wp_s0,
+        "WP_Primary": wp_primary,
+        "WP_Strict": wp_strict,
+        "WP_S2": wp_s2,
+    }
+    if wp_s3 is not None:
+        frozen_wps_payload["S3_GBDT"] = {k: v for k, v in wp_s3.items() if not callable(v)}
+
+    summary = {
+        "stage": "T5_post_audit",
+        "using_external_timing_bkg_likelihood": USING_EXTERNAL_BKG_LIKELIHOOD,
+        "device_requested": args.device,
+        "xgb_device": xgb_device,
+        "torch_device": torch_device,
+        "using_gpu_likelihood": use_gpu_likelihood,
+        "likelihood_backend": resolved_lik_backend,
+        "skip_wp_scan": bool(args.skip_wp_scan),
+        "f7_loaded_from_dir": str(args.load_f7_dir) if use_loaded_f7 else "",
+        "load_wall_s": round(load_s, 3),
+        "total_wall_s": round(time.perf_counter() - t_start, 3),
+        "n_data_runs_active": n_data_runs_active,
+        "n_data_events_active": n_data_events_active,
+        "n_data_blinded_sr_zoneb_skipped": n_data_blinded_tot,
+        "canonical_los_sign_mm": canon_sign,
+        "s1_frontier_meets_budget": s1_frontier["meets_budget"],
+        "s1_frontier_bottleneck": s1_frontier["bottleneck_component"],
+        "frozen_wps": frozen_wps_payload,
+        "frozen_metrics": frozen_rows,
+        "s3_benchmark": s3_bench_payload,
         "energy_ml_f7": {
             "role_sources": role_info["source_counts"],
             "key_overlap_count": role_info["key_overlap_count"],
@@ -5075,7 +6094,8 @@ def _make_figures(
     for st, col, mk in [("S1", "#1f77b4", "o"), ("S2", "#ff7f0e", "s")]:
         sub = [r for r in grid_rows if r["strategy"] == st]
         ax.scatter([r["S_rec_336fb"] for r in sub], [max(r["B_tot_UL90"], 5e-4) for r in sub], c=col, marker=mk, alpha=0.55, s=26, label=f"{st} grid (UL90)")
-    ax.plot([r["S_rec_336fb"] for r in s3_roc_rows], [max(r["B_tot_UL90"], 5e-4) for r in s3_roc_rows], "k--", lw=1.8, label="S3 GBDT ROC (UL90)")
+    if s3_roc_rows:
+        ax.plot([r["S_rec_336fb"] for r in s3_roc_rows], [max(r["B_tot_UL90"], 5e-4) for r in s3_roc_rows], "k--", lw=1.8, label="S3 GBDT ROC (UL90)")
     for fr, col, mk in zip(frozen_rows[1:], ["#2ca02c", "#17becf", "#d62728", "#9467bd"], ["*", "D", "P", "^"]):
         ax.scatter([fr["S_zb_rescued"]], [max(fr["B_tot_UL90"], 5e-4)], c=col, marker=mk, s=160, zorder=10, edgecolors="k", label=fr["label"])
     ax.axhline(0.50, color="r", ls=":", lw=1.2, label="UL90 = 0.50 gate")
@@ -5102,26 +6122,27 @@ def _make_figures(
     plt.close(fig)
 
     # Fig 2: S3 ROC & Feature Importance
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=160)
-    ax = axes[0]
-    ax.plot([r["S_rec_336fb"] for r in s3_roc_rows], [max(r["B_tot_UL90"], 1e-3) for r in s3_roc_rows], "k-", lw=2.0, label=f"S3 GBDT (AUC_del={s3_cv_rows[0]['auc_delayed_support']:.4f})")
-    for fr, col, mk in zip(frozen_rows[1:4], ["#2ca02c", "#17becf", "#d62728"], ["*", "D", "P"]):
-        ax.scatter([fr["S_zb_rescued"]], [max(fr["B_tot_UL90"], 1e-3)], c=col, marker=mk, s=160, edgecolors="k", zorder=10, label=f"{fr['label']} (UL90={fr['B_tot_UL90']:.2f})")
-    ax.axhline(0.50, color="#17becf", ls=":", label="UL90 = 0.50 Target")
-    ax.set_yscale("log")
-    ax.set_xlabel(r"Rescued Signal $S_{\mathrm{rec}}$ (335.92 fb$^{-1}$)")
-    ax.set_ylabel(r"$B_{\mathrm{tot}}^{\mathrm{UL90}}$")
-    ax.set_title("S3 Nested CV UL90 Curve vs Frozen Analytical WPs")
-    ax.legend(fontsize=8.5)
+    if s3_roc_rows and s3_cv_rows:
+        fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=160)
+        ax = axes[0]
+        ax.plot([r["S_rec_336fb"] for r in s3_roc_rows], [max(r["B_tot_UL90"], 1e-3) for r in s3_roc_rows], "k-", lw=2.0, label=f"S3 GBDT (AUC_del={s3_cv_rows[0]['auc_delayed_support']:.4f})")
+        for fr, col, mk in zip(frozen_rows[1:4], ["#2ca02c", "#17becf", "#d62728"], ["*", "D", "P"]):
+            ax.scatter([fr["S_zb_rescued"]], [max(fr["B_tot_UL90"], 1e-3)], c=col, marker=mk, s=160, edgecolors="k", zorder=10, label=f"{fr['label']} (UL90={fr['B_tot_UL90']:.2f})")
+        ax.axhline(0.50, color="#17becf", ls=":", label="UL90 = 0.50 Target")
+        ax.set_yscale("log")
+        ax.set_xlabel(r"Rescued Signal $S_{\mathrm{rec}}$ (335.92 fb$^{-1}$)")
+        ax.set_ylabel(r"$B_{\mathrm{tot}}^{\mathrm{UL90}}$")
+        ax.set_title("S3 Nested CV UL90 Curve vs Frozen Analytical WPs")
+        ax.legend(fontsize=8.5)
 
-    ax2 = axes[1]
-    s3_sorted = sorted(s3_cv_rows, key=lambda r: r["gain_importance"])
-    ax2.barh([r["feature"] for r in s3_sorted], [r["gain_importance"] for r in s3_sorted], color="#4c72b0")
-    ax2.set_xlabel("Normalized Gain Importance (Nested GroupKFold)")
-    ax2.set_title("S3 10 Audited Zone-B Features Importance")
-    fig.tight_layout()
-    fig.savefig(out_dir / "fig2_s3_roc_and_feature_audit.png")
-    plt.close(fig)
+        ax2 = axes[1]
+        s3_sorted = sorted(s3_cv_rows, key=lambda r: r["gain_importance"])
+        ax2.barh([r["feature"] for r in s3_sorted], [r["gain_importance"] for r in s3_sorted], color="#4c72b0")
+        ax2.set_xlabel("Normalized Gain Importance (Nested GroupKFold)")
+        ax2.set_title("S3 10 Audited Zone-B Features Importance")
+        fig.tight_layout()
+        fig.savefig(out_dir / "fig2_s3_roc_and_feature_audit.png")
+        plt.close(fig)
 
     # Fig 3: 30-Bin Efficiency & Post-Fit Relative Uncertainties
     fig, axes = plt.subplots(1, 2, figsize=(14.0, 5.2), dpi=160)
