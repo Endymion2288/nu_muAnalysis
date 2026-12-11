@@ -259,3 +259,50 @@ target_compile_options(unified_timing_engine PRIVATE ${STAGE222_STRICT_IEEE_CXX_
 #
 install(TARGETS analysis timing_calib_scanner mc_timing_scanner t4_bkg_scanner t5_scanner t6_scanner raw_reduced_charge_dumper test_timing_calibration_cpp unified_timing_engine DESTINATION bin)
 install(TARGETS timing_bkg_likelihood timing_calib_fit DESTINATION lib)
+
+#----------------------------------------------------------------------------
+# Stage 223 WP-BDT Tier-1 Vault No-RedQ Extractor & Tier-2 Full-PHYS Pilot
+#
+add_executable(s223_vault_noredq_extractor
+    s223_vault_noredq_extractor.cxx
+    ${PROJECT_SOURCE_DIR}/source/TimingCalibration.cxx
+    ${PROJECT_SOURCE_DIR}/source/GRLUtitls.cxx
+    ${PROJECT_SOURCE_DIR}/source/ConfigUtils.cxx
+)
+
+target_compile_definitions(s223_vault_noredq_extractor PRIVATE
+    PROJECT_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/include"
+)
+
+target_link_libraries(s223_vault_noredq_extractor PRIVATE
+                      nlohmann_json::nlohmann_json
+                      ${YAML_CPP_TARGET}
+                      ${ROOT_LIBRARIES}
+                      Threads::Threads
+                      )
+
+target_compile_features(s223_vault_noredq_extractor PRIVATE cxx_std_17)
+target_compile_options(s223_vault_noredq_extractor PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+
+add_executable(s223_tier2_phys_pilot
+    s223_tier2_phys_pilot.cxx
+    ${PROJECT_SOURCE_DIR}/source/TimingCalibration.cxx
+    ${PROJECT_SOURCE_DIR}/source/GRLUtitls.cxx
+    ${PROJECT_SOURCE_DIR}/source/ConfigUtils.cxx
+)
+
+target_compile_definitions(s223_tier2_phys_pilot PRIVATE
+    PROJECT_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/include"
+)
+
+target_link_libraries(s223_tier2_phys_pilot PRIVATE
+                      nlohmann_json::nlohmann_json
+                      ${YAML_CPP_TARGET}
+                      ${ROOT_LIBRARIES}
+                      Threads::Threads
+                      )
+
+target_compile_features(s223_tier2_phys_pilot PRIVATE cxx_std_17)
+target_compile_options(s223_tier2_phys_pilot PRIVATE ${STAGE222_STRICT_IEEE_CXX_FLAGS})
+
+install(TARGETS s223_vault_noredq_extractor s223_tier2_phys_pilot DESTINATION bin)

@@ -382,3 +382,13 @@ ntuples/run3_physics_vault_v1/
 workbook/stage222_perf_100x/**/f7_models/*.ubj
 workbook/stage222_perf_100x/**/*.npz
 !workbook/stage222_perf_100x/**/*.png
+
+# Stage223 backscatter 2D TOF, Quirk comparison, and no-reduced_charge GPU BDT study
+build_s223/
+ntuples/stage223_*_tmp/
+workbook/stage223_study/**/*.npz
+workbook/stage223_study/**/*.ubj
+workbook/stage223_study/**/*.root
+workbook/stage223_study/**/*.parquet
+!workbook/stage223_study/**/*.png
+

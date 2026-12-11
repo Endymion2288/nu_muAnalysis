@@ -1,0 +1,188 @@
+schema_version: 1
+note: Stage 223 distilled No-reduced_charge working points (non-frozen reference artifact;
+  frozen cuts_timing*.yaml untouched).
+wp_bs_dual_hypothesis_params:
+  loaded_from_file: true
+  source_path: workbook/stage223_study/backscatter_tof/optimal_bs_tof_params.json
+  alpha_x: 0.44
+  alpha_y: 0.35000000000000003
+  r_center_mm:
+  - 10.0
+  - -21.0
+  sigma_spat0_ns: 0.4680256920866606
+  sigma_spat1_ns: 0.5995520152190641
+  rho_spat: -0.014165710869395056
+era_mip_scales:
+  data_global:
+    vn0: 99.716796875
+    vn1: 101.23967491149902
+    v1: 98.74322332382202
+    v20: 83.8338870048523
+    v21: 83.60762786865234
+    tim: 55.535802116394045
+    ps0: 5.03961136341095
+    ps1: 4.8263203561306
+  data_2022:
+    vn0: 93.94764989852905
+    vn1: 95.77626628875733
+    v1: 91.63062595367431
+    v20: 83.55853500366212
+    v21: 84.07582502365112
+    tim: 55.97193090438843
+    ps0: 4.957756984233856
+    ps1: 4.879054085016251
+  data_2023:
+    vn0: 99.06673755645751
+    vn1: 100.9313850402832
+    v1: 94.867919921875
+    v20: 83.8067993927002
+    v21: 84.47440490722656
+    tim: 55.84559551239014
+    ps0: 4.938157653808594
+    ps1: 4.820379965305328
+  data_2024_preCaloNu:
+    vn0: 100.00125713348389
+    vn1: 101.61254425048828
+    v1: 97.51163915377944
+    v20: 83.69196762084961
+    v21: 81.15341995239258
+    tim: 55.83062564849853
+    ps0: 4.916340594291687
+    ps1: 4.593172132968903
+  data_2024_CaloNu:
+    vn0: 100.04510467529298
+    vn1: 100.92144077301026
+    v1: 100.31170886993408
+    v20: 83.82714187622071
+    v21: 80.98451370239258
+    tim: 55.891231517791745
+    ps0: 4.917062225341797
+    ps1: 4.570502743721009
+  data_2024_postCaloNu:
+    vn0: 101.0256876373291
+    vn1: 102.71157417297364
+    v1: 99.05970428466797
+    v20: 83.98675956726073
+    v21: 81.63085880279542
+    tim: 55.8861865234375
+    ps0: 4.908626365661621
+    ps1: 4.564138464927673
+  data_2025:
+    vn0: 101.08373123852175
+    vn1: 103.0582830619812
+    v1: 101.37073713302613
+    v20: 83.8550019645691
+    v21: 85.6677465057373
+    tim: 55.545761308670045
+    ps0: 5.389799767732621
+    ps1: 5.411365489959716
+  data_2026:
+    vn0: 100.90613647460938
+    vn1: 102.72804857254029
+    v1: 102.64976474761963
+    v20: 84.3014435005188
+    v21: 90.07253105163574
+    tim: 52.71842155456543
+    ps0: 5.556737669706345
+    ps1: 5.511918933391571
+  mc:
+    vn0: 99.69078063964844
+    vn1: 99.74115753173828
+    v1: 87.29131698608398
+    v20: 86.08175277709961
+    v21: 87.1751937866211
+    tim: 55.75709915161133
+    ps0: 5.014827489852905
+    ps1: 5.0542895793914795
+working_points:
+  WP_NoRedQ_Raw40:
+    name: WP_NoRedQ_Raw40
+    strategy: NoRedQ
+    za_mode: raw40
+    allow_2hit: true
+    allow_1hit: true
+    t2: 3.5
+    t1: 4.0
+    tmax_2h: 18.0
+    tmax_1h: 18.0
+    q2hit_max: 180.0
+    wmax: 10.0
+    rf_notch_1h: 0.0
+  WP_NoRedQ_Comb1H:
+    name: WP_NoRedQ_Comb1H
+    strategy: NoRedQ
+    za_mode: raw40
+    allow_2hit: true
+    allow_1hit: true
+    t2: 3.5
+    t1: 4.0
+    tmax_2h: 19.5
+    tmax_1h: 95.0
+    q_max_mip: 1.8
+    dt10_bs_max: 2.8
+    wmax: 15.0
+    rf_notch_1h: 3.5
+    require_clean_status: true
+  WP_NoRedQ_PileupVeto:
+    name: WP_NoRedQ_PileupVeto
+    strategy: NoRedQ
+    za_mode: raw40
+    allow_2hit: true
+    allow_1hit: true
+    t2: 3.5
+    t1: 4.0
+    tmax_2h: 19.5
+    tmax_1h: 95.0
+    q_max_mip: 1.8
+    dt10_bs_max: 2.8
+    wmax: 15.0
+    rf_notch_1h: 3.5
+    require_clean_status: true
+    max_down_extra_pulse: 1
+    allow_late_2hit: true
+    tmax_2h_late: 95.0
+    rf_notch_2h: 4.0
+    dt10_bs_late_max: 2.2
+    q_min_mip_late_max: 0.78
+  WP_NoRedQ_ShowerStrat:
+    name: WP_NoRedQ_ShowerStrat
+    strategy: NoRedQ
+    za_mode: raw40
+    allow_2hit: true
+    allow_1hit: true
+    t2: 3.5
+    t1: 4.0
+    t2_shower: 2.5
+    t1_shower: 3.0
+    tmax_2h: 19.5
+    tmax_1h: 95.0
+    q_max_mip: 1.8
+    dt10_bs_max: 2.8
+    wmax: 15.0
+    rf_notch_1h: 3.5
+    require_clean_status: true
+    shower_strat: true
+    shower_v1_mip: 2.5
+    shower_v2_mip: 2.5
+    shower_long_tracks: 2
+  WP_NoRedQ_BDTDistilled:
+    name: WP_NoRedQ_BDTDistilled
+    strategy: NoRedQ
+    za_mode: raw40
+    allow_2hit: true
+    allow_1hit: true
+    t2: 4.5
+    t1: 4.0
+    tmax_2h: 18.0
+    tmax_1h: 95.0
+    rf_notch_1h: 2.5
+    q_max_mip: 1.8
+    dt10_bs_max: 2.8
+    wmax: 19.5
+    require_clean_status: true
+    max_down_extra_pulse: null
+    allow_late_2hit: true
+    tmax_2h_late: 95.0
+    rf_notch_2h: 4.0
+    dt10_bs_late_max: 2.2
+    q_min_mip_late_max: 0.78
