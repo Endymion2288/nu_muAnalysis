@@ -1,0 +1,4 @@
+arm	wp_label	fiducial	cr_background	S_tot	B_tot	B_UL90	R_trans	G4_albedo_syst_pct	Detector_Selection_syst_pct	rel_xsec_stat_pct	rel_xsec_tot_pct	delta_xsec_vs_2A_pct	verdict
+Track2B_i_PriorOnly_Track2A	WP_Global_BDTDistilled	Nominal Kin-SR (r_max<95, theta<25, pz0>100)	CR-Geom Nominal	1357.689	4.1922	7.7385	1.0	0.6206	4.3267	3.1451	6.2173	0.0	BASELINE_HEADLINE
+Track2B_ii_DirectDownstream_BDT	WP_Global_Expanded2B	Nominal Kin-SR (r_max<95, theta<25, pz0>100)	CR-Geom Nominal + R_trans Nuisance	1360.484	0.9073	6.9883	1.0252	0.6432	5.0959	3.1366	6.777	0.5597	NO_NET_GAIN_AFTER_SYST
+Track2B_iii_RelaxedFiducial_CRFar	WP_Track2B_iii_RelaxedFiducial	Relaxed Kin-SR (r_max<98, theta<27, pz0>80; syn-blinded)	Disjoint CR-Geom-Far (105<=r_max<135 | theta>=27)	1473.272	2.8269	9.0459	1.0	0.6599	2.483	3.0098	5.1393	-1.078	IMPROVES_OVER_2A
