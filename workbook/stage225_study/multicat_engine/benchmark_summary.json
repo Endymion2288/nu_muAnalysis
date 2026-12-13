@@ -1,0 +1,144 @@
+{
+  "warm_load_mmap_s": 0.0371,
+  "parity": {
+    "passed": true,
+    "max_lik_rel_diff": 1.1720709306806319e-07,
+    "max_cov_diff_vs_s224_pct": 8.881784197001252e-16,
+    "max_anchor_xsec_diff_pct": 0.0004800303524694627,
+    "max_anchor_stot_diff": 0.00048103800031640276,
+    "max_bb_asimov_mu_err": 0.0,
+    "rows": [
+      {
+        "label": "S0",
+        "S_tot": 1317.739,
+        "ref_S_tot": 1317.739,
+        "abs_diff_vs_ref_stot": 0.0001,
+        "rel_xsec_tot_pct": 6.24201,
+        "ref_xsec_pct": 6.242,
+        "abs_diff_vs_ref_xsec_pct": 7e-06,
+        "abs_diff_vs_s224_explicit_pct": 8.881784197001252e-16,
+        "bb_asimov_max_mu_err": 0.0,
+        "wall_ms": 3783.81
+      },
+      {
+        "label": "WP_Primary",
+        "S_tot": 1377.336,
+        "ref_S_tot": 1377.336,
+        "abs_diff_vs_ref_stot": 0.0005,
+        "rel_xsec_tot_pct": 6.26552,
+        "ref_xsec_pct": 6.266,
+        "abs_diff_vs_ref_xsec_pct": 0.00048,
+        "abs_diff_vs_s224_explicit_pct": 0.0,
+        "bb_asimov_max_mu_err": 0.0,
+        "wall_ms": 4327.67
+      }
+    ]
+  },
+  "timing_breakdown": [
+    {
+      "M_reco": 30,
+      "full_wp_wall_ms": 1504.58,
+      "woodbury_solve_ms": 3.687,
+      "explicit_eigen_solve_ms": 0.978,
+      "woodbury_speedup_x": 0.27,
+      "woodbury_vs_explicit_max_abs": 1.3877787807814457e-16
+    },
+    {
+      "M_reco": 120,
+      "full_wp_wall_ms": 2508.85,
+      "woodbury_solve_ms": 4.249,
+      "explicit_eigen_solve_ms": 6.069,
+      "woodbury_speedup_x": 1.43,
+      "woodbury_vs_explicit_max_abs": 1.942890293094024e-16
+    },
+    {
+      "M_reco": 240,
+      "full_wp_wall_ms": 2449.59,
+      "woodbury_solve_ms": 5.794,
+      "explicit_eigen_solve_ms": 28.287,
+      "woodbury_speedup_x": 4.88,
+      "woodbury_vs_explicit_max_abs": 2.0816681711721685e-16
+    },
+    {
+      "M_reco": 490,
+      "full_wp_wall_ms": 2702.69,
+      "woodbury_solve_ms": 7.375,
+      "explicit_eigen_solve_ms": 151.716,
+      "woodbury_speedup_x": 20.57,
+      "woodbury_vs_explicit_max_abs": 1.1102230246251565e-16
+    }
+  ],
+  "m120_bb_400toys": {
+    "model_mode": "model2",
+    "fisher_yield_pct": 4.3317,
+    "toy400_n_converged": 400,
+    "toy400_rms_pct": 4.5507,
+    "toy400_bias_pct": 0.5059,
+    "toy400_cov68_pct": 66.5,
+    "toy400_cov95_pct": 92.75,
+    "wall_ms": 316.71,
+    "fakedata_closure": {
+      "CaseA_FTF_BIC_SIBYLL_BnfP15_IFT2mm": {
+        "S_hat": 4437.5711,
+        "S_true": 4477.3241,
+        "pull_tot_xsec": -0.1871,
+        "pull_tot_with_lumi_mass": -0.1612,
+        "median_abs_pull_30bin": 0.0473,
+        "max_abs_pull_30bin": 0.2754,
+        "chi2_over_ndof": 0.0258
+      },
+      "CaseB_FTFP_INCLXX_QGSJET_BnfM15_HalbachP1p5": {
+        "S_hat": 4920.6796,
+        "S_true": 4871.9493,
+        "pull_tot_xsec": 0.2294,
+        "pull_tot_with_lumi_mass": 0.1975,
+        "median_abs_pull_30bin": 0.0739,
+        "max_abs_pull_30bin": 0.2038,
+        "chi2_over_ndof": 0.0143
+      }
+    }
+  },
+  "m120_split_era_s3_s4": {
+    "dmc_split_conservation_max_abs": 5.795364188543317e-14,
+    "lumi_corr_rel": 0.019596,
+    "rel_xsec_tot_pct": 5.0241,
+    "fakedata_closure": {
+      "CaseA_FTF_BIC_SIBYLL_BnfP15_IFT2mm": {
+        "S_hat": 4440.0847,
+        "S_true": 4477.3241,
+        "pull_tot_xsec": -0.171,
+        "pull_tot_with_lumi_mass": -0.1511,
+        "median_abs_pull_30bin": 0.0485,
+        "max_abs_pull_30bin": 0.2682,
+        "chi2_over_ndof": 0.0158
+      },
+      "CaseB_FTFP_INCLXX_QGSJET_BnfM15_HalbachP1p5": {
+        "S_hat": 4923.0313,
+        "S_true": 4871.9493,
+        "pull_tot_xsec": 0.2346,
+        "pull_tot_with_lumi_mass": 0.2073,
+        "median_abs_pull_30bin": 0.0715,
+        "max_abs_pull_30bin": 0.2142,
+        "chi2_over_ndof": 0.0097
+      }
+    }
+  },
+  "inferno_bench": {
+    "wall_s": 293.707,
+    "hard_vs_torch_parity_max_diff": 0.0,
+    "snapped_thresholds": {
+      "r_tgt_core": 88.0,
+      "r_tgt_fid": 100.5,
+      "r_tgt_outer": 116.0,
+      "r_max_core": 98.5,
+      "r_max0": 113.0,
+      "kappa_flare": 4000.0,
+      "theta_max": 41.0,
+      "r_trig_max": 110.0,
+      "r_ift_max": 116.0,
+      "r_max_cap": 124.9,
+      "r_vn_max": 120.0,
+      "pz0_min": 100.0
+    }
+  }
+}
