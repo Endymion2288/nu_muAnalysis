@@ -1,0 +1,272 @@
+{
+  "tool": "s226_4st_pilot_analyzer",
+  "schema_version": 22601,
+  "is_mc_only_pilot": true,
+  "blinding_leaked_data": 0,
+  "pilot_root": "/tmp/xcheng_s226_cache/s226_4st_pilot_merged.root",
+  "soa_dir": "/tmp/xcheng_s226_cache",
+  "hardware_tomo_json": "workbook/stage226_study/hardware_tomo/summary.json",
+  "halbach_mode": "5d_matched",
+  "backend": "native",
+  "wall_s": 410.632,
+  "join_summary": {
+    "genie_pilot_total": 49368,
+    "genie_vault_matched": 33174,
+    "match_fraction": 0.6719737481769568,
+    "fluka_pilot_total": 2257,
+    "fluka_vault_matched": 1397,
+    "fluka_match_fraction": 0.6189632255206026,
+    "genie_details": {
+      "sample": "genie",
+      "pilot_total": 49368,
+      "vault_matched": 33174,
+      "match_fraction": 0.6719737481769568,
+      "pilot_lt3_pos": 49118,
+      "vault_matched_lt3_pos": 33153,
+      "match_fraction_lt3_pos": 0.6749664074270125,
+      "duplicate_pilot_keys": 0,
+      "per_run": {
+        "200082": {
+          "pilot": 9301,
+          "matched": 6271,
+          "match_fraction": 0.674228577572304
+        },
+        "200083": {
+          "pilot": 12664,
+          "matched": 8759,
+          "match_fraction": 0.6916456096020215
+        },
+        "200089": {
+          "pilot": 4305,
+          "matched": 2650,
+          "match_fraction": 0.6155632984901278
+        },
+        "200093": {
+          "pilot": 7770,
+          "matched": 5242,
+          "match_fraction": 0.6746460746460746
+        },
+        "200094": {
+          "pilot": 10995,
+          "matched": 7545,
+          "match_fraction": 0.6862210095497954
+        },
+        "200100": {
+          "pilot": 4333,
+          "matched": 2707,
+          "match_fraction": 0.6247403646434341
+        }
+      }
+    },
+    "fluka_details": {
+      "sample": "fluka",
+      "pilot_total": 2257,
+      "vault_matched": 1397,
+      "match_fraction": 0.6189632255206026,
+      "pilot_lt3_pos": 2226,
+      "vault_matched_lt3_pos": 1390,
+      "match_fraction_lt3_pos": 0.6244384546271339,
+      "join_mode": "bucket_nearest_track_1to1",
+      "per_run": {
+        "210012": {
+          "pilot": 539,
+          "matched": 392,
+          "match_fraction": 0.7272727272727273
+        },
+        "210013": {
+          "pilot": 1210,
+          "matched": 647,
+          "match_fraction": 0.5347107438016528
+        },
+        "210016": {
+          "pilot": 508,
+          "matched": 358,
+          "match_fraction": 0.7047244094488189
+        }
+      }
+    },
+    "unit_check_mev_to_gev": {
+      "n_pairs": 33143,
+      "median_abs_rel_p3st_vs_vault": 0.030639016521216256,
+      "median_ratio_p3st_over_vault": 1.0003846221330328,
+      "passed_lt_10pct": true
+    }
+  },
+  "b_nu_nf_z_veto_summary": {
+    "b_nf_pbmag_suppression": 0.01,
+    "b_nf_radialw_ratio": 1.00355871886121,
+    "c1_4st_clean_frac": 0.7916373183069731,
+    "c1_3st_fallback_frac": 0.20836268169302682,
+    "pbmag_backscatter_inst0_gt0_frac": 0.03793103448275862,
+    "pbmag_4st_topo_pass_frac": 0.020689655172413793,
+    "pbmag_4st_clean_frac": 0.006896551724137931,
+    "pbmag_3st_fallback_frac": 0.993103448275862
+  },
+  "run3_projection": {
+    "by_model": {
+      "model1": {
+        "T0_master_3st": {
+          "model": "model1",
+          "halbach_mode": "5d_matched",
+          "tier": "T0_master_3st",
+          "inc_30bin_tot_pct": 5.347279799496481,
+          "inc_30bin_stat_pct": 2.7373983169637333,
+          "mean30_unreg_pct": 28.297184626229395,
+          "mean30_tikh_pct": 19.203921547139604,
+          "inc_35bin_tot_pct": 5.3532177782470205,
+          "mean35_unreg_pct": 30.675457405179355,
+          "mean35_tikh_pct": 21.2649895497407,
+          "tev_numu_3m_pct": 10.163302389952747,
+          "tev_numubar_3p_pct": 18.496503465865857,
+          "tev_ew_ratio_pct": 23.72131293818272
+        },
+        "T1_s16_rot_3st": {
+          "model": "model1",
+          "halbach_mode": "5d_matched",
+          "tier": "T1_s16_rot_3st",
+          "inc_30bin_tot_pct": 5.32833026148136,
+          "inc_30bin_stat_pct": 2.721942443868574,
+          "mean30_unreg_pct": 27.853285597758376,
+          "mean30_tikh_pct": 19.078595938405464,
+          "inc_35bin_tot_pct": 5.334120757093908,
+          "mean35_unreg_pct": 29.845055078525156,
+          "mean35_tikh_pct": 20.90111301877522,
+          "tev_numu_3m_pct": 9.820835654958268,
+          "tev_numubar_3p_pct": 17.190712718724853,
+          "tev_ew_ratio_pct": 21.89556229424467
+        },
+        "T2_s16_rot_4st_naive": {
+          "model": "model1",
+          "halbach_mode": "5d_matched",
+          "tier": "T2_s16_rot_4st_naive",
+          "inc_30bin_tot_pct": 5.04945551389423,
+          "inc_30bin_stat_pct": 2.6824646224282565,
+          "mean30_unreg_pct": 26.851207221043737,
+          "mean30_tikh_pct": 18.651778730896396,
+          "inc_35bin_tot_pct": 5.054243948356564,
+          "mean35_unreg_pct": 28.855841919880277,
+          "mean35_tikh_pct": 20.426478968849835,
+          "tev_numu_3m_pct": 9.439417680893806,
+          "tev_numubar_3p_pct": 16.58327192169466,
+          "tev_ew_ratio_pct": 20.963963440531444
+        },
+        "T3_hybrid_43st": {
+          "model": "model1",
+          "halbach_mode": "5d_matched",
+          "tier": "T3_hybrid_43st",
+          "inc_30bin_tot_pct": 5.034341444045573,
+          "inc_30bin_stat_pct": 2.707782958991966,
+          "mean30_unreg_pct": 27.303736499698708,
+          "mean30_tikh_pct": 18.85846174260569,
+          "inc_35bin_tot_pct": 5.038383840804618,
+          "mean35_unreg_pct": 29.288304061788885,
+          "mean35_tikh_pct": 20.67067940612893,
+          "tev_numu_3m_pct": 9.432853156321785,
+          "tev_numubar_3p_pct": 16.67493796315286,
+          "tev_ew_ratio_pct": 21.027740026430923
+        }
+      },
+      "model2": {
+        "T0_master_3st": {
+          "model": "model2",
+          "halbach_mode": "5d_matched",
+          "tier": "T0_master_3st",
+          "inc_30bin_tot_pct": 5.028418742313976,
+          "inc_30bin_stat_pct": 2.7373983169637333,
+          "mean30_unreg_pct": 28.189869366354436,
+          "mean30_tikh_pct": 19.034863654169218,
+          "inc_35bin_tot_pct": 5.029076627746036,
+          "mean35_unreg_pct": 30.562292751527735,
+          "mean35_tikh_pct": 21.099606307254987,
+          "tev_numu_3m_pct": 9.880257307753931,
+          "tev_numubar_3p_pct": 18.361051215237442,
+          "tev_ew_ratio_pct": 23.340256716177958
+        },
+        "T1_s16_rot_3st": {
+          "model": "model2",
+          "halbach_mode": "5d_matched",
+          "tier": "T1_s16_rot_3st",
+          "inc_30bin_tot_pct": 5.010314089487862,
+          "inc_30bin_stat_pct": 2.721942443868574,
+          "mean30_unreg_pct": 27.7457883702472,
+          "mean30_tikh_pct": 18.91187614742137,
+          "inc_35bin_tot_pct": 5.01100293932614,
+          "mean35_unreg_pct": 29.73337734104118,
+          "mean35_tikh_pct": 20.73773802956639,
+          "tev_numu_3m_pct": 9.543466140499646,
+          "tev_numubar_3p_pct": 17.08844135602458,
+          "tev_ew_ratio_pct": 21.55926332586855
+        },
+        "T2_s16_rot_4st_naive": {
+          "model": "model2",
+          "halbach_mode": "5d_matched",
+          "tier": "T2_s16_rot_4st_naive",
+          "inc_30bin_tot_pct": 4.878969581697694,
+          "inc_30bin_stat_pct": 2.6824646224282565,
+          "mean30_unreg_pct": 26.78783581552894,
+          "mean30_tikh_pct": 18.55305001157466,
+          "inc_35bin_tot_pct": 4.879390180858785,
+          "mean35_unreg_pct": 28.78167861961478,
+          "mean35_tikh_pct": 20.323984516996006,
+          "tev_numu_3m_pct": 9.242475964438908,
+          "tev_numubar_3p_pct": 16.43357564243322,
+          "tev_ew_ratio_pct": 20.59650914908844
+        },
+        "T3_hybrid_43st": {
+          "model": "model2",
+          "halbach_mode": "5d_matched",
+          "tier": "T3_hybrid_43st",
+          "inc_30bin_tot_pct": 4.8808519665448395,
+          "inc_30bin_stat_pct": 2.707782958991966,
+          "mean30_unreg_pct": 27.246703816395385,
+          "mean30_tikh_pct": 18.767847681985536,
+          "inc_35bin_tot_pct": 4.8814791527187245,
+          "mean35_unreg_pct": 29.220956428178425,
+          "mean35_tikh_pct": 20.57631454739825,
+          "tev_numu_3m_pct": 9.259089831644786,
+          "tev_numubar_3p_pct": 16.52573631955969,
+          "tev_ew_ratio_pct": 20.68233219033087
+        }
+      }
+    },
+    "halbach_mode": "5d_matched",
+    "backend": "native",
+    "t0_identity_override_max_diff": 3.552713678800501e-15
+  },
+  "go_nogo_recommendation": {
+    "verdict": "CONDITIONAL_GO",
+    "rationale": "Hybrid-43ST provides measurable gain (TeV sigma_qop 3.89x vs T0, B_nf_PbMag factor=0.010, >1 TeV EW gain=11.4%). Recommend targeted high-energy / MC24 deployment pending MR3 + MR4c integration.",
+    "prerequisites": [
+      "MR3_0051_redq",
+      "MR4c_calonu_blinding"
+    ],
+    "metrics": {
+      "tev_qop_gain_t3_vs_t0": 3.8916,
+      "tev_qop_gain_t3_vs_t1": 2.3201,
+      "tev_pmisid_t3_pct": 2.0984,
+      "eff_t3_rel_t0_all": 1.0121,
+      "b_nf_pbmag_suppression": 0.01,
+      "tev_ew_ratio_t0_m1_pct": 23.721,
+      "tev_ew_ratio_t1_m1_pct": 21.896,
+      "tev_ew_ratio_t3_m1_pct": 21.028,
+      "tev_ew_rel_improvement_pct": 11.36,
+      "mean35_tikh_rel_improvement_pct": 2.79
+    },
+    "measured_pilot_wall_per_job_s": 2780.4,
+    "measured_pilot_mb_per_job": 0.164,
+    "est_condor_cpu_h": 9719.9,
+    "est_eos_gb": 2.02
+  },
+  "deliverables": [
+    "summary.json",
+    "transfer_tensors_4st.json",
+    "pilot_matched_metrics.tsv",
+    "hybrid_43st_ablation.tsv",
+    "b_nu_nf_z_veto.tsv",
+    "run3_4st_projection_30_35bin.tsv",
+    "fig1_4st_vs_3st_qop_and_misid.png",
+    "fig2_hybrid_43st_nclusters0_guard.png",
+    "fig3_b_nu_nf_instation0_veto.png",
+    "fig4_run3_30_35bin_and_tev_ew_projection.png"
+  ]
+}

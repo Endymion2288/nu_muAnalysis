@@ -1,0 +1,23 @@
+metric	value	target	status
+PIT_uniformity_KS_flat_primary	0.01808	< 0.02	PASS
+PIT_uniformity_KS_natural_spec	0.01198	diag	INFO
+OOF_cov68_flat_pct	66.934	~68.0%	INFO
+OOF_cov90_flat_pct	89.702	~90.0%	INFO
+OOF_cov68_natural_pct	67.764	diag	INFO
+OOF_cov90_natural_pct	90.361	diag	INFO
+OOF_weighted_NLL_flat	0.05755	min	INFO
+OOF_weighted_NLL_natural	0.14045	diag	INFO
+Stage99_cal_offset_b	-0.00362	cal	INFO
+Stage99_cal_temp_T	0.98933	[0.5, 3.0]	INFO
+Macro_logRMSE_6bin_MDN	0.35622	< base	INFO
+Macro_logRMSE_6bin_pz0_0p8	0.53746	ref	INFO
+Bias_100_300GeV_lnE	0.03454	~0	INFO
+Diag6_purity_OOF_pct	73.935	>71.8%	INFO
+Diag6_S225_V14_7C_OOF_pct	72.836	S225_ref	INFO
+Diag6_S_lowY_purity_pct	83.939	>88%	INFO
+Diag6_S_midY_purity_pct	81.9	profile	INFO
+Diag6_S_disp_purity_pct	53.947	disp	INFO
+FTF_BIC_diag6_pct	74.173	|d|<0.25%	PASS
+FTFP_INCLXX_diag6_pct	74.105	|d|<0.25%	PASS
+ABCDisCoTEC_kappa_BDT	0.1506	1.00+-0.05	INFO
+B_nf_W_vs_Pb_AUC	0.9167	>0.65	INFO
