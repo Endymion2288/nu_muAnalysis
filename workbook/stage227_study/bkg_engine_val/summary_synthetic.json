@@ -1,0 +1,138 @@
+{
+  "schema_version": 22701,
+  "blinding_guard_version": "v2.0-stage219-strict+s227-atlas-L5",
+  "zero_reduced_charge_global_enforced": true,
+  "blinding_leaked_data": 0,
+  "tests": {
+    "test_01_blinding_injection_12_cases": {
+      "passed": true,
+      "poisoned_caught": 21,
+      "poisoned_total": 21,
+      "neg_passed": 6,
+      "neg_total": 6,
+      "vault_flagged_mask_ok": true,
+      "invalid_bcid_sentinel_ok": true,
+      "blinding_leaked_data": 0,
+      "wall_s": 0.06327005894854665
+    },
+    "test_02_continuous_cut_relaxation_zero_hardcoded": {
+      "passed": true,
+      "rvn_sweep_nu_nf": [
+        17.782,
+        33.032000000000004,
+        60.312400000000004,
+        100.59400000000001,
+        115.65120000000005
+      ],
+      "rvn_sweep_nu_ot": [
+        42.00999999999999,
+        76.92999999999998,
+        143.80000000000004,
+        267.25,
+        306.7299999999998
+      ],
+      "box_4st_b_tot_all": 129.54711593404247,
+      "cache_vs_chunk1_max_diff": 0.0,
+      "wall_s": 47.30642285803333
+    },
+    "test_03_mfmc_zero_bias_known_truth": {
+      "passed": true,
+      "mean_mfmc": 2.7483415357044594,
+      "bias_sigma": 1.420071677775569,
+      "var_reduction_factor": 20.07140552172218,
+      "mean_rho12_cv": 0.9811465064543539,
+      "mis_integral_est": 1.0034903173781005,
+      "mis_kish_neff_over_n": 0.5681758772263601,
+      "wall_s": 0.42300437903031707
+    },
+    "test_04_leff_vs_exact_poisson_gamma": {
+      "passed": true,
+      "max_abs_err_vs_poisson_gamma": 1.7763568394002505e-14,
+      "ul0_unw": 2.302585092994046,
+      "ul0_w200": 460.51701859880916,
+      "mc_ul90_geom_0p034": 0.04462027644582131,
+      "mc_ul90_nh_0p00237": 0.00395031124988383,
+      "wall_s": 0.005579255986958742
+    },
+    "test_05_fp64_sat_vs_bruteforce_exact": {
+      "passed": true,
+      "max_rel_diff_1corner": 3.1794822510736534e-16,
+      "max_rel_diff_inc_exc": 2.4721977937014472e-14,
+      "n_default_rules": 128000,
+      "n_ablation_cells": 16,
+      "scan_top4_verify_mrd": 1.6379630026149813e-09,
+      "wall_s": 137.80947372410446
+    },
+    "test_06_cuda_vs_cpu_raytracer_parity": {
+      "passed": true,
+      "cuda_verified": true,
+      "cuda_status": "verified_lt_1e-13",
+      "max_rel_diff_cuda_vs_cpu": 9.209938582411613e-16,
+      "max_chunk_diff": 0.0,
+      "by_dipoles_T": [
+        -0.57293531174,
+        -0.576083746,
+        -0.576074075
+      ],
+      "by_wall_160mm_T": 0.5302270697545681,
+      "bend_check": {
+        "by_dipole0_T": -0.57293531174,
+        "by_dipole1_T": -0.576083746,
+        "by_dipole2_T": -0.576074075,
+        "by_wall_160mm_T": 0.5302270697545681,
+        "median_x_s3_mup_mm": 7.3863917451887735,
+        "median_x_s3_mum_mm": -7.478139757237962,
+        "mean_x_s3_mup_mm": 7.3863917451887735,
+        "mean_x_s3_mum_mm": -7.478139757237962,
+        "hf_streams_checked": false,
+        "hf_sign_consistent": true,
+        "hf_med_dx_mup_mm": NaN,
+        "hf_med_dx_mum_mm": NaN,
+        "negative_by_sign_verified": true,
+        "mean_r_max_200gev_mm": 9.455094783815792
+      },
+      "wall_s": 0.6481974148191512
+    },
+    "test_07_fast_vs_frozen_likelihood_parity": {
+      "passed": true,
+      "backend": "cupy",
+      "max_rel_diff_fast_vs_frozen": 3.4200424324552815e-08,
+      "wall_s": 36.28936425503343
+    },
+    "test_08_b1_to_b5_extraction_and_pooling": {
+      "passed": true,
+      "n_pooled_strata": 4,
+      "b5_n_sr_za_obs": 515.0,
+      "pz_ultralow_cap_gev": 40.0,
+      "verify_frozen_mrd": 1.2250519862330417e-10,
+      "b5_single_wcap_roi_hits": 10.0,
+      "wall_s": 0.6493845898658037
+    },
+    "test_09_vetogm_calib_and_prd_qraw_qred": {
+      "passed": true,
+      "vetogm_w3_flags": [
+        true,
+        false,
+        false,
+        false
+      ],
+      "qred_sentinel_ok": true,
+      "ben_4channel_split": true,
+      "ben_215gev_exact_vs_fixed": [
+        0.9993888135400223,
+        0.3252627108850669
+      ],
+      "wall_s": 16.075420618988574
+    },
+    "test_10_honest_100x_math_contract": {
+      "passed": true,
+      "M1_value": 6108.623543856863,
+      "M2_value": 480000.0,
+      "M3_value": 1500.0,
+      "M6_value": 145.0,
+      "wall_s": 0.00019144080579280853
+    }
+  },
+  "all_passed": true,
+  "total_wall_s": 239.27455718629062
+}

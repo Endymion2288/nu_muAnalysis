@@ -1,0 +1,49 @@
+{
+  "schema_version": 22701,
+  "is_mc_only_pilot": true,
+  "zero_xaods_on_eos": true,
+  "blinding_leaked_data": 0,
+  "q_proposal_units": "mm^-2 GeV^-1",
+  "weight_convention": {
+    "q_proposal_units": "mm^-2 GeV^-1",
+    "prong_a_mc04_A0_A1_A2_weight": "Veach MIS expected muons for 2025_p0014 (period_id=6, 59.16 fb^-1); reweight to any era via Phi^(era)/(N_pool*q_proposal)",
+    "prong_a_calonu_A3_weight": "Single-stratum IS expected muons for 2024_CaloNu (period_id=3, 70.03 fb^-1); reweight via Phi^(era)/(N_A3*q_proposal)",
+    "prong_a_w_gen": "1 / (N_pool * q_proposal) [mm^2 GeV]",
+    "prong_b_B2025_weight": "FLUKA generator-weighted expected muons scaled to 2025_p0014 (period_id=6, 59.16 fb^-1), matching A0..A2 physical units inside mc_pilot['weight']",
+    "prong_b_B2025_w_gen": "gen_weight * (4956815 / N_B2025) [FLUKA generator-weighted EVNT counts]; q_proposal=1.0 sentinel"
+  },
+  "total_wall_cpu_h": 21.999,
+  "calonu_status": "TI12MCCaloNu_verified",
+  "all_ks_passed": true,
+  "unique_rng_seeds_verified": true,
+  "n_duplicate_truth_kinematics": 0,
+  "full_secondary_showers_preserved": true,
+  "secondary_non_mu_lead_trk_frac": 0.000333,
+  "geometry_tungsten_contrast": {
+    "X0_W_mm": 3.504,
+    "TI12MC04_fasernu_tungsten_mm": 793.5,
+    "TI12MC04_fasernu_x0": 226.5,
+    "TI12MCCaloNu_calonu_tungsten_mm": 500.0,
+    "TI12MCCaloNu_calonu_x0": 142.7,
+    "TI12MCCaloNu_ecal_extra_x0": 25.0,
+    "TI12MCCaloNu_layout_note": "100 mm front W + 4 LHCb ECAL modules (~25 X0) + 400 mm back W",
+    "ben_geobkgsim_1d_slab_tungsten_mm": 1052.0,
+    "ben_geobkgsim_1d_slab_x0": 300.2,
+    "calonu_stratum_a3_status": "TI12MCCaloNu_verified",
+    "fixes_ben_geobkgsim_flaws": [
+      "unique_per_job_deterministic_rng_seeds_no_time_null",
+      "zero_duplicate_truth_kinematics_asserted",
+      "full_secondary_showers_preserved_both_mu_plus_and_mu_minus",
+      "exact_3d_geomdb_ti12mc04_793p5mm_w_and_ti12mccalonu_500mm_w_plus_nd2fe14b_dipoles"
+    ]
+  },
+  "n_rows_soa": 284000,
+  "n_columns_soa": 78,
+  "soa_file_size_bytes": 83212352,
+  "total_gen": 284000,
+  "total_long_trk": 9013,
+  "prong_b_median_truth_vz_mm": -3990.0,
+  "contract3_json": "workbook/stage227_study/pilot/s227_pilot_weights_and_validation.json",
+  "soa_bin": "/tmp/xcheng_s227_cache/s227_soa_mc_pilot.bin",
+  "soa_manifest": "/tmp/xcheng_s227_cache/s227_soa_mc_pilot_manifest.json"
+}
