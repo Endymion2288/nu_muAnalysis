@@ -436,4 +436,17 @@ workbook/stage227_study/**/*.pt
 workbook/stage227_study/**/*.bin
 !workbook/stage227_study/**/*.png
 
+# Stage 228 P0-P3 closure, 4-factor eps_reco, B_fake dissection, and R(pz, theta) optimization
+build_s228/
+ntuples/stage228_*
+*.s228.tmp
+workbook/stage228_study/**/*.root
+workbook/stage228_study/**/*.npz
+workbook/stage228_study/**/*.ubj
+workbook/stage228_study/**/*.parquet
+workbook/stage228_study/**/*.pt
+workbook/stage228_study/**/*.bin
+!workbook/stage228_study/**/*.png
+!AnalysisZipFramework/s228_g4_slab_kernel.cc
+
 

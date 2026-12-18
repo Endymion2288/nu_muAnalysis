@@ -1,0 +1,10 @@
+rule	dataset	ben_applicability_exceeded	cr1_genie_contamination_frac	cr2_genie_contamination_frac	n_cr1_new	n_cr2_new	n_sr_new	ov_cr1_old_sr_new	ov_cr2_old_sr_new	ov_cr1_new_sr_new	ov_cr2_new_sr_new	ov_cr1_old_cr1_new	ov_sr_old_sr_new	ov_cr1_prd_sr_new	ov_sr_prd_sr_new
+WP0	data_2022_24_unblinded	False	0.89336615	0.12333059	80621	3937	839	0	0	0	0	80608	810	0	839
+WP0	mc_genie_2022_24	False	1	1	28.57652	108.17733	621.80177	0	0	0	0	28.57652	621.80177	0	621.80177
+WP0	mc_genie_2025_26_mc_only	False	1	1	26.145386	92.646908	598.37893	0	0	0	0	26.145386	598.37893	0	598.37893
+WP1_box	data_2022_24_unblinded	True	0.60918037	0.0065187425	149208	96299	1043	0	0	0	0	80608	810	0	839
+WP1_box	mc_genie_2022_24	True	1	1	48.729305	147.30774	717.31153	0	0	0	0	28.57652	621.80177	0	621.80177
+WP1_box	mc_genie_2025_26_mc_only	True	1	1	44.489084	127.19296	690.0525	0	0	0	0	26.145386	598.37893	0	598.37893
+WP2_circle	data_2022_24_unblinded	True	0.2603329	0.0015763811	255861	301502	3902	0	0	0	0	80608	795	0	824
+WP2_circle	mc_genie_2022_24	True	1	1	98.4264	170.70532	846.15423	0	0	0	0	28.57652	609.63831	0	609.63831
+WP2_circle	mc_genie_2025_26_mc_only	True	1	1	91.988032	150.02899	814.62493	0	0	0	0	26.145386	585.89024	0	585.89024

@@ -1,0 +1,11 @@
+rung	description	b_sr_2224	b_sr_err	b_sr_err_ben_ed1	ratio_vs_prev	b_2223	b_2024	b_24nocn	b_24cn	cr1_hpz_data	cr1_hpz_genie
+R0	Exact Ben (1052mm W, 3827, raw40, raw scint, bin0 bug, no CR1 GENIE sub)	0.069211991	0.012053146	0.017045723	nan	0.059255709	0.0099562826	nan	nan	12	12.80758
+R1	Fix bin0 bug (fine 0.1 mrad kernel, exclude dtheta < theta - 0.025)	0.057129212	0.010334633	0.014615378	0.82542361	0.050887402	0.00624181	nan	nan	12	12.80758
+R2	Subtract GENIE in CR1 (max(0, data - MC))	0.057147465	0.010339515	0.014622282	1.0003195	0.050911419	0.0062360459	nan	nan	12	12.80758
+R3	Fix 2D azimuthal solid-angle arc + exact [theta-tc, theta+tc] window	0.084842868	0.01628624	0.023032222	1.4846305	0.080395407	0.0044474611	nan	nan	12	12.80758
+R4	Full 4261 + !deadVN + caloNuClean + !run8248 + fitted scint + exact 3-era lumi	0.070471202	0.011295984	0.015974933	0.83060843	0.066029575	0.0044416263	nan	nan	14	13.49824
+R5	Tighten VetoNu raw cut: q_raw <= 40 -> q_raw < 30 pC	0.068715836	0.011202376	0.015842552	0.97509102	0.064317218	0.0043986172	nan	nan	15	12.507126
+R6	Switch to PRD reduced charge: q_raw < 30 -> q_red < 30 + fallback < 40	0.069450478	0.011152692	0.015772288	1.010691	0.065019845	0.0044306324	nan	nan	15	12.507126
+R7	Era-specific G4 (fasernu_793p5mm_W mu+- & calonu_400mm_muminus) + exact 3-era mix	0.063987391	0.010868231	0.015369999	0.92133839	0.063258171	0.00072922068	0.00028635091	0.00044286977	15	12.507126
+WP3_MFIS	WP3 4-factor MFIS B_geom(2022-24, WP0_q30) [N_eff=0, UL90=28]	0	0	nan	nan	nan	nan	nan	nan	nan	nan
+WP3_MFIS_q40	WP3 4-factor MFIS B_geom(2022-24, WP0_q40) [N_eff=0, UL90=28]	0	0	nan	nan	nan	nan	nan	nan	nan	nan
