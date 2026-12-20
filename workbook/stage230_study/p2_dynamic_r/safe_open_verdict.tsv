@@ -1,0 +1,15 @@
+candidate	tracking	params	G1	G2	G3	G4	G5	G6	oof_delta_inc_pp	optimism_gap_pct	UL90_shell_lf	UL90_shell_pilot_hf	Bnonnu_over_S_shell	wrong_sign_pct	n_obs_2224_100_105	pred_2224_100_105	pull_SB	z_cos2phi_cond_arc	reco4st_data	reco4st_expected	z_surv	n_pass	verdict
+Ref_R95	3ST	{"R": 95.0}	False	True	False	True	True	True	-0.0375524	0	0	0	0	0	0	0	0	0	nan	1	0	4	REFERENCE
+B0_R100	3ST	{"R": 100.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	BASELINE
+Ref_R105	3ST	{"R": 105.0}	True	False	False	False	False	False	-0.00809745	0	16.8425	0	0.256664	1.2643	107	43.7169	5.79026	5.98542	0.897196	1	3.07806	1	KEEP_R100
+B1_Rpz_th	3ST	{"R0": 100.0, "c_p": 0.0, "c_th": 0.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	KEEP_R100
+B2_Rpz_th_phi	3ST	{"R0": 100.0, "c_p": 0.0, "c_th": 0.0, "dR2": 0.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	KEEP_R100
+B3_r_plus_ksig	3ST	{"R_wall": 100.0, "k": 0.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	KEEP_R100
+B4_combined	3ST	{"R0": 100.0, "dR2": 0.0, "k": 0.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	KEEP_R100
+Ref_R95	4ST-KF	{"R": 95.0}	False	True	False	True	True	True	-0.0362437	0	0	0	0	0	0	0	0	0	nan	1	0	4	REFERENCE
+B0_R100	4ST-KF	{"R": 100.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	BASELINE
+Ref_R105	4ST-KF	{"R": 105.0}	True	False	False	True	True	False	-0.00369132	0	1.63714	1454.1	0.25664	1.2643	43	43.7161	-0.0951894	0.159776	0.897196	1	3.07806	3	KEEP_R100
+B1_Rpz_th	4ST-KF	{"R0": 100.0, "c_p": 0.0, "c_th": 0.0}	True	True	False	True	True	True	-0.00582812	0.131984	0	0	0	0	0	0	0	0	nan	1	0	5	CONDITIONAL
+B2_Rpz_th_phi	4ST-KF	{"R0": 100.0, "c_p": 0.0, "c_th": 0.0, "dR2": 0.0}	True	True	False	True	True	True	-0.00582812	0.131984	0	0	0	0	0	0	0	0	nan	1	0	5	CONDITIONAL
+B3_r_plus_ksig	4ST-KF	{"R_wall": 100.0, "k": 0.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	KEEP_R100
+B4_combined	4ST-KF	{"R0": 100.0, "dR2": 0.0, "k": 0.0}	False	True	False	True	True	True	0	0	0	0	0	0	0	0	0	0	nan	1	0	4	KEEP_R100
