@@ -1,0 +1,35 @@
+{
+  "artifacts": {
+    "fig01": "workbook/stage231_study/bkg_xsec/fig01_bkg_9cat_breakdown_schemes.png",
+    "fig02": "workbook/stage231_study/bkg_xsec/fig02_mfis3d_bgeom_vr_closure.png",
+    "fig03": "workbook/stage231_study/bkg_xsec/fig03_5axis_opt_pareto_oof.png",
+    "fig04": "workbook/stage231_study/bkg_xsec/fig04_xsec_30_35bin_plu_vs_wiener.png",
+    "fig05": "workbook/stage231_study/bkg_xsec/fig05_kkt_1000toys_and_closures.png",
+    "fig06": "workbook/stage231_study/bkg_xsec/fig06_safe_open_6gates_and_eraA.png",
+    "json_wiener_ac": "workbook/stage231_study/bkg_xsec/s231_wiener_svd_ac_export.json",
+    "tsv_bkg": "workbook/stage231_study/bkg_xsec/s231_bkg_9cat_summary.tsv",
+    "tsv_ew": "workbook/stage231_study/bkg_xsec/s231_ew_ratios_summary.tsv",
+    "tsv_safe_open": "workbook/stage231_study/bkg_xsec/s231_safe_open_6gates.tsv",
+    "tsv_xsec": "workbook/stage231_study/bkg_xsec/s231_xsec_uncertainty_budget.tsv"
+  },
+  "blinding_guard_version": "NoRedQBlindingGuard-v3.0",
+  "blinding_leaked_data_2526": 0,
+  "era_a_2224_closure": {
+    "blinding_guard_version": "NoRedQBlindingGuard-v3.0",
+    "blinding_leaked_data_2526": 0,
+    "data_2526_sr_rows": 0,
+    "frozen_rule_id": "S231_C2_Frozen",
+    "lumi_era_a_fb": 186.175,
+    "n_obs_2224": 971,
+    "n_obs_cat_a": 457,
+    "n_obs_cat_b1": 507,
+    "n_obs_cat_b2": 7,
+    "pred_sb_2224": 890.4150525272069,
+    "pull_sigma": 1.711182698653012,
+    "ratio_obs_pred": 1.0905026787721908,
+    "sigma_pred_2224": 35.63310320949147
+  },
+  "r_max_s123_locked_mm": 100.0,
+  "safe_open_verdict": "LOCK_R_MAX_LT_100MM",
+  "schema_version": 23101
+}
