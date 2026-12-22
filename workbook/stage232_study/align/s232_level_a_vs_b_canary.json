@@ -1,0 +1,70 @@
+{
+  "schema_version": "s232_level_a_vs_b_canary_v1",
+  "created_utc": "2026-12-22T03:15:43Z",
+  "elapsed_sec": 219.35,
+  "geomodel_parity": {
+    "mode": "geomodel_level_a_vs_level_b",
+    "max_ift_diff_um": 6.821210263296962e-10,
+    "max_st123_diff_um": 9.094947017729282e-10,
+    "pass_lt_0p5_um": true,
+    "per_era": {
+      "2022": {
+        "run_number": 8500,
+        "max_ift_diff_um": 4.547473508864641e-10,
+        "max_st123_diff_um": 9.094947017729282e-10,
+        "pass_lt_0p5_um": true
+      },
+      "2023": {
+        "run_number": 11705,
+        "max_ift_diff_um": 4.547473508864641e-10,
+        "max_st123_diff_um": 9.094947017729282e-10,
+        "pass_lt_0p5_um": true
+      },
+      "24pre": {
+        "run_number": 14647,
+        "max_ift_diff_um": 6.821210263296962e-10,
+        "max_st123_diff_um": 9.094947017729282e-10,
+        "pass_lt_0p5_um": true
+      },
+      "24CN": {
+        "run_number": 16068,
+        "max_ift_diff_um": 4.547473508864641e-10,
+        "max_st123_diff_um": 9.094947017729282e-10,
+        "pass_lt_0p5_um": true
+      },
+      "24post": {
+        "run_number": 17100,
+        "max_ift_diff_um": 6.821210263296962e-10,
+        "max_st123_diff_um": 9.094947017729282e-10,
+        "pass_lt_0p5_um": true
+      },
+      "2025": {
+        "run_number": 19650,
+        "max_ift_diff_um": 4.547473508864641e-10,
+        "max_st123_diff_um": 6.821210263296962e-10,
+        "pass_lt_0p5_um": true
+      },
+      "2026": {
+        "run_number": 22500,
+        "max_ift_diff_um": 6.821210263296962e-10,
+        "max_st123_diff_um": 6.821210263296962e-10,
+        "pass_lt_0p5_um": true
+      }
+    }
+  },
+  "rich_ift_dump_parity": {
+    "mode": "s232_rich_ift_dump_canary",
+    "n_wafers_matched": 48,
+    "n_events_matched": 200,
+    "n_clusters_matched": 26,
+    "max_wafer_center_diff_um": 1.1380224234199786e-09,
+    "max_wafer_axis_err": 1.1852935313446273e-15,
+    "max_cluster_du_um": 0.009088708669112046,
+    "max_cluster_d3d_um": 0.10963741944273692,
+    "pass_lt_0p5_um": true
+  },
+  "pass_gate_b3": true,
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "n_sr_events_in_align_fit": 0
+}

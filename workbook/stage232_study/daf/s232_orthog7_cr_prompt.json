@@ -1,0 +1,65 @@
+{
+  "all_pass_gate2": false,
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "guard_version": "NoRedQBlindingGuard-v3.1",
+  "schema_version": 23201,
+  "variables": {
+    "N_eff": {
+      "abs_auc_minus_0p5": 0.008539936805519233,
+      "auc": 0.5085399368055192,
+      "ks_stat": 0.04534869687704812,
+      "n_data": 8150,
+      "n_fluka": 21756,
+      "pass_gate2": true
+    },
+    "Z_kappa_exact": {
+      "abs_auc_minus_0p5": 0.0022188916568092742,
+      "auc": 0.4977811083431907,
+      "ks_stat": 0.029629999358449566,
+      "n_data": 8150,
+      "n_fluka": 21756,
+      "pass_gate2": true
+    },
+    "Z_nonbend": {
+      "abs_auc_minus_0p5": 0.036872218121996925,
+      "auc": 0.5368722181219969,
+      "ks_stat": 0.057971733382439106,
+      "n_data": 8019,
+      "n_fluka": 21276,
+      "pass_gate2": true
+    },
+    "chi2_int_red": {
+      "abs_auc_minus_0p5": 0.016368612565392626,
+      "auc": 0.4836313874346074,
+      "ks_stat": 0.06630874639178519,
+      "n_data": 8150,
+      "n_fluka": 21756,
+      "pass_gate2": true
+    },
+    "chi2_kink_pb": {
+      "abs_auc_minus_0p5": 0.056932747026345876,
+      "auc": 0.4430672529736541,
+      "ks_stat": 0.13682436663568967,
+      "n_data": 8150,
+      "n_fluka": 21756,
+      "pass_gate2": false
+    },
+    "dlnL_12": {
+      "abs_auc_minus_0p5": 0.0011226208645358504,
+      "auc": 0.5011226208645359,
+      "ks_stat": 0.022340397207969764,
+      "n_data": 8150,
+      "n_fluka": 21756,
+      "pass_gate2": true
+    },
+    "ln_BF_ift": {
+      "abs_auc_minus_0p5": 0.0037689695081645214,
+      "auc": 0.5037689695081645,
+      "ks_stat": 0.022464356977653366,
+      "n_data": 8150,
+      "n_fluka": 21756,
+      "pass_gate2": true
+    }
+  }
+}

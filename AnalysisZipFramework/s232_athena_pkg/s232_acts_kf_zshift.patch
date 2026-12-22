@@ -1,0 +1,116 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,28 +91,6 @@
+     TrackFindersLib
+ )
+ 
+-# Install files from the package:
+-atlas_add_test( CandidateIsolatedSmoothing_test
+-    SOURCES test/CandidateIsolatedSmoothing_test.cxx
+-    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-    LINK_LIBRARIES ActsCore ${EIGEN_LIBRARIES}
+-    POST_EXEC_SCRIPT nopost.sh
+-)
+-
+-atlas_add_test( CircleFitTrackSeedFixes_test
+-    SOURCES test/CircleFitTrackSeedFixes_test.cxx
+-    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-    LINK_LIBRARIES ActsCore ${EIGEN_LIBRARIES}
+-    POST_EXEC_SCRIPT nopost.sh
+-)
+-
+-atlas_add_test( KalmanFitterCovarianceTransport_test
+-    SOURCES test/KalmanFitterCovarianceTransport_test.cxx
+-    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-    LINK_LIBRARIES ActsCore FaserActsGeometryLib ${EIGEN_LIBRARIES}
+-    POST_EXEC_SCRIPT nopost.sh
+-)
+-
+-# atlas_install_headers(FaserActsKalmanFilter)
++# Stage 232 overlay installs FaserActsKalmanFilter python modules alongside the component
++# (preventing atlas_add_component's __init__.py from shadowing OV_S16 on PYTHONPATH; tests/scripts stripped).
+ atlas_install_python_modules( python/*.py )
+-atlas_install_scripts( test/*.py )
+--- a/src/CircleFitTrackSeedHelpers.h
++++ b/src/CircleFitTrackSeedHelpers.h
+@@ -12,6 +12,9 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
+ 
+ namespace FaserActsKalman {
+ 
+@@ -33,6 +36,30 @@
+ /// initialization upstream of Station_0.
+ inline constexpr double kStation0MinSafeOriginMm = -1909.5;
+ 
++/// Opt-in Stage 232 ACTS Station_0 z-shift (mm) from S232_ACTS_IFT_ZSHIFT_MM.
++/// Exact same validation as FaserActsLayerBuilder: absent/empty -> 0.0;
++/// non-numeric/non-finite/outside [-60, +5] mm -> throw; |v| <= 1e-2 -> 0.0.
++inline double s232IftZShiftMm() {
++  const char* envVal = std::getenv("S232_ACTS_IFT_ZSHIFT_MM");
++  if (!envVal || envVal[0] == '\0') {
++    return 0.0;
++  }
++  char* endPtr = nullptr;
++  const double v = std::strtod(envVal, &endPtr);
++  if (endPtr == envVal || (endPtr && *endPtr != '\0') || !std::isfinite(v) || v < -60.0 || v > 5.0) {
++    throw std::runtime_error(
++        std::string("Invalid S232_ACTS_IFT_ZSHIFT_MM (expected finite value in [-60, +5] mm): ") + envVal);
++  }
++  return (std::abs(v) <= 1e-2) ? 0.0 : v;
++}
++
++/// Effective minimum safe origin coordinate along the active beam axis strictly inside
++/// Station_0 ([-1910.15 + shift, -1810.15 + shift] mm): -1909.5 mm (0-ULP) when unset/0,
++/// -1934.5 mm when S232_ACTS_IFT_ZSHIFT_MM = -25.0.
++inline double station0MinSafeOriginMm() {
++  return kStation0MinSafeOriginMm + s232IftZShiftMm();
++}
++
+ /// Physical FASER z_F geometry and material constants for 4-station IFT + Pb seeding.
+ inline constexpr double kVetoPbCenterZMm = -1694.65;
+ inline constexpr double kDipole0ZInMm = -1565.3;
+--- a/src/CircleFitTrackSeedTool.cxx
++++ b/src/CircleFitTrackSeedTool.cxx
+@@ -213,7 +213,7 @@
+     if (!selectedSeeds.empty()) {
+       origin = minSeed->minZ - 10;
+       if (anyHasIFT) {
+-        origin = std::max(origin, FaserActsKalman::kStation0MinSafeOriginMm);
++        origin = std::max(origin, FaserActsKalman::station0MinSafeOriginMm());
+       }
+     } else {
+       origin = 0;
+@@ -230,7 +230,7 @@
+     double seedOrig = origin;
+     if (!backward && anyHasIFT) {
+       seedOrig = seed.hasIFT
+-          ? std::max(seed.minZ - 10.0, FaserActsKalman::kStation0MinSafeOriginMm)
++          ? std::max(seed.minZ - 10.0, FaserActsKalman::station0MinSafeOriginMm())
+           : (seed.minZ - 10.0);
+       seed.seedOrigin = seedOrig;
+     }
+--- a/src/KalmanFitterTool.cxx
++++ b/src/KalmanFitterTool.cxx
+@@ -334,7 +334,7 @@
+   }
+ 
+   // Set the start position 10 mm upstream of the first track parameter along the active beam axis,
+-  // clamped strictly inside Station_0 (>= -1909.5 mm) so 4-station IFT refits do not start outside
++  // clamped strictly inside Station_0 (>= station0MinSafeOriginMm()) so 4-station IFT refits do not start outside
+   // the Station_0 tracking volume.
+   const auto* fgctx = gctx.get<const FaserActsGeometryContext*>();
+   const bool rotated = fgctx ? fgctx->geometryRotation
+@@ -342,7 +342,7 @@
+   const Trk::TrackParameters* frontParams = inputTrack->trackParameters()->front();
+   const auto& frontPos = frontParams->position();
+   const double frontCoord = rotated ? frontPos.x() : frontPos.z();
+-  const double origin = std::max(frontCoord - 10.0, FaserActsKalman::kStation0MinSafeOriginMm);
++  const double origin = std::max(frontCoord - 10.0, FaserActsKalman::station0MinSafeOriginMm());
+   auto pSurface = FaserActs::makeTargetPlaneSurface(origin, rotated);
+ 
+   // Identify exact source surface of frontParams: for backward CKF tracks, front() is the

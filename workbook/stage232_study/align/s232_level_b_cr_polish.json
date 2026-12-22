@@ -1,0 +1,304 @@
+{
+  "schema_version": "s232_level_b_cr_polish_v1",
+  "created_utc": "2026-12-22T07:19:15Z",
+  "elapsed_sec": 9.14,
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "n_sr_events_in_align_fit": 0,
+  "z_pivot_ift_mm": -1860.15,
+  "convention": "active_SE3_delta_on_aligned_s232_wafer_frames: p_polished = make_cr_global_delta(alpha_6dof, z_pivot) @ p_aligned; alpha=[dx_mm, dy_mm, dz_mm, rx_rad, ry_rad, rz_rad]",
+  "eras": {
+    "2022": {
+      "apply_recommended": true,
+      "n_cr_fit": 2668,
+      "alpha_6dof": [
+        0.32999383323039533,
+        0.03792211421968646,
+        -7.663171695896671,
+        -0.017559924665455362,
+        -0.027112500549350018,
+        0.0009952681260316485
+      ],
+      "sigma_6dof": [
+        0.022580304903706484,
+        0.004382835857376179,
+        1.0891009643625984,
+        0.024337981167926757,
+        0.026889503094165646,
+        0.000100738366376142
+      ],
+      "cov_6x6": [
+        [
+          0.000509870169544351,
+          -3.277519270489851e-07,
+          0.0002626170083731061,
+          -2.5813066186519594e-07,
+          5.829584057438111e-05,
+          1.1578967754599618e-08
+        ],
+        [
+          -3.277519270489851e-07,
+          1.9209250152702384e-05,
+          0.0002474473360179953,
+          -1.1865570354361305e-05,
+          -3.224755563861788e-06,
+          -6.415314607953856e-08
+        ],
+        [
+          0.0002626170083731061,
+          0.0002474473360179953,
+          1.1861409105755416,
+          -2.5458658996125172e-05,
+          -0.0016919659204577147,
+          2.89969556166794e-06
+        ],
+        [
+          -2.5813066186519594e-07,
+          -1.1865570354361305e-05,
+          -2.5458658996125172e-05,
+          0.0005923373273303574,
+          -1.489659962254103e-05,
+          9.036640273662274e-08
+        ],
+        [
+          5.829584057438111e-05,
+          -3.224755563861788e-06,
+          -0.0016919659204577147,
+          -1.489659962254103e-05,
+          0.0007230453766511439,
+          -1.2456112763649755e-07
+        ],
+        [
+          1.1578967754599618e-08,
+          -6.415314607953856e-08,
+          2.89969556166794e-06,
+          9.036640273662274e-08,
+          -1.2456112763649755e-07,
+          1.0148218460133816e-08
+        ]
+      ],
+      "alpha_trans_rz_only": [
+        0.32999383323039533,
+        0.03792211421968646,
+        -7.663171695896671,
+        0.0,
+        0.0,
+        0.0009952681260316485
+      ],
+      "tx_mm": 0.32999383323039533,
+      "err_tx_mm": 0.022580304903706484,
+      "ty_mm": 0.03792211421968646,
+      "err_ty_mm": 0.004382835857376179,
+      "tz_mm": -7.663171695896671,
+      "err_tz_mm": 1.0891009643625984,
+      "rx_mrad": -17.559924665455362,
+      "err_rx_mrad": 24.337981167926756,
+      "ry_mrad": -27.112500549350017,
+      "err_ry_mrad": 26.889503094165647,
+      "rz_mrad": 0.9952681260316486,
+      "err_rz_mrad": 0.100738366376142,
+      "chi2_red": 1.598949375798151,
+      "oof_2fold": {
+        "n_f0": 1337,
+        "n_f1": 1331,
+        "ty_f0_mm": 0.04237209015763132,
+        "ty_f1_mm": 0.033835343624834105,
+        "tz_f0_mm": -7.3241478238156805,
+        "tz_f1_mm": -7.361642373592787,
+        "pulls_6dof_sigma": [
+          0.17320083766827965,
+          0.9723603366665977,
+          0.01717829515281733,
+          2.7778172088003563,
+          1.844524025103587,
+          1.8725221132425194
+        ],
+        "pass_tz_lt_1p5_sigma": true,
+        "pass_trans_lt_1sigma": true
+      },
+      "recommended_align_delta": [
+        0.32999383323039533,
+        0.03792211421968646,
+        -7.663171695896671,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "recommended_cli_arg": "0.329994,0.037922,-7.663172,0.0,0.0,0.0",
+      "apply_mode": "translation_only_oof_lt_1sigma",
+      "root_cause_2022_residual": "Wave-0 2022 fit on FASER-04 (8.9% t4_valid) shifted tz -27.11->-22.16 mm when pre-conditioning to FASER-03 planes without FASER-03's 24 Interface1/2/3 module tx_mod (+-250 um); independent L1 EIV-free closure confirms stable early/late 2022 rigid residual tz=-8.42+-1.49 mm (early -7.81+-2.14, late -9.16+-2.07), while rx/ry/rz OOF pulls (1.8-2.8sig) reflect FASER-03 per-module tx_mod scatter (-483..+171 um) rather than station tilt.",
+      "per_layer_eiv_free_y": {
+        "L0": {
+          "n": 2698,
+          "dy0_um": -96.0,
+          "err_dy0_um": 5.6,
+          "tz_mm": -12.44,
+          "err_tz_mm": 1.54,
+          "rz_mrad": -0.182
+        },
+        "L1_independent": {
+          "n": 2653,
+          "dy0_um": -76.5,
+          "err_dy0_um": 5.4,
+          "tz_mm": -8.42,
+          "err_tz_mm": 1.49,
+          "rz_mrad": -0.223
+        },
+        "L2": {
+          "n": 2702,
+          "dy0_um": -76.0,
+          "err_dy0_um": 5.1,
+          "tz_mm": -2.63,
+          "err_tz_mm": 1.41,
+          "rz_mrad": -0.135
+        }
+      },
+      "per_run_L1_stability": {
+        "early_r_le_8913": {
+          "n": 1336,
+          "dy0_um": -81.4,
+          "err_dy0_um": 7.6,
+          "tz_mm": -7.81,
+          "err_tz_mm": 2.14
+        },
+        "late_r_gt_8913": {
+          "n": 1317,
+          "dy0_um": -71.4,
+          "err_dy0_um": 7.6,
+          "tz_mm": -9.16,
+          "err_tz_mm": 2.07
+        }
+      },
+      "L1_side0_per_module_med_du_um": {
+        "phi0_eta-1": -93.7,
+        "phi0_eta+1": -483.3,
+        "phi1_eta-1": -344.9,
+        "phi1_eta+1": -59.8,
+        "phi2_eta-1": 133.8,
+        "phi2_eta+1": -118.1,
+        "phi3_eta-1": -26.5,
+        "phi3_eta+1": 170.6
+      }
+    },
+    "2023": {
+      "apply_recommended": false,
+      "alpha_6dof": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "already_closed_within_2sigma",
+      "recommended_align_delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "24pre": {
+      "apply_recommended": false,
+      "alpha_6dof": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "already_closed_tz=-0.06mm_dy0=-0.3um",
+      "recommended_align_delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "24CN": {
+      "apply_recommended": false,
+      "alpha_6dof": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "already_closed_tz=-0.36mm_dy0=-2.3um",
+      "recommended_align_delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "24post": {
+      "apply_recommended": false,
+      "alpha_6dof": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "already_closed_tz=+1.60mm_dy0=+3.2um",
+      "recommended_align_delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "2025": {
+      "apply_recommended": false,
+      "alpha_6dof": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "already_closed_tz=+0.86mm_dy0=+0.8um",
+      "recommended_align_delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "2026": {
+      "apply_recommended": false,
+      "alpha_6dof": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "already_closed_tz=+0.14mm_dy0=+3.2um",
+      "recommended_align_delta": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  }
+}

@@ -484,5 +484,23 @@ workbook/stage231_study/**/*.pt
 workbook/stage231_study/**/*.bin
 !workbook/stage231_study/**/*.png
 
+# Stage 232 4ST efficiency, CR-only 6-DOF IFT alignment, 7D-Pb-DAF, and NoRedQ xsec re-integration
+build_s232/
+build_s232_athena/
+ntuples/stage232_*
+ntuples/s232_rich_ift_vault_v1/
+*.s232.tmp
+workbook/stage232_study/**/*.root
+workbook/stage232_study/**/*.db
+workbook/stage232_study/**/*.npz
+workbook/stage232_study/**/*.ubj
+workbook/stage232_study/**/*.parquet
+workbook/stage232_study/**/*.pt
+workbook/stage232_study/**/*.bin
+workbook/stage232_study/**/*.log
+workbook/stage232_study/**/*PoolFileCatalog.xml
+!workbook/stage232_study/**/*.png
+
+
 
 

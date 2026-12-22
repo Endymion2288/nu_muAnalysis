@@ -1,0 +1,177 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,73 +40,5 @@
+ 		  )
+ 
+ 
+-# Component(s) in the package:
+-atlas_add_component( FaserActsGeometry
+-                         src/FaserActsSurfaceMappingTool.cxx
+-                         src/FaserActsMaterialMapping.cxx
+-                         src/FaserActsMaterialJsonWriterTool.cxx
+-                         src/FaserActsTrackingGeometrySvc.cxx
+-                         src/FaserActsTrackingGeometryTool.cxx
+-                         src/FaserActsWriteTrackingGeometry.cxx
+-                         src/FaserActsObjWriterTool.cxx
+-                         src/FaserActsExtrapolationAlg.cxx
+-                         src/FaserActsExtrapolationTool.cxx
+-                         src/FaserActsPropStepRootWriterSvc.cxx
+-                         src/FaserActsMaterialTrackWriterSvc.cxx
+-                         src/FaserActsAlignmentCondAlg.cxx
+-                         src/NominalAlignmentCondAlg.cxx
+-                         src/FaserActsVolumeMappingTool.cxx
+-                         src/FaserActsGeometryBoundaryTestAlg.h
+-                         src/FaserActsGeometryBoundaryTestAlg.cxx
+-                         src/components/*.cxx
+-                         PUBLIC_HEADERS FaserActsGeometry
+-                         INCLUDE_DIRS ${CLHEP_INCLUDE_DIRS} ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-                         LINK_LIBRARIES ${CLHEP_LIBRARIES} ${EIGEN_LIBRARIES} ${BOOST_LIBRARIES}
+-                         EventInfo
+-                         AthenaBaseComps
+-                         GaudiKernel
+-                         FaserActsGeometryLib
+-                         ActsInteropLib
+-                         FaserActsGeometryInterfacesLib
+-                         ActsCore
+-                         ActsGeometryLib
+-                         ActsGeometryInterfacesLib
+-                         GeoModelFaserUtilities
+-                         MagFieldInterfaces
+-                         MagFieldElements
+-                         MagFieldConditions
+-                         GeneratorObjects 
+-                         TrackerIdentifier 
+-                         TrkGeometry
+-
+-)
+-
+-# Install files from the package:
+-# atlas_install_headers( FaserActsGeometry )
+-atlas_install_python_modules( python/*.py )
+-atlas_install_data( data/*.json.gz )
+-atlas_install_scripts( test/*.py )
+-
+-atlas_add_test( FaserActsFrameTransforms_test
+-                SOURCES test/FaserActsFrameTransforms_test.cxx
+-                INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-                LINK_LIBRARIES FaserActsGeometryLib ActsCore ActsPluginJson nlohmann_json::nlohmann_json ${EIGEN_LIBRARIES}
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( FaserActsRotatedMaterialMap_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_rotated_material_map.py
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 60
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundaryUnrotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --no-geometryRotation
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT nopost.sh)
++# Stage 232 overlay builds ONLY FaserActsGeometryLib (linked via DT_NEEDED by OV_S16's
++# libFaserActsGeometry.so, avoiding duplicate Gaudi .components / .confdb2 / data entries!).
+--- a/src/FaserActsLayerBuilder.cxx
++++ b/src/FaserActsLayerBuilder.cxx
+@@ -33,6 +33,28 @@
+ #include "Acts/Definitions/Units.hpp"
+ #include "Acts/Utilities/BinningType.hpp"
+ 
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
++
++namespace {
++double s232IftZShiftMm() {
++  const char* envVal = std::getenv("S232_ACTS_IFT_ZSHIFT_MM");
++  if (!envVal || envVal[0] == '\0') {
++    return 0.0;
++  }
++  char* endPtr = nullptr;
++  const double v = std::strtod(envVal, &endPtr);
++  if (endPtr == envVal || (endPtr && *endPtr != '\0') || !std::isfinite(v) || v < -60.0 || v > 5.0) {
++    throw std::runtime_error(
++        std::string("Invalid S232_ACTS_IFT_ZSHIFT_MM (expected finite value in [-60, +5] mm): ") + envVal);
++  }
++  return (std::abs(v) <= 1e-2) ? 0.0 : v;
++}
++}  // namespace
++
+ using Acts::Surface;
+ using Acts::Transform3;
+ using Acts::Translation3;
+@@ -275,9 +297,17 @@
+ 
+   std::shared_ptr<const Acts::ProtoSurfaceMaterial> materialProxy = nullptr;
+ 
+-  double layerPos = 0.5 * (pl.min(axisBin) + pl.max(axisBin));
+-  // increase layerThickness by 4 mm so that after alignment shifts all modules are still within the boundaries
++  const double iftShiftMm = (m_cfg.station == 0) ? s232IftZShiftMm() : 0.0;
++  double layerPos = 0.5 * (pl.min(axisBin) + pl.max(axisBin)) + iftShiftMm * 1_mm;
++  // increase layerThickness by 4 mm (or to 28 mm total when S232_ACTS_IFT_ZSHIFT_MM != 0 on Station_0,
++  // enclosing all 7 aligned real-data eras around -25.0 mm shift from nominal ProtoLayer midpoints
++  // -1891.65/-1860.15/-1828.65 mm with >=2.09 mm margin and 3.5 mm inter-layer gap!)
+   double layerThickness = (pl.max(axisBin) - pl.min(axisBin)) + 4_mm;
++  if (m_cfg.station == 0 && iftShiftMm != 0.0) {
++    layerThickness = std::max(layerThickness, 28.0_mm);
++    ACTS_INFO("[S232] Station_0 plane " << m_cfg.plane << ": S232_ACTS_IFT_ZSHIFT_MM=" << iftShiftMm
++              << " mm -> layerPos=" << layerPos << " mm, layerThickness=" << layerThickness << " mm");
++  }
+   double layerPosInner = layerPos - layerThickness / 2.;
+   double layerPosOuter = layerPos + layerThickness / 2.;
+   if (std::abs(layerPosInner) > std::abs(layerPosOuter)) std::swap(layerPosInner, layerPosOuter);
+--- a/src/CuboidVolumeBuilder.cxx
++++ b/src/CuboidVolumeBuilder.cxx
+@@ -105,6 +105,26 @@
+         pl.envelope[binningValue] = {halfThick, halfThick};
+         protoLayer = pl;
+       }
++    } else if (ap != nullptr) {
++      Acts::ProtoLayer pl(gctx, cfg.surfaces);
++      const double layerPos = fgctx->geometryRotation
++          ? cfg.surfaceCfg.position.x()
++          : cfg.surfaceCfg.position.z();
++      if (std::abs(pl.medium(binningValue) - layerPos) > 0.5e-2 * Acts::UnitConstants::mm) {
++        double appMin = std::numeric_limits<double>::max();
++        double appMax = -std::numeric_limits<double>::max();
++        for (const auto* srf : ap->containedSurfaces()) {
++          if (!srf) continue;
++          const auto c = srf->center(gctx);
++          const double v = fgctx->geometryRotation ? c.x() : c.z();
++          appMin = std::min(appMin, v);
++          appMax = std::max(appMax, v);
++        }
++        if (appMax > appMin) {
++          pl.extent.set(binningValue, appMin, appMax);
++          protoLayer = pl;
++        }
++      }
+     }
+     return layerCreator.planeLayer(gctx, cfg.surfaces, cfg.binsX, cfg.binsY,
+                                    binningValue, protoLayer, trafo,
+@@ -126,12 +146,16 @@
+   // Construct return value
+   std::pair<double, double> minMax = std::make_pair(
+       std::numeric_limits<double>::max(), -std::numeric_limits<double>::max());
+-  for (const auto& layercfg : cfg.layerCfg) {
++  for (size_t i = 0; i < cfg.layerCfg.size(); ++i) {
++    const auto& layercfg = cfg.layerCfg[i];
+     auto pos = fgctx->geometryRotation ? layercfg.surfaceCfg.position.x() : layercfg.surfaceCfg.position.z();
+     // For Faser, the thickness of each tracker layer is about 5 mm due to staggering structure of SCTs
+     // (surfaceCfg.thickness == 0 -> halfSpan = 8 mm). Passive scintillator/radiator volumes set
+     // surfaceCfg.thickness = zHalfLength (e.g. 10 mm for Veto plates, 50 mm for VetoRadiator Pb).
+-    const double halfSpan = std::max(8_mm, layercfg.surfaceCfg.thickness);
++    double halfSpan = std::max(8_mm, layercfg.surfaceCfg.thickness);
++    if (i < cfg.layers.size() && cfg.layers[i] != nullptr) {
++      halfSpan = std::max(halfSpan, 0.5 * cfg.layers[i]->thickness() + 0.5_mm);
++    }
+     if (pos - halfSpan < minMax.first) {
+       minMax.first = pos - halfSpan;
+     }

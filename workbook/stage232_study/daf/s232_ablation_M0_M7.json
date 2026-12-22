@@ -1,0 +1,135 @@
+{
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "guard_version": "NoRedQBlindingGuard-v3.1",
+  "models": {
+    "M0": {
+      "cr_data_mc_gap_pp": -7.743359098164582,
+      "eff_all_pct": 80.37192399700312,
+      "eff_nc0_gt100_pct": 72.78753801880397,
+      "model": "M0_S231_Frozen",
+      "purity_st0_pct": null,
+      "status": "measured_s231_frozen_matched_uid64"
+    },
+    "M1": {
+      "cr_data_mc_gap_pp": 2.03838589716554,
+      "eff_all_pct": 89.2085088224213,
+      "eff_nc0_gt100_pct": 92.69695423207396,
+      "iqr68_rel_dkappa": 0.0385953265878104,
+      "median_rel_dkappa": -0.0047518719461643,
+      "misid_ge1tev_ci68": [
+        0.0042318242179252,
+        0.0049964004897851974
+      ],
+      "misid_ge1tev_rate": 0.00459892102237552,
+      "model": "M1_Aligned_StockBi_LeadTrack",
+      "n_cat_a_raw": 176311,
+      "n_cat_a_weighted": 1458.2832141000001,
+      "purity_st0_pct": 99.29736201963128,
+      "q95_abs_tail": 0.14289221317746303
+    },
+    "M2": {
+      "cr_data_mc_gap_pp": 2.050828909957514,
+      "eff_all_pct": 89.08013069095796,
+      "eff_nc0_gt100_pct": 92.81517953903372,
+      "iqr68_rel_dkappa": 0.038572803722031784,
+      "median_rel_dkappa": -0.004732167803938891,
+      "misid_ge1tev_ci68": [
+        0.004298837796203036,
+        0.005069944152283984
+      ],
+      "misid_ge1tev_rate": 0.004669168710659298,
+      "model": "M2_Aligned_Bi_ClusterIDPair",
+      "n_cat_a_raw": 176058,
+      "n_cat_a_weighted": 1456.1846287,
+      "purity_st0_pct": 99.29080756792902,
+      "q95_abs_tail": 0.14286554341087146
+    },
+    "M3": {
+      "cr_data_mc_gap_pp": -0.19298063879620297,
+      "eff_all_pct": 91.4079722613765,
+      "eff_nc0_gt100_pct": 97.55539959379715,
+      "iqr68_rel_dkappa": 0.03907527538216826,
+      "median_rel_dkappa": -0.005217005704555723,
+      "misid_ge1tev_ci68": [
+        0.003500511418031401,
+        0.004187121618643165
+      ],
+      "misid_ge1tev_rate": 0.0038291354663036077,
+      "model": "M3_Locked3ST_7D_Greedy",
+      "n_cat_a_raw": 182279,
+      "n_cat_a_weighted": 1494.2376388,
+      "purity_st0_pct": null,
+      "q95_abs_tail": 0.1425716364079081
+    },
+    "M4": {
+      "cr_data_mc_gap_pp": 0.021969396106458206,
+      "eff_all_pct": 91.51465100371867,
+      "eff_nc0_gt100_pct": 97.77178279655408,
+      "iqr68_rel_dkappa": 0.038756632504457766,
+      "median_rel_dkappa": -0.005174495494801649,
+      "misid_ge1tev_ci68": [
+        0.0031701322253336606,
+        0.003825929925157675
+      ],
+      "misid_ge1tev_rate": 0.003483333805329784,
+      "model": "M4_7D_BeamTOMHT_Clutter",
+      "n_cat_a_raw": 182511,
+      "n_cat_a_weighted": 1495.9815063,
+      "purity_st0_pct": null,
+      "q95_abs_tail": 0.13686031860510978
+    },
+    "M5": {
+      "cr_data_mc_gap_pp": 0.009866476701003712,
+      "eff_all_pct": 91.47476780792499,
+      "eff_nc0_gt100_pct": 97.67740638891773,
+      "iqr68_rel_dkappa": 0.03873431263438394,
+      "median_rel_dkappa": -0.005172172426665784,
+      "misid_ge1tev_ci68": [
+        0.003117549540778745,
+        0.0037685623949263434
+      ],
+      "misid_ge1tev_rate": 0.003428344761149204,
+      "model": "M5_7D_TOMHT_LAPJV_MergeSlot",
+      "n_cat_a_raw": 182397,
+      "n_cat_a_weighted": 1495.3295394,
+      "purity_st0_pct": null,
+      "q95_abs_tail": 0.1366113568337493
+    },
+    "M6": {
+      "cr_data_mc_gap_pp": -0.7098279320672862,
+      "eff_all_pct": 88.30413770622309,
+      "eff_nc0_gt100_pct": 86.76052492081288,
+      "iqr68_rel_dkappa": 0.03772137909070587,
+      "median_rel_dkappa": -0.005358264825885429,
+      "misid_ge1tev_ci68": [
+        0.0024148647736083498,
+        0.0030174009805840007
+      ],
+      "misid_ge1tev_rate": 0.002700242718446602,
+      "model": "M6_7D_LOPO_DAF_t6_PDAF",
+      "n_cat_a_raw": 171858,
+      "n_cat_a_weighted": 1443.4995434,
+      "purity_st0_pct": 97.45217290016015,
+      "q95_abs_tail": 0.12088169941434439
+    },
+    "M7": {
+      "cr_data_mc_gap_pp": -1.0795322909100125,
+      "eff_all_pct": 87.69899756648694,
+      "eff_nc0_gt100_pct": 84.89521209690676,
+      "iqr68_rel_dkappa": 0.037650708860732796,
+      "median_rel_dkappa": -0.005389359490115091,
+      "misid_ge1tev_ci68": [
+        0.0022844111802508083,
+        0.002874092312519081
+      ],
+      "misid_ge1tev_rate": 0.002563241890696042,
+      "model": "M7_S232Opt_PartialIFT_BMA_7Var",
+      "n_cat_a_raw": 170144,
+      "n_cat_a_weighted": 1433.6073737,
+      "purity_st0_pct": 97.60542250178574,
+      "q95_abs_tail": 0.1190973968894767
+    }
+  },
+  "schema_version": 23201
+}
