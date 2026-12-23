@@ -1,0 +1,374 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -43,136 +43,6 @@
+ 		  )
+ 
+ 
+-# Component(s) in the package:
+-atlas_add_component( FaserActsGeometry
+-                         src/FaserActsSurfaceMappingTool.cxx
+-                         src/FaserActsMaterialMapping.cxx
+-                         src/FaserActsMaterialJsonWriterTool.cxx
+-                         src/FaserActsTrackingGeometrySvc.cxx
+-                         src/FaserActsTrackingGeometryTool.cxx
+-                         src/FaserActsWriteTrackingGeometry.cxx
+-                         src/FaserActsObjWriterTool.cxx
+-                         src/FaserActsExtrapolationAlg.cxx
+-                         src/FaserActsExtrapolationTool.cxx
+-                         src/FaserActsPropStepRootWriterSvc.cxx
+-                         src/FaserActsMaterialTrackWriterSvc.cxx
+-                         src/FaserActsAlignmentCondAlg.cxx
+-                         src/NominalAlignmentCondAlg.cxx
+-                         src/FaserActsVolumeMappingTool.cxx
+-                         src/FaserActsGeometryBoundaryTestAlg.h
+-                         src/FaserActsGeometryBoundaryTestAlg.cxx
+-                         src/components/*.cxx
+-                         PUBLIC_HEADERS FaserActsGeometry
+-                         INCLUDE_DIRS ${CLHEP_INCLUDE_DIRS} ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-                         LINK_LIBRARIES ${CLHEP_LIBRARIES} ${EIGEN_LIBRARIES} ${BOOST_LIBRARIES}
+-                         EventInfo
+-                         AthenaBaseComps
+-                         GaudiKernel
+-                         FaserActsGeometryLib
+-                         ActsInteropLib
+-                         FaserActsGeometryInterfacesLib
+-                         ActsCore
+-                         ActsPluginJson
+-                         ActsGeometryLib
+-                         ActsGeometryInterfacesLib
+-                         GeoModelFaserUtilities
+-                         MagFieldInterfaces
+-                         MagFieldElements
+-                         MagFieldConditions
+-                         GeneratorObjects 
+-                         TrackerIdentifier 
+-                         TrkGeometry
+-
+-)
+-
+-# Install files from the package:
+-# atlas_install_headers( FaserActsGeometry )
+-atlas_install_python_modules( python/*.py )
+-atlas_install_data( data/*.json.gz )
+-atlas_install_scripts( scripts/validate_or_rotate_material_map.py test/*.py )
+-
+-atlas_add_test( FaserActsFrameTransforms_test
+-                SOURCES test/FaserActsFrameTransforms_test.cxx
+-                INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS} ${ROOT_INCLUDE_DIRS}
+-                LINK_LIBRARIES FaserActsGeometryLib ActsCore ActsPluginJson nlohmann_json::nlohmann_json
+-                               MagFieldConditions MagFieldElements ${EIGEN_LIBRARIES} ${ROOT_LIBRARIES}
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( ExternalInterfaceConsumer_test
+-                SOURCES test/ExternalInterfaceConsumer_test.cxx
+-                INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+-                LINK_LIBRARIES FaserActsGeometryLib FaserActsGeometryInterfacesLib ActsCore
+-                               MagFieldConditions MagFieldElements GaudiKernel ${EIGEN_LIBRARIES}
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( FaserActsRotatedMaterialMap_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_rotated_material_map.py
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 60
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( FaserActsServices_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsServices_test.py
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT nopost.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-03 --geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundaryUnrotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-03 --no-geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASER01_Rotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASER-01 --geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASER01_Unrotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASER-01 --no-geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASERNU04_Rotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-04 --globalTag OFLCOND-FASER-06 --run 15000 --geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASERNU04_Unrotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-04 --globalTag OFLCOND-FASER-06 --run 15000 --no-geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASERNU05_Rotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-05 --globalTag OFLCOND-FASER-06 --run 15000 --geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASERNU05_Unrotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-05 --globalTag OFLCOND-FASER-06 --run 15000 --no-geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASERNU_CALONU_Rotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-CALONU --globalTag OFLCOND-FASER-CALONU --run 15000 --geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
+-
+-atlas_add_test( FaserActsGeometryBoundary_FASERNU_CALONU_Unrotated_test
+-                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --geom FASERNU-CALONU --globalTag OFLCOND-FASER-CALONU --run 15000 --no-geometryRotation --useMaterialMap
+-                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+-                PROPERTIES TIMEOUT 300
+-                POST_EXEC_SCRIPT noerror.sh)
++# Stage 233 overlay (S233WorkDir) builds ONLY FaserActsGeometryLib (linked via DT_NEEDED by
++# round2_validation_92edaf0d/install/lib/libFaserActsGeometry.so, preventing duplicate
++# Gaudi .components/.confdb2 entries and zero PYTHONPATH shadowing!).
+--- a/src/FaserActsLayerBuilder.cxx
++++ b/src/FaserActsLayerBuilder.cxx
+@@ -35,6 +35,8 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+ 
+@@ -45,6 +47,22 @@
+ using namespace Acts::UnitLiterals;
+ 
+ namespace {
++
++double s233IftZShiftMm() {
++  const char* envVal = std::getenv("S233_ACTS_IFT_ZSHIFT_MM");
++  if (!envVal || envVal[0] == '\0') {
++    return 0.0;
++  }
++  char* endPtr = nullptr;
++  const double v = std::strtod(envVal, &endPtr);
++  if (endPtr == envVal || (endPtr && *endPtr != '\0') || !std::isfinite(v) ||
++      v < -60.0 || v > 5.0) {
++    throw std::runtime_error(
++        std::string("Invalid S233_ACTS_IFT_ZSHIFT_MM (expected finite value in [-60, +5] mm): ") +
++        envVal);
++  }
++  return (std::abs(v) <= 1e-2) ? 0.0 : v;
++}
+ 
+ struct ScintChildDesc {
+   double xpos{0.0};
+@@ -324,9 +342,20 @@
+   const Acts::BinningValue axisBin = rotated ? Acts::binX : Acts::binZ;
+   const char* axisLabel = rotated ? "X" : "Z";
+ 
+-  const double envMargin = (m_cfg.station == 0)
++  const double configuredIftShiftMm = s233IftZShiftMm();
++  const double iftShiftMm = (m_cfg.station == 0) ? configuredIftShiftMm : 0.0;
++  double envMargin = (m_cfg.station == 0)
+       ? (m_cfg.IFTLayerEnvelopeMarginMm * 1_mm)
+       : (m_cfg.SpectrometerLayerEnvelopeMarginMm * 1_mm);
++  if (m_cfg.station == 0 && iftShiftMm != 0.0) {
++    envMargin = std::max(envMargin, 7.5 * 1_mm);
++    const double rawMin = pl.min(axisBin, false);
++    const double rawMax = pl.max(axisBin, false);
++    pl.extent.set(axisBin, rawMin + iftShiftMm * 1_mm, rawMax + iftShiftMm * 1_mm);
++    ACTS_INFO("[S233] Station_0 plane " << m_cfg.plane
++              << ": S233_ACTS_IFT_ZSHIFT_MM=" << iftShiftMm
++              << " mm, envMargin=" << (envMargin / 1_mm) << " mm");
++  }
+   pl.envelope[axisBin] = {envMargin, envMargin};
+ 
+   if (logger().doPrint(Acts::Logging::VERBOSE)) {
+--- a/src/FaserJsonMaterialDecorator.cxx
++++ b/src/FaserJsonMaterialDecorator.cxx
+@@ -15,6 +15,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <fstream>
+ #include <set>
+ #include <sstream>
+@@ -24,6 +25,27 @@
+ namespace FaserActs {
+ 
+ namespace {
++
++double s233IftZShiftMm() {
++  const char* envVal = std::getenv("S233_ACTS_IFT_ZSHIFT_MM");
++  if (!envVal || envVal[0] == '\0') {
++    return 0.0;
++  }
++  char* endPtr = nullptr;
++  const double v = std::strtod(envVal, &endPtr);
++  if (endPtr == envVal || (endPtr && *endPtr != '\0') || !std::isfinite(v) ||
++      v < -60.0 || v > 5.0) {
++    throw std::runtime_error(
++        std::string("Invalid S233_ACTS_IFT_ZSHIFT_MM (expected finite value in [-60, +5] mm): ") +
++        envVal);
++  }
++  return (std::abs(v) <= 1e-2) ? 0.0 : v;
++}
++
++bool s233AllowRemapSkipPassive() {
++  const char* envVal = std::getenv("S233_ALLOW_REMAP_SKIP_PASSIVE");
++  return envVal != nullptr && std::string(envVal) == "1";
++}
+ 
+ constexpr std::array<Acts::GeometryIdentifier::Value, 4> kCanonicalStationVols = {
+     2, 25, 27, 29};
+@@ -208,6 +230,10 @@
+   Acts::MaterialMapJsonConverter jmConverter(m_readerConfig, level);
+   auto [rawSurfaceMap, rawVolumeMap] = jmConverter.jsonToMaterialMaps(j);
+ 
++  // Hoist and validate S233 env controls once per decorator construction.
++  const double configuredIftShiftMm = s233IftZShiftMm();
++  const bool allowRemapSkipPassive = s233AllowRemapSkipPassive();
++
+   // ---------------------------------------------------------------------------
+   // Mode 1: Direct layout-native match
+   // ---------------------------------------------------------------------------
+@@ -242,12 +268,15 @@
+       break;
+     }
+     const double srcBeamMm = extractBeamCoord(*bsm, geometryRotation);
+-    const double deltaMm = std::abs(srcBeamMm - target.beamCoordMm);
++    const double iftShiftMm = (target.stationIndex == 0) ? configuredIftShiftMm : 0.0;
++    const double effSrcBeamMm = srcBeamMm + iftShiftMm;
++    const double deltaMm = std::abs(effSrcBeamMm - target.beamCoordMm);
+     if (!std::isfinite(srcBeamMm) || deltaMm > kBeamCoordToleranceMm) {
+       allTargetsDirect = false;
+       std::ostringstream oss;
+       oss << "target GID " << target.gid << " beam coord mismatch: map="
+-          << srcBeamMm << " mm vs target=" << target.beamCoordMm
++          << effSrcBeamMm << " mm (raw=" << srcBeamMm << " mm, iftShift="
++          << iftShiftMm << " mm) vs target=" << target.beamCoordMm
+           << " mm (|delta|=" << deltaMm << " mm > " << kBeamCoordToleranceMm
+           << " mm)";
+       directFailureReason = oss.str();
+@@ -266,6 +295,23 @@
+               "FaserJsonMaterialDecorator: 4-station material map rejected on "
+               "3-station layout because AllowFourStationMapOnThreeStationLayout=false");
+         }
++      }
++    }
++    if (configuredIftShiftMm != 0.0) {
++      for (const auto& target : targets) {
++        if (target.stationIndex != 0) {
++          continue;
++        }
++        auto it = rawSurfaceMap.find(target.gid);
++        const auto* bsm =
++            dynamic_cast<const Acts::BinnedSurfaceMaterial*>(it->second.get());
++        const double srcBeamMm = extractBeamCoord(*bsm, geometryRotation);
++        const double effSrcBeamMm = srcBeamMm + configuredIftShiftMm;
++        it->second = shiftBinnedMaterialBeamCoord(*bsm, effSrcBeamMm, geometryRotation);
++        ACTS_INFO("[S233] Direct-mode shifted Station_0 plane " << target.planeIndex
++                  << " (" << target.gid << ") material BinUtility: "
++                  << srcBeamMm << " -> " << effSrcBeamMm << " mm (target="
++                  << target.beamCoordMm << " mm)");
+       }
+     }
+     m_surfaceMaterialMap = std::move(rawSurfaceMap);
+@@ -332,11 +378,17 @@
+   // keys; skip zero-thickness passive entries (e.g. the 10 sen=1 entries at
+   // vol={3..10,26,28}) so they never collide with shifted silicon volume IDs.
+   std::size_t skippedZeroEntries = 0;
++  std::size_t skippedPassiveSenEntries = 0;
+   for (const auto& [gid, matPtr] : rawSurfaceMap) {
+     if (canonicalGids.find(gid) != canonicalGids.end()) {
+       continue;
+     }
+     if (matPtr != nullptr && hasPositiveNonBinnedMaterial(*matPtr)) {
++      if (allowRemapSkipPassive && isFourStationTarget &&
++          gid.boundary() == 0 && gid.approach() == 0 && gid.sensitive() == 1) {
++        ++skippedPassiveSenEntries;
++        continue;
++      }
+       std::ostringstream oss;
+       oss << "FaserJsonMaterialDecorator: canonical 4-station remap rejected "
+           << "unexpected non-zero surface material outside canonical 12 keys at "
+@@ -371,7 +423,13 @@
+             << "' entering canonical 4-station remap mode ("
+             << (isThreeStationTarget ? "3-station" : "4-station")
+             << " target layout, skipped " << skippedZeroEntries
+-            << " zero-thickness non-canonical entries):");
++            << " zero-thickness and " << skippedPassiveSenEntries
++            << " opt-in passive sen=1 non-canonical entries):");
++  if (skippedPassiveSenEntries > 0) {
++    ACTS_WARNING("[S233] Canonical 4-station remap skipped " << skippedPassiveSenEntries
++                 << " non-canonical passive sen=1 surfaces (S233_ALLOW_REMAP_SKIP_PASSIVE=1); "
++                 << "passive surfaces on this shifted 4-station layout carry 0.0 X0 material!");
++  }
+ 
+   for (const auto& target : targets) {
+     const Acts::GeometryIdentifier srcGid =
+@@ -380,13 +438,16 @@
+     const auto* srcBsm =
+         dynamic_cast<const Acts::BinnedSurfaceMaterial*>(srcMat.get());
+     const double srcBeamMm = extractBeamCoord(*srcBsm, geometryRotation);
+-    const double deltaMm = std::abs(srcBeamMm - target.beamCoordMm);
++    const double iftShiftMm = (target.stationIndex == 0) ? configuredIftShiftMm : 0.0;
++    const double effSrcBeamMm = srcBeamMm + iftShiftMm;
++    const double deltaMm = std::abs(effSrcBeamMm - target.beamCoordMm);
+     if (!std::isfinite(srcBeamMm) || deltaMm > kBeamCoordToleranceMm) {
+       std::ostringstream oss;
+       oss << "FaserJsonMaterialDecorator: remap beam coord mismatch for Station_"
+           << target.stationIndex << " plane " << target.planeIndex
+-          << " (" << srcGid << " -> " << target.gid << "): srcBeam="
+-          << srcBeamMm << " mm vs targetBeam=" << target.beamCoordMm
++          << " (" << srcGid << " -> " << target.gid << "): effSrcBeam="
++          << effSrcBeamMm << " mm (raw=" << srcBeamMm << " mm, iftShift="
++          << iftShiftMm << " mm) vs targetBeam=" << target.beamCoordMm
+           << " mm (|delta|=" << deltaMm << " mm > " << kBeamCoordToleranceMm
+           << " mm)";
+       throw std::runtime_error(oss.str());
+@@ -395,7 +456,12 @@
+ 
+     std::shared_ptr<const Acts::ISurfaceMaterial> mappedMat = srcMat;
+     bool didShift = false;
+-    if (isThreeStationTarget && target.stationIndex != 0 && deltaMm > 1e-3) {
++    if (target.stationIndex == 0 && iftShiftMm != 0.0) {
++      mappedMat = shiftBinnedMaterialBeamCoord(*srcBsm, effSrcBeamMm,
++                                               geometryRotation);
++      didShift = true;
++      ++shiftedCount;
++    } else if (isThreeStationTarget && target.stationIndex != 0 && deltaMm > 1e-3) {
+       mappedMat = shiftBinnedMaterialBeamCoord(*srcBsm, target.beamCoordMm,
+                                                geometryRotation);
+       didShift = true;
+@@ -405,7 +471,8 @@
+     m_surfaceMaterialMap.emplace(target.gid, std::move(mappedMat));
+     ACTS_INFO("  Station_" << target.stationIndex << " plane "
+               << target.planeIndex << ": " << srcGid << " -> " << target.gid
+-              << " (srcBeam=" << srcBeamMm << " mm, targetBeam="
++              << " (effSrcBeam=" << effSrcBeamMm << " mm, rawSrcBeam=" << srcBeamMm
++              << " mm, iftShift=" << iftShiftMm << " mm, targetBeam="
+               << target.beamCoordMm << " mm, |delta|=" << deltaMm
+               << " mm, binUtilityShifted=" << (didShift ? "true" : "false")
+               << ")");
+@@ -416,6 +483,7 @@
+             << m_surfaceMaterialMap.size() << " silicon approach surfaces, "
+             << "shiftedBinUtilities=" << shiftedCount
+             << ", skippedZeroEntries=" << skippedZeroEntries
++            << ", skippedPassiveSenEntries=" << skippedPassiveSenEntries
+             << ", maxPreShiftAbsDeltaBeamMm=" << maxRemapDeltaMm);
+ }
+ 

@@ -1,0 +1,69 @@
+{
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "guard_version": "NoRedQBlindingGuard-v3.2",
+  "out_npz": "workbook/stage233_study/bench/s233_syst_templates.npz",
+  "schema_version": 23301,
+  "templates": {
+    "Align_S123_RotY": {
+      "delta_cat_a_total_35": 0.081132800000006,
+      "delta_total_35": 3.9968028886505635e-15,
+      "l2_norm_30": 0.13078375585409516,
+      "l2_norm_35": 0.12841032669143945
+    },
+    "CleanAlign_S233": {
+      "frobenius_norm_30": 170.19945597543966,
+      "frobenius_norm_35": 169.05725802237944,
+      "shape_30": [
+        90,
+        6
+      ],
+      "shape_35": [
+        105,
+        6
+      ]
+    },
+    "CleanAlign_S233_24mod_oof": {
+      "delta_cat_a_total_35": -0.9044732999991112,
+      "delta_total_35": -0.026417999999104325,
+      "l2_norm_30": 5.187283692906977,
+      "l2_norm_35": 7.096468360128494
+    },
+    "DAF_Clutter_Sens": {
+      "delta_cat_a_total_35": -5.385686299999893,
+      "delta_total_35": 7.682743330406083e-14,
+      "l2_norm_30": 1.5338462818838308,
+      "l2_norm_35": 1.4632301027952106
+    },
+    "GSF_Moliere_Shape": {
+      "delta_cat_a_total_35": -1.352546899999929,
+      "delta_total_35": -0.006604499999919078,
+      "l2_norm_30": 0.8880680413892665,
+      "l2_norm_35": 0.8621148271874655
+    },
+    "GSF_Moliere_Shape_t6": {
+      "delta_cat_a_total_35": -4.690879699999957,
+      "delta_total_35": 8.348877145181177e-14,
+      "l2_norm_30": 1.7365953668421603,
+      "l2_norm_35": 1.6985721013970863
+    },
+    "IFT_LayerEff_DM": {
+      "delta_cat_a_total_35": 5.681699199999869,
+      "delta_total_35": -1.0746958878371515e-13,
+      "l2_norm_30": 1.7090127278712361,
+      "l2_norm_35": 1.601175493513019
+    },
+    "ML_Domain_Shift": {
+      "delta_cat_a_total_35": -38.871967899998154,
+      "delta_total_35": 0.0070033000010401025,
+      "l2_norm_30": 14.183657001763528,
+      "l2_norm_35": 13.27625685070027
+    },
+    "Pb_MS_Tail": {
+      "delta_cat_a_total_35": 0.12360900000002317,
+      "delta_total_35": 2.353672812205332e-14,
+      "l2_norm_30": 0.12522988980966535,
+      "l2_norm_35": 0.1269218050910136
+    }
+  }
+}

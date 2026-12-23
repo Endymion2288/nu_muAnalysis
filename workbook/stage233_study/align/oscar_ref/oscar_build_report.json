@@ -1,0 +1,38 @@
+{
+  "schema_version": "s233_oscar_build_report_v1",
+  "created_utc": "2026-12-22T22:17:25Z",
+  "elapsed_sec": 48.15,
+  "oscar_write_cfg": "/afs/cern.ch/work/o/ovaldesm/public/faser_calypso/Alignment/WriteAlignmentConfig_Faser04.py",
+  "input_txt": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage233_study/align/oscar_ref/inputforalign_4.txt",
+  "n_keys": 112,
+  "max_abs_tz_mm": 0.0,
+  "st0_key": [
+    0.310126,
+    0.164433,
+    0.0,
+    0.0,
+    0.0,
+    0.000575505
+  ],
+  "cool_db": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage233_study/align/oscar_ref/oscar_inputforalign_4.db",
+  "pool_file": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage233_study/align/oscar_ref/FASER-06_Align.pool.root",
+  "pool_catalog": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage233_study/align/oscar_ref/oscar_align_PoolFileCatalog.xml",
+  "sqlite_verification": {
+    "dbname": "CONDBR3",
+    "tag": "TRACKER-ALIGN-06",
+    "n_tags": 1,
+    "n_iovs": 1,
+    "iovs": [
+      {
+        "run_start": 1,
+        "run_end": 9999999,
+        "n_channels": 14,
+        "guid": "17C23DE8-A097-2B46-A1AD-B92DD992F5E1"
+      }
+    ]
+  },
+  "n_wafers_probed": 192,
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "n_sr_events_in_align_fit": 0
+}

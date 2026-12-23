@@ -501,6 +501,24 @@ workbook/stage232_study/**/*.log
 workbook/stage232_study/**/*PoolFileCatalog.xml
 !workbook/stage232_study/**/*.png
 
-
-
-
+# Stage 233 Calypso 92edaf0d, CleanAlignment 6-DOF+24mod, M8 GSF-SPA-Gx2, M9 IFT-SeedFormer, and M10 xsec
+build_s233/
+build_s233_athena/
+ntuples/stage233_*
+ntuples/s233_rich_ift_vault_v1/
+ntuples/s233_clean_align_vault_v1/
+*.s233.tmp
+.asetup.save
+eventLoopHeartBeat.txt
+hostnamelookup.tmp
+workbook/stage233_study/**/*.root
+workbook/stage233_study/**/*.db
+workbook/stage233_study/**/*.npz
+workbook/stage233_study/**/*.ubj
+workbook/stage233_study/**/*.parquet
+workbook/stage233_study/**/*.pt
+workbook/stage233_study/**/*.bin
+workbook/stage233_study/**/*.log
+workbook/stage233_study/**/*PoolFileCatalog.xml*
+workbook/stage233_study/align/oscar_ref/inputforalign_4.txt
+!workbook/stage233_study/**/*.png

@@ -1,0 +1,64 @@
+{
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "guard_version": "NoRedQBlindingGuard-v3.2",
+  "p_gsf_calibration": {
+    "bin_acc": [
+      null,
+      1.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      0.999995290326814
+    ],
+    "bin_conf": [
+      null,
+      0.5920460522174835,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      0.9999987701822987
+    ],
+    "ece": 9.293341980144771e-06
+  },
+  "q95_by_model": {
+    "M7_S232": {
+      "q95_all_pct": 10.081789562227002,
+      "q95_gt2tev_pct": 22.115977521285522
+    },
+    "M8a_GSF": {
+      "q95_all_pct": 10.153829536025315,
+      "q95_gt2tev_pct": 22.043742119384824
+    },
+    "M8b_SPA_MarkedPoisson": {
+      "q95_all_pct": 10.40796231939784,
+      "q95_gt2tev_pct": 22.65872682219621
+    },
+    "M8c_Tracklet_Gx2": {
+      "q95_all_pct": 10.22582640524008,
+      "q95_gt2tev_pct": 22.274814253141205
+    },
+    "M9c_SeedFormer_Hybrid": {
+      "q95_all_pct": 10.368378800064226,
+      "q95_gt2tev_pct": 22.642798891111372
+    }
+  },
+  "quantiles_z_pb": {
+    "q50": 0.1968009877730858,
+    "q68": 0.3303321032372182,
+    "q90": 0.7963690846597871,
+    "q95": 1.2093751424209644,
+    "q99": 5.6762302219708,
+    "q99.5": 8.901412990859914
+  },
+  "quantiles_z_pb_measured": true,
+  "schema_version": 23301
+}

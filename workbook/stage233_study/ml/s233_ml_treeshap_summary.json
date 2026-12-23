@@ -1,0 +1,228 @@
+{
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "feature_allowlist_14": [
+    "plane_norm",
+    "stereo_sign",
+    "cl_width_clip",
+    "is_merged_w3",
+    "wafer_edge_norm",
+    "has_stereo",
+    "pull_dy_stereo",
+    "pull_dx_stereo",
+    "trklt_has_4pl",
+    "trklt_chi2_red",
+    "trklt_dty_pull",
+    "trklt_vtx_pull",
+    "iso_dnn_rho",
+    "comp_3st_ratio"
+  ],
+  "guard_version": "NoRedQBlindingGuard-v3.2",
+  "n_2526_sr_in_train_or_coral": 0,
+  "n_eraA_sr_in_train_or_coral": 0,
+  "schema_version": 23301,
+  "treeshap": {
+    "max_sum_to_margin_abs_err": 6.686663255095482e-06,
+    "n_samples_evaluated": 20000,
+    "ranking_signal_muon": [
+      {
+        "feature": "pull_dy_stereo",
+        "mean_abs_shap": 2.3061368138686267,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.2252714787501842,
+          "Delta_Ray": 0.13336487390491633,
+          "EM_Conv": 0.07794116595103942,
+          "Pb_Albedo_Noise": 0.12759499923701778,
+          "Signal_mu": 2.3061368138686267
+        },
+        "mean_abs_shap_signal_muon": 2.3061368138686267,
+        "rank": 1
+      },
+      {
+        "feature": "pull_dx_stereo",
+        "mean_abs_shap": 0.6870233021976182,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.10046673505953459,
+          "Delta_Ray": 0.35718669588995156,
+          "EM_Conv": 0.26484658778787123,
+          "Pb_Albedo_Noise": 0.24837109017767808,
+          "Signal_mu": 0.6870233021976182
+        },
+        "mean_abs_shap_signal_muon": 0.6870233021976182,
+        "rank": 2
+      },
+      {
+        "feature": "trklt_dty_pull",
+        "mean_abs_shap": 0.5399741448614473,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.20486236478189676,
+          "Delta_Ray": 0.18031273060808395,
+          "EM_Conv": 0.16632590016388127,
+          "Pb_Albedo_Noise": 0.20059336533127717,
+          "Signal_mu": 0.5399741448614473
+        },
+        "mean_abs_shap_signal_muon": 0.5399741448614473,
+        "rank": 3
+      },
+      {
+        "feature": "cl_width_clip",
+        "mean_abs_shap": 0.2615411593846977,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.08231668842746186,
+          "Delta_Ray": 0.19974540902511745,
+          "EM_Conv": 0.09887621829447185,
+          "Pb_Albedo_Noise": 0.09882732116545391,
+          "Signal_mu": 0.2615411593846977
+        },
+        "mean_abs_shap_signal_muon": 0.2615411593846977,
+        "rank": 4
+      },
+      {
+        "feature": "comp_3st_ratio",
+        "mean_abs_shap": 0.1892052001548749,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.059445131460319246,
+          "Delta_Ray": 0.19913127687533852,
+          "EM_Conv": 0.004469808670006721,
+          "Pb_Albedo_Noise": 0.014350590717334796,
+          "Signal_mu": 0.1892052001548749
+        },
+        "mean_abs_shap_signal_muon": 0.1892052001548749,
+        "rank": 5
+      },
+      {
+        "feature": "iso_dnn_rho",
+        "mean_abs_shap": 0.18276111113519503,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.06438128789239277,
+          "Delta_Ray": 0.3337276314370649,
+          "EM_Conv": 0.11487145250834488,
+          "Pb_Albedo_Noise": 0.036483558849168166,
+          "Signal_mu": 0.18276111113519503
+        },
+        "mean_abs_shap_signal_muon": 0.18276111113519503,
+        "rank": 6
+      },
+      {
+        "feature": "wafer_edge_norm",
+        "mean_abs_shap": 0.1340600228430836,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.00918618304302948,
+          "Delta_Ray": 0.022070874151194065,
+          "EM_Conv": 0.019389330195349237,
+          "Pb_Albedo_Noise": 0.02170033933877976,
+          "Signal_mu": 0.1340600228430836
+        },
+        "mean_abs_shap_signal_muon": 0.1340600228430836,
+        "rank": 7
+      },
+      {
+        "feature": "trklt_chi2_red",
+        "mean_abs_shap": 0.09260814027152911,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.08606590209870965,
+          "Delta_Ray": 0.1827989014830071,
+          "EM_Conv": 0.10281778339380163,
+          "Pb_Albedo_Noise": 0.10685987111251015,
+          "Signal_mu": 0.09260814027152911
+        },
+        "mean_abs_shap_signal_muon": 0.09260814027152911,
+        "rank": 8
+      },
+      {
+        "feature": "plane_norm",
+        "mean_abs_shap": 0.06462711207678719,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.051296827414092784,
+          "Delta_Ray": 0.05512839050061281,
+          "EM_Conv": 0.06454227723627992,
+          "Pb_Albedo_Noise": 0.014498153610849834,
+          "Signal_mu": 0.06462711207678719
+        },
+        "mean_abs_shap_signal_muon": 0.06462711207678719,
+        "rank": 9
+      },
+      {
+        "feature": "trklt_vtx_pull",
+        "mean_abs_shap": 0.05572727062562553,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.08211819492421482,
+          "Delta_Ray": 0.22600150440057004,
+          "EM_Conv": 0.061901926872595006,
+          "Pb_Albedo_Noise": 0.27941428943994523,
+          "Signal_mu": 0.05572727062562553
+        },
+        "mean_abs_shap_signal_muon": 0.05572727062562553,
+        "rank": 10
+      },
+      {
+        "feature": "has_stereo",
+        "mean_abs_shap": 0.03542360239785303,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.012414383547563712,
+          "Delta_Ray": 0.002517401615418834,
+          "EM_Conv": 0.02822655714326212,
+          "Pb_Albedo_Noise": 0.031215865886234723,
+          "Signal_mu": 0.03542360239785303
+        },
+        "mean_abs_shap_signal_muon": 0.03542360239785303,
+        "rank": 11
+      },
+      {
+        "feature": "trklt_has_4pl",
+        "mean_abs_shap": 0.031204280674731036,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.015525238185032503,
+          "Delta_Ray": 0.04679794134332333,
+          "EM_Conv": 0.08110367770250887,
+          "Pb_Albedo_Noise": 0.006542136682784542,
+          "Signal_mu": 0.031204280674731036
+        },
+        "mean_abs_shap_signal_muon": 0.031204280674731036,
+        "rank": 12
+      },
+      {
+        "feature": "is_merged_w3",
+        "mean_abs_shap": 0.0273260869297781,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.009294224304274564,
+          "Delta_Ray": 0.028159975694581316,
+          "EM_Conv": 0.02225994210526226,
+          "Pb_Albedo_Noise": 0.010293144945367047,
+          "Signal_mu": 0.0273260869297781
+        },
+        "mean_abs_shap_signal_muon": 0.0273260869297781,
+        "rank": 13
+      },
+      {
+        "feature": "stereo_sign",
+        "mean_abs_shap": 0.004312302493754413,
+        "mean_abs_shap_by_class": {
+          "DIS_Hadron": 0.0005725180656839285,
+          "Delta_Ray": 0.0016387204434485682,
+          "EM_Conv": 0.002424461182428061,
+          "Pb_Albedo_Noise": 0.00095357729503815,
+          "Signal_mu": 0.004312302493754413
+        },
+        "mean_abs_shap_signal_muon": 0.004312302493754413,
+        "rank": 14
+      }
+    ]
+  },
+  "treeshap_mean_abs": {
+    "cl_width_clip": 0.2615411593846977,
+    "comp_3st_ratio": 0.1892052001548749,
+    "has_stereo": 0.03542360239785303,
+    "is_merged_w3": 0.0273260869297781,
+    "iso_dnn_rho": 0.18276111113519503,
+    "plane_norm": 0.06462711207678719,
+    "pull_dx_stereo": 0.6870233021976182,
+    "pull_dy_stereo": 2.3061368138686267,
+    "stereo_sign": 0.004312302493754413,
+    "trklt_chi2_red": 0.09260814027152911,
+    "trklt_dty_pull": 0.5399741448614473,
+    "trklt_has_4pl": 0.031204280674731036,
+    "trklt_vtx_pull": 0.05572727062562553,
+    "wafer_edge_norm": 0.1340600228430836
+  }
+}
