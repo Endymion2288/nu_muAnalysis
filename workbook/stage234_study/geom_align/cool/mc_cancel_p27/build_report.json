@@ -1,0 +1,71 @@
+{
+  "schema_version": "s234_cool_bundle_report_v1",
+  "created_utc": "2026-12-25T06:32:44Z",
+  "elapsed_sec": 17.73,
+  "bundle_name": "mc_cancel_p27",
+  "dz_geo_mm": -27.0,
+  "geomdb_used": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+  "cool_db": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/mc_cancel_p27/s234_mc_cancel_p27.db",
+  "pool_catalog": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/mc_cancel_p27/s234_mc_cancel_p27_PoolFileCatalog.xml",
+  "dbname": "OFLP200",
+  "folder": "/Tracker/Align",
+  "tag": "TRACKER-ALIGN-S234-MCCANCEL27",
+  "guids": {
+    "FASER-S234-MCCANCEL27_Align.pool.root": "7B2C4689-C4A2-EA48-B38D-F5C18BA2F72A"
+  },
+  "max_pool_matrix_err": 0.0,
+  "sqlite_verification": {
+    "dbname": "OFLP200",
+    "tag": "TRACKER-ALIGN-S234-MCCANCEL27",
+    "n_tags": 1,
+    "n_iovs": 1,
+    "iovs": [
+      {
+        "run_start": 0,
+        "run_end": 2147483647,
+        "n_channels": 14,
+        "guid": "7B2C4689-C4A2-EA48-B38D-F5C18BA2F72A"
+      }
+    ]
+  },
+  "iovs": {
+    "mc": {
+      "run_iov": [
+        0,
+        2147483647
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/mc_cancel_p27/FASER-S234-MCCANCEL27_Align.pool.root",
+      "max_err_st0_planes": 0.0,
+      "max_err_st123_planes": 0.0,
+      "max_err_modules": 0.0,
+      "ift_plane_constants_local": {
+        "00": [
+          0.0,
+          0.0,
+          27.0,
+          0.0,
+          -0.0,
+          0.0
+        ],
+        "01": [
+          0.0,
+          0.0,
+          27.0,
+          0.0,
+          -0.0,
+          0.0
+        ],
+        "02": [
+          0.0,
+          0.0,
+          27.0,
+          0.0,
+          -0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0
+}

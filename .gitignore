@@ -522,3 +522,17 @@ workbook/stage233_study/**/*.log
 workbook/stage233_study/**/*PoolFileCatalog.xml*
 workbook/stage233_study/align/oscar_ref/inputforalign_4.txt
 !workbook/stage233_study/**/*.png
+
+# Stage 234 Nov-2022 Survey reconciliation, direct GeoModel IFT dz, and low-p tracking tomography
+build_s234_athena/
+ntuples/stage234_*
+ntuples/s234_geomodel_vault_v1/
+*.s234.tmp
+workbook/stage234_study/**/*.root
+workbook/stage234_study/**/*.sqlite
+workbook/stage234_study/**/*.db
+workbook/stage234_study/**/*.npz
+workbook/stage234_study/**/*.log
+workbook/stage234_study/**/*PoolFileCatalog.xml*
+workbook/stage234_study/geom_align/matmaps/matmap_*.json
+!workbook/stage234_study/**/*.png

@@ -1,0 +1,1025 @@
+{
+  "schema_version": "s234_geomodel_clearance_v1",
+  "blinding_guard_version": "NoRedQBlindingGuard-v3.2",
+  "geometry_tag": "FASERNU-04 / FASERNU-05",
+  "created_utc": "2026-12-25T06:18:55Z",
+  "elapsed_sec": 0.01,
+  "geomdb_query": {
+    "source": "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/geomDB/geomDB_sqlite",
+    "queried_live": true,
+    "sct_toplevel": {
+      "0": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1200.0
+      },
+      "1": {
+        "label": "StationB",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "2": {
+        "label": "StationC",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 1200.0
+      },
+      "3": {
+        "label": "SCT",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 1290.0
+      },
+      "4": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1190.0
+      },
+      "5": {
+        "label": "StationB",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "6": {
+        "label": "StationC",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 1190.0
+      },
+      "7": {
+        "label": "SCT",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 1237.7075
+      },
+      "8": {
+        "label": "SCT",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 1237.4
+      },
+      "9": {
+        "label": "Interface",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -3097.55
+      },
+      "10": {
+        "label": "SCT",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 276.75
+      },
+      "11": {
+        "label": "Interface",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      }
+    },
+    "emulsion_toplevel": {
+      "0": {
+        "label": "Emulsion",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -2475.72
+      },
+      "1": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "2": {
+        "label": "Emulsion",
+        "x": 10.0,
+        "y": -21.0,
+        "z": -2510.27
+      },
+      "3": {
+        "label": "Emulsion",
+        "x": 10.0,
+        "y": -21.0,
+        "z": -2505.68
+      }
+    },
+    "veto_toplevel": {
+      "0": {
+        "label": "Veto",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1725.0
+      },
+      "1": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -160.0
+      },
+      "2": {
+        "label": "StationB",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 160.0
+      },
+      "3": {
+        "label": "Veto",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1709.0
+      },
+      "4": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -100.0
+      },
+      "5": {
+        "label": "StationB",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 100.0
+      },
+      "6": {
+        "label": "Veto",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1694.65
+      },
+      "7": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -85.0
+      },
+      "8": {
+        "label": "StationB",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 85.0
+      },
+      "9": {
+        "label": "Radiator",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "10": {
+        "label": "Veto",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 21.0
+      },
+      "11": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "12": {
+        "label": "Radiator",
+        "x": 0.0,
+        "y": 0.0,
+        "z": -50.0
+      },
+      "13": {
+        "label": "Absorber",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 1.5
+      }
+    },
+    "vetonu_toplevel": {
+      "0": {
+        "label": "VetoNu",
+        "x": 10.0,
+        "y": -21.0,
+        "z": -3112.0
+      },
+      "1": {
+        "label": "StationA",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      }
+    },
+    "veto_radiator_general": {
+      "0": {
+        "width": 400.0,
+        "length": 350.0,
+        "thickness": 100.0,
+        "material": "std::Lead"
+      },
+      "1": {
+        "width": 300.0,
+        "length": 300.0,
+        "thickness": 3.0,
+        "material": "std::Wolfram"
+      }
+    },
+    "veto_absorber_general": {
+      "0": {
+        "width": 300.0,
+        "length": 300.0,
+        "thickness": 100.0,
+        "material": "scint::Graphite"
+      }
+    },
+    "emulsion_plates": {
+      "0": {
+        "dx": 250.0,
+        "dy": 300.0,
+        "dz": 1050.9,
+        "material": "std::Wolfram"
+      },
+      "1": {
+        "dx": 250.0,
+        "dy": 300.0,
+        "dz": 1041.71,
+        "material": "std::Wolfram"
+      }
+    }
+  },
+  "parent_envelope_clipping": false,
+  "trench_concrete_overlap": false,
+  "volumes_z_mm": {
+    "Emulsion_W_end": [
+      -1984.9999999999998,
+      -1945.6799999999998
+    ],
+    "Emulsion_BoxBack": [
+      -1945.6799999999998,
+      -1925.6799999999998
+    ],
+    "IFT_Box_Nominal": [
+      -1907.555,
+      -1812.7450000000001
+    ],
+    "IFT_Si_Nominal": [
+      -1898.1925,
+      -1822.1075
+    ],
+    "Veto_StationA": [
+      -1800.9050000000002,
+      -1758.395
+    ],
+    "Veto_Radiator_Pb": [
+      -1744.65,
+      -1644.65
+    ]
+  },
+  "dz_scenarios": {
+    "dz_0000": {
+      "dz_mm": 0.0,
+      "emulsion_gap_mm": 18.124999999999773,
+      "veto_gap_mm": 11.839999999999918,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_m1500": {
+      "dz_mm": -15.0,
+      "emulsion_gap_mm": 3.1249999999997726,
+      "veto_gap_mm": 26.839999999999918,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_m2200": {
+      "dz_mm": -22.0,
+      "emulsion_gap_mm": -3.8750000000002274,
+      "veto_gap_mm": 33.83999999999992,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_m2522": {
+      "dz_mm": -25.22,
+      "emulsion_gap_mm": -7.095000000000255,
+      "veto_gap_mm": 37.059999999999945,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_m2700": {
+      "dz_mm": -27.0,
+      "emulsion_gap_mm": -8.875000000000227,
+      "veto_gap_mm": 38.83999999999992,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_m2777": {
+      "dz_mm": -27.772,
+      "emulsion_gap_mm": -9.647000000000162,
+      "veto_gap_mm": 39.61199999999985,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_m3000": {
+      "dz_mm": -30.0,
+      "emulsion_gap_mm": -11.875000000000227,
+      "veto_gap_mm": 41.83999999999992,
+      "acts_overlap_mm": 0.0
+    },
+    "dz_p2700_mc_trap": {
+      "dz_mm": 27.0,
+      "emulsion_gap_mm": 45.12499999999977,
+      "veto_gap_mm": -15.160000000000082,
+      "acts_overlap_mm": 17.75500000000011
+    }
+  },
+  "volumes_nominal": {
+    "VetoNuStationA": {
+      "x_mm": [
+        -140.0,
+        160.0
+      ],
+      "y_mm": [
+        -196.0,
+        154.0
+      ],
+      "z_mm": [
+        -3132.505,
+        -3091.495
+      ]
+    },
+    "EmulsionStationA_FASERNU03": {
+      "x_mm": [
+        -115.0,
+        135.0
+      ],
+      "y_mm": [
+        -171.0,
+        129.0
+      ],
+      "z_mm": [
+        -3090.27,
+        -1930.27
+      ]
+    },
+    "EmulsionStationA_FASERNU04_05": {
+      "x_mm": [
+        -115.0,
+        135.0
+      ],
+      "y_mm": [
+        -171.0,
+        129.0
+      ],
+      "z_mm": [
+        -3085.68,
+        -1925.6799999999998
+      ]
+    },
+    "Emulsion_Tungsten_FASERNU04_05": {
+      "x_mm": [
+        -115.0,
+        135.0
+      ],
+      "y_mm": [
+        -171.0,
+        129.0
+      ],
+      "z_mm": [
+        -2987.39,
+        -1945.6799999999998
+      ]
+    },
+    "Emulsion_BoxBack_FASERNU04_05": {
+      "x_mm": [
+        -115.0,
+        135.0
+      ],
+      "y_mm": [
+        -171.0,
+        129.0
+      ],
+      "z_mm": [
+        -1945.6799999999998,
+        -1925.6799999999998
+      ]
+    },
+    "Interface_SCT_Station_Nominal": {
+      "x_mm": [
+        -160.005,
+        160.005
+      ],
+      "y_mm": [
+        -160.005,
+        160.005
+      ],
+      "z_mm": [
+        -1907.555,
+        -1812.7450000000001
+      ]
+    },
+    "Interface_Plane0_ActiveSi_Nominal": {
+      "x_mm": [
+        -128.0,
+        128.0
+      ],
+      "y_mm": [
+        -128.0,
+        128.0
+      ],
+      "z_mm": [
+        -1898.1925,
+        -1885.1075
+      ]
+    },
+    "ACTS_Station0_Cuboid_Nominal": {
+      "x_mm": [
+        -300.0,
+        300.0
+      ],
+      "y_mm": [
+        -300.0,
+        300.0
+      ],
+      "z_mm": [
+        -1910.15,
+        -1810.15
+      ]
+    },
+    "Veto_StationA_FASERNU04_05": {
+      "x_mm": [
+        -150.005,
+        150.005
+      ],
+      "y_mm": [
+        -150.005,
+        150.005
+      ],
+      "z_mm": [
+        -1800.9050000000002,
+        -1758.395
+      ]
+    },
+    "Veto_Radiator_FASERNU04_Pb": {
+      "x_mm": [
+        -200.0,
+        200.0
+      ],
+      "y_mm": [
+        -175.0,
+        175.0
+      ],
+      "z_mm": [
+        -1744.65,
+        -1644.65
+      ]
+    },
+    "Veto_Radiator_FASERNU05_W": {
+      "x_mm": [
+        -150.0,
+        150.0
+      ],
+      "y_mm": [
+        -150.0,
+        150.0
+      ],
+      "z_mm": [
+        -1746.15,
+        -1743.15
+      ]
+    },
+    "Veto_Absorber_FASERNU05_Graphite": {
+      "x_mm": [
+        -150.0,
+        150.0
+      ],
+      "y_mm": [
+        -150.0,
+        150.0
+      ],
+      "z_mm": [
+        -1743.15,
+        -1643.15
+      ]
+    },
+    "UpstreamDipole": {
+      "r_max_mm": 215.0,
+      "z_mm": [
+        -1568.3,
+        -62.3
+      ]
+    },
+    "StationA_St1": {
+      "x_mm": [
+        -160.005,
+        160.005
+      ],
+      "y_mm": [
+        -160.005,
+        160.005
+      ],
+      "z_mm": [
+        -0.004999999999910187,
+        94.80500000000009
+      ]
+    },
+    "Trench_Cutout_At_IFT": {
+      "x_mm": [
+        -659.7,
+        641.2
+      ],
+      "y_mm": [
+        -300.0,
+        450.0
+      ],
+      "z_mm": [
+        -3162.8,
+        3447.8
+      ]
+    }
+  },
+  "clearance_sweep": [
+    {
+      "tag": "0000",
+      "dz_geo_mm": 0.0,
+      "ift_center_z_mm": -1860.15,
+      "ift_box_z_mm": [
+        -1907.555,
+        -1812.7450000000001
+      ],
+      "plane0_si_z_min_mm": -1898.1925,
+      "acts_st0_cuboid_z_mm": [
+        -1910.15,
+        -1810.15
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": 22.714999999999918,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 32.07749999999987,
+          "downstream_gap_to_veto_stA_mm": 12.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 10.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": 18.124999999999773,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 27.487499999999727,
+          "downstream_gap_to_veto_stA_mm": 11.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 9.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": 18.124999999999773,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 27.487499999999727,
+          "downstream_gap_to_veto_stA_mm": 11.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 9.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 11.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 9.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "m1500",
+      "dz_geo_mm": -15.0,
+      "ift_center_z_mm": -1875.15,
+      "ift_box_z_mm": [
+        -1922.555,
+        -1827.7450000000001
+      ],
+      "plane0_si_z_min_mm": -1913.1925,
+      "acts_st0_cuboid_z_mm": [
+        -1925.15,
+        -1825.15
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": 7.714999999999918,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 17.077499999999873,
+          "downstream_gap_to_veto_stA_mm": 27.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 25.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": 3.1249999999997726,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 12.487499999999727,
+          "downstream_gap_to_veto_stA_mm": 26.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 24.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": 3.1249999999997726,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 12.487499999999727,
+          "downstream_gap_to_veto_stA_mm": 26.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 24.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 26.839999999999918,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 24.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "m2200",
+      "dz_geo_mm": -22.0,
+      "ift_center_z_mm": -1882.15,
+      "ift_box_z_mm": [
+        -1929.555,
+        -1834.7450000000001
+      ],
+      "plane0_si_z_min_mm": -1920.1925,
+      "acts_st0_cuboid_z_mm": [
+        -1932.15,
+        -1832.15
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": 0.7149999999999181,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 10.077499999999873,
+          "downstream_gap_to_veto_stA_mm": 34.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 32.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": -3.8750000000002274,
+          "g4_emulsion_overlap_depth_mm": 3.8750000000002274,
+          "plane0_si_gap_to_emulsion_boxback_mm": 5.487499999999727,
+          "downstream_gap_to_veto_stA_mm": 33.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 31.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": -3.8750000000002274,
+          "g4_emulsion_overlap_depth_mm": 3.8750000000002274,
+          "plane0_si_gap_to_emulsion_boxback_mm": 5.487499999999727,
+          "downstream_gap_to_veto_stA_mm": 33.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 31.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 33.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 31.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "m2522",
+      "dz_geo_mm": -25.22,
+      "ift_center_z_mm": -1885.3700000000001,
+      "ift_box_z_mm": [
+        -1932.775,
+        -1837.9650000000001
+      ],
+      "plane0_si_z_min_mm": -1923.4125000000001,
+      "acts_st0_cuboid_z_mm": [
+        -1935.3700000000001,
+        -1835.3700000000001
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": -2.505000000000109,
+          "g4_emulsion_overlap_depth_mm": 2.505000000000109,
+          "plane0_si_gap_to_emulsion_boxback_mm": 6.857499999999845,
+          "downstream_gap_to_veto_stA_mm": 38.059999999999945,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 35.46499999999992,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": -7.095000000000255,
+          "g4_emulsion_overlap_depth_mm": 7.095000000000255,
+          "plane0_si_gap_to_emulsion_boxback_mm": 2.2674999999997,
+          "downstream_gap_to_veto_stA_mm": 37.059999999999945,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 34.46499999999992,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": -7.095000000000255,
+          "g4_emulsion_overlap_depth_mm": 7.095000000000255,
+          "plane0_si_gap_to_emulsion_boxback_mm": 2.2674999999997,
+          "downstream_gap_to_veto_stA_mm": 37.059999999999945,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 34.46499999999992,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 37.059999999999945,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 34.46499999999992,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "m2700",
+      "dz_geo_mm": -27.0,
+      "ift_center_z_mm": -1887.15,
+      "ift_box_z_mm": [
+        -1934.555,
+        -1839.7450000000001
+      ],
+      "plane0_si_z_min_mm": -1925.1925,
+      "acts_st0_cuboid_z_mm": [
+        -1937.15,
+        -1837.15
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": -4.285000000000082,
+          "g4_emulsion_overlap_depth_mm": 4.285000000000082,
+          "plane0_si_gap_to_emulsion_boxback_mm": 5.077499999999873,
+          "downstream_gap_to_veto_stA_mm": 39.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 37.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": -8.875000000000227,
+          "g4_emulsion_overlap_depth_mm": 8.875000000000227,
+          "plane0_si_gap_to_emulsion_boxback_mm": 0.48749999999972715,
+          "downstream_gap_to_veto_stA_mm": 38.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 36.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": -8.875000000000227,
+          "g4_emulsion_overlap_depth_mm": 8.875000000000227,
+          "plane0_si_gap_to_emulsion_boxback_mm": 0.48749999999972715,
+          "downstream_gap_to_veto_stA_mm": 38.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 36.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 38.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 36.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "m2777",
+      "dz_geo_mm": -27.772,
+      "ift_center_z_mm": -1887.922,
+      "ift_box_z_mm": [
+        -1935.327,
+        -1840.517
+      ],
+      "plane0_si_z_min_mm": -1925.9645,
+      "acts_st0_cuboid_z_mm": [
+        -1937.922,
+        -1837.922
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": -5.057000000000016,
+          "g4_emulsion_overlap_depth_mm": 5.057000000000016,
+          "plane0_si_gap_to_emulsion_boxback_mm": 4.305499999999938,
+          "downstream_gap_to_veto_stA_mm": 40.61199999999985,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 38.016999999999825,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": -9.647000000000162,
+          "g4_emulsion_overlap_depth_mm": 9.647000000000162,
+          "plane0_si_gap_to_emulsion_boxback_mm": -0.28450000000020736,
+          "downstream_gap_to_veto_stA_mm": 39.61199999999985,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 37.016999999999825,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": -9.647000000000162,
+          "g4_emulsion_overlap_depth_mm": 9.647000000000162,
+          "plane0_si_gap_to_emulsion_boxback_mm": -0.28450000000020736,
+          "downstream_gap_to_veto_stA_mm": 39.61199999999985,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 37.016999999999825,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 39.61199999999985,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 37.016999999999825,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "m3000",
+      "dz_geo_mm": -30.0,
+      "ift_center_z_mm": -1890.15,
+      "ift_box_z_mm": [
+        -1937.555,
+        -1842.7450000000001
+      ],
+      "plane0_si_z_min_mm": -1928.1925,
+      "acts_st0_cuboid_z_mm": [
+        -1940.15,
+        -1840.15
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": -7.285000000000082,
+          "g4_emulsion_overlap_depth_mm": 7.285000000000082,
+          "plane0_si_gap_to_emulsion_boxback_mm": 2.0774999999998727,
+          "downstream_gap_to_veto_stA_mm": 42.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 40.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": -11.875000000000227,
+          "g4_emulsion_overlap_depth_mm": 11.875000000000227,
+          "plane0_si_gap_to_emulsion_boxback_mm": -2.512500000000273,
+          "downstream_gap_to_veto_stA_mm": 41.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 39.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": -11.875000000000227,
+          "g4_emulsion_overlap_depth_mm": 11.875000000000227,
+          "plane0_si_gap_to_emulsion_boxback_mm": -2.512500000000273,
+          "downstream_gap_to_veto_stA_mm": 41.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 39.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": false
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": 41.83999999999992,
+          "g4_veto_overlap_depth_mm": 0.0,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": 39.24499999999989,
+          "acts_reco_overlap_mm": 0.0,
+          "reco_acts_safe": true,
+          "g4_sim_safe": true
+        }
+      }
+    },
+    {
+      "tag": "p2700_mc_trap",
+      "dz_geo_mm": 27.0,
+      "ift_center_z_mm": -1833.15,
+      "ift_box_z_mm": [
+        -1880.555,
+        -1785.7450000000001
+      ],
+      "plane0_si_z_min_mm": -1871.1925,
+      "acts_st0_cuboid_z_mm": [
+        -1883.15,
+        -1783.15
+      ],
+      "by_geometry": {
+        "FASERNU-03": {
+          "upstream_gap_to_emulsion_boxback_mm": 49.71499999999992,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 59.07749999999987,
+          "downstream_gap_to_veto_stA_mm": -14.160000000000082,
+          "g4_veto_overlap_depth_mm": 14.160000000000082,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": -16.75500000000011,
+          "acts_reco_overlap_mm": 16.75500000000011,
+          "reco_acts_safe": false,
+          "g4_sim_safe": false
+        },
+        "FASERNU-04": {
+          "upstream_gap_to_emulsion_boxback_mm": 45.12499999999977,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 54.48749999999973,
+          "downstream_gap_to_veto_stA_mm": -15.160000000000082,
+          "g4_veto_overlap_depth_mm": 15.160000000000082,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": -17.75500000000011,
+          "acts_reco_overlap_mm": 17.75500000000011,
+          "reco_acts_safe": false,
+          "g4_sim_safe": false
+        },
+        "FASERNU-05": {
+          "upstream_gap_to_emulsion_boxback_mm": 45.12499999999977,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": 54.48749999999973,
+          "downstream_gap_to_veto_stA_mm": -15.160000000000082,
+          "g4_veto_overlap_depth_mm": 15.160000000000082,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": -17.75500000000011,
+          "acts_reco_overlap_mm": 17.75500000000011,
+          "reco_acts_safe": false,
+          "g4_sim_safe": false
+        },
+        "FASERNU-CALONU": {
+          "upstream_gap_to_emulsion_boxback_mm": null,
+          "g4_emulsion_overlap_depth_mm": 0.0,
+          "plane0_si_gap_to_emulsion_boxback_mm": null,
+          "downstream_gap_to_veto_stA_mm": -15.160000000000082,
+          "g4_veto_overlap_depth_mm": 15.160000000000082,
+          "acts_st0_cuboid_gap_to_veto_stA_mm": -17.75500000000011,
+          "acts_reco_overlap_mm": 17.75500000000011,
+          "reco_acts_safe": false,
+          "g4_sim_safe": false
+        }
+      }
+    }
+  ],
+  "radiator_comparison_2024_vs_2025": {
+    "fasernu04_pb_thickness_mm": 100.0,
+    "fasernu04_pb_x0_budget": 17.819589937417113,
+    "fasernu05_wolfram_thickness_mm": 3.0,
+    "fasernu05_wolfram_x0_budget": 0.8561643835616438,
+    "fasernu05_graphite_thickness_mm": 100.0,
+    "fasernu05_graphite_x0_budget": 0.42154566744730676,
+    "fasernu05_total_x0_budget": 1.2777100510089505,
+    "x0_reduction_factor_2024_over_2025": 13.946505252381618,
+    "mcs_angle_reduction_sqrt_factor": 3.7345020086193044
+  },
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0
+}

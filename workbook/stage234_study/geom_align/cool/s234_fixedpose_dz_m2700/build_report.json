@@ -1,0 +1,329 @@
+{
+  "schema_version": "s234_cool_bundle_report_v1",
+  "created_utc": "2026-12-25T06:27:54Z",
+  "elapsed_sec": 91.45,
+  "bundle_name": "s234_fixedpose_dz_m2700",
+  "dz_geo_mm": -27.0,
+  "geomdb_used": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+  "cool_db": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/s234_fixedpose_dz_m2700.db",
+  "pool_catalog": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/s234_fixedpose_dz_m2700_PoolFileCatalog.xml",
+  "dbname": "CONDBR3",
+  "folder": "/Tracker/Align",
+  "tag": "TRACKER-ALIGN-S234-FP-M2700",
+  "guids": {
+    "FASER-S234-FP-M2700_2022_Align.pool.root": "9C855E3E-823F-C44A-BC38-923F445B2260",
+    "FASER-S234-FP-M2700_2023_Align.pool.root": "7B682C0D-2EBA-9B47-BBA7-D9076B8E645D",
+    "FASER-S234-FP-M2700_24pre_Align.pool.root": "A8E458BB-DE3C-A249-A77C-57F40B40A4D3",
+    "FASER-S234-FP-M2700_24CN_Align.pool.root": "4FBF23A2-AD5E-E443-84F0-A8B8C0BFB9E0",
+    "FASER-S234-FP-M2700_24post_Align.pool.root": "7ED0E424-F454-B54C-8C92-0F99E3F51050",
+    "FASER-S234-FP-M2700_2025_Align.pool.root": "6DAAC8A8-B32A-3E49-A158-B80914B0A611",
+    "FASER-S234-FP-M2700_2026_Align.pool.root": "C5D73327-6273-F347-8991-54AA32B53B7E"
+  },
+  "max_pool_matrix_err": 4.547473508864641e-13,
+  "sqlite_verification": {
+    "dbname": "CONDBR3",
+    "tag": "TRACKER-ALIGN-S234-FP-M2700",
+    "n_tags": 1,
+    "n_iovs": 7,
+    "iovs": [
+      {
+        "run_start": 1,
+        "run_end": 10000,
+        "n_channels": 14,
+        "guid": "9C855E3E-823F-C44A-BC38-923F445B2260"
+      },
+      {
+        "run_start": 10000,
+        "run_end": 13000,
+        "n_channels": 14,
+        "guid": "7B682C0D-2EBA-9B47-BBA7-D9076B8E645D"
+      },
+      {
+        "run_start": 13000,
+        "run_end": 15821,
+        "n_channels": 14,
+        "guid": "A8E458BB-DE3C-A249-A77C-57F40B40A4D3"
+      },
+      {
+        "run_start": 15821,
+        "run_end": 16925,
+        "n_channels": 14,
+        "guid": "4FBF23A2-AD5E-E443-84F0-A8B8C0BFB9E0"
+      },
+      {
+        "run_start": 16925,
+        "run_end": 18500,
+        "n_channels": 14,
+        "guid": "7ED0E424-F454-B54C-8C92-0F99E3F51050"
+      },
+      {
+        "run_start": 18500,
+        "run_end": 21500,
+        "n_channels": 14,
+        "guid": "6DAAC8A8-B32A-3E49-A158-B80914B0A611"
+      },
+      {
+        "run_start": 21500,
+        "run_end": 9999999,
+        "n_channels": 14,
+        "guid": "C5D73327-6273-F347-8991-54AA32B53B7E"
+      }
+    ]
+  },
+  "iovs": {
+    "2022": {
+      "run_iov": [
+        1,
+        10000
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_2022_Align.pool.root",
+      "max_err_st0_planes": 1.4210854715202004e-14,
+      "max_err_st123_planes": 4.547473508864641e-13,
+      "max_err_modules": 5.551115123125783e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          0.4704001227039889,
+          0.19295313548019166,
+          0.0,
+          -0.008252522576320904,
+          0.015920300000000002,
+          0.0033179444732084973
+        ],
+        "01": [
+          0.4704001227039889,
+          0.028611080897752217,
+          0.0,
+          -0.008252522576320904,
+          0.015920300000000002,
+          0.0034008478579315472
+        ],
+        "02": [
+          0.47040012270399245,
+          -0.08026213552328088,
+          0.0,
+          -0.008252522576320904,
+          0.015920300000000002,
+          0.003010799833613424
+        ]
+      }
+    },
+    "2023": {
+      "run_iov": [
+        10000,
+        13000
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_2023_Align.pool.root",
+      "max_err_st0_planes": 3.552713678800501e-15,
+      "max_err_st123_planes": 2.2737367544323206e-13,
+      "max_err_modules": 2.220446049250313e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          1.2864536684940049,
+          0.25811785989565905,
+          0.0,
+          0.012643904508511236,
+          0.023106698486213304,
+          0.004731923545285437
+        ],
+        "01": [
+          1.0631646684940534,
+          0.10168065989566344,
+          0.0,
+          0.012643904508511236,
+          0.023106698486213304,
+          0.0051178035452854355
+        ],
+        "02": [
+          0.6412136684940037,
+          -0.036964440104341634,
+          0.0,
+          0.012643904508511236,
+          0.023106698486213304,
+          0.005046883545285437
+        ]
+      }
+    },
+    "24pre": {
+      "run_iov": [
+        13000,
+        15821
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_24pre_Align.pool.root",
+      "max_err_st0_planes": 1.4210854715202004e-14,
+      "max_err_st123_planes": 4.547473508864641e-13,
+      "max_err_modules": 4.440892098500626e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          1.1044469602213738,
+          0.20644145475126674,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.00416208685737379
+        ],
+        "01": [
+          0.881157960221401,
+          0.05015615475126989,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.004492856857373789
+        ],
+        "02": [
+          0.45920696022140106,
+          -0.0917094452487337,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.004406136857373789
+        ]
+      }
+    },
+    "24CN": {
+      "run_iov": [
+        15821,
+        16925
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_24CN_Align.pool.root",
+      "max_err_st0_planes": 1.4210854715202004e-14,
+      "max_err_st123_planes": 4.547473508864641e-13,
+      "max_err_modules": 4.440892098500626e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          1.1044469602213738,
+          0.21448273035360188,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.00416208685737379
+        ],
+        "01": [
+          0.881157960221401,
+          0.05819743035360503,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.004492856857373789
+        ],
+        "02": [
+          0.45920696022140106,
+          -0.08366816964639856,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.004406136857373789
+        ]
+      }
+    },
+    "24post": {
+      "run_iov": [
+        16925,
+        18500
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_24post_Align.pool.root",
+      "max_err_st0_planes": 1.4210854715202004e-14,
+      "max_err_st123_planes": 4.547473508864641e-13,
+      "max_err_modules": 4.440892098500626e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          1.1044469602213738,
+          0.21448273035360188,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.00416208685737379
+        ],
+        "01": [
+          0.881157960221401,
+          0.05819743035360503,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.004492856857373789
+        ],
+        "02": [
+          0.45920696022140106,
+          -0.08366816964639856,
+          0.0,
+          -0.00252903397961431,
+          0.032424000857855954,
+          0.004406136857373789
+        ]
+      }
+    },
+    "2025": {
+      "run_iov": [
+        18500,
+        21500
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_2025_Align.pool.root",
+      "max_err_st0_planes": 2.1316282072803006e-14,
+      "max_err_st123_planes": 2.2737367544323206e-13,
+      "max_err_modules": 5.551115123125783e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          1.717579078720611,
+          0.05145508478539895,
+          0.0,
+          0.005124282263779311,
+          0.009093566666666664,
+          0.004045533139273653
+        ],
+        "01": [
+          1.4942900787206455,
+          -0.1048302152145979,
+          0.0,
+          0.005124282263779311,
+          0.009093566666666664,
+          0.004376303139273653
+        ],
+        "02": [
+          1.0723390787206384,
+          -0.2466958152146006,
+          0.0,
+          0.005124282263779311,
+          0.009093566666666664,
+          0.004289583139273652
+        ]
+      }
+    },
+    "2026": {
+      "run_iov": [
+        21500,
+        9999999
+      ],
+      "out_pool": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage234_study/geom_align/cool/s234_fixedpose_dz_m2700/FASER-S234-FP-M2700_2026_Align.pool.root",
+      "max_err_st0_planes": 1.4210854715202004e-14,
+      "max_err_st123_planes": 2.2737367544323206e-13,
+      "max_err_modules": 6.661338147750939e-16,
+      "ift_plane_constants_local": {
+        "00": [
+          1.7305042175032916,
+          0.05435204363204882,
+          0.0,
+          0.0055744571542527014,
+          0.015254067579536103,
+          0.0040045837475516455
+        ],
+        "01": [
+          1.5072152175033295,
+          -0.10193325636794981,
+          0.0,
+          0.0055744571542527014,
+          0.015254067579536103,
+          0.004335353747551646
+        ],
+        "02": [
+          1.0852642175033225,
+          -0.24379885636795073,
+          0.0,
+          0.0055744571542527014,
+          0.015254067579536103,
+          0.004248633747551644
+        ]
+      }
+    }
+  },
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0
+}
