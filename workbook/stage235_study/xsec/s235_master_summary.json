@@ -1,0 +1,458 @@
+{
+  "altg4_null500_summary": {
+    "blinding_leaked_data_2526": 0,
+    "data_2526_sr_rows": 0,
+    "n_toys": 500,
+    "pass_null_bias_lt_0p10pct": true,
+    "s233_legacy_median_null_bias_pct": 0.5083724223281088,
+    "s233_legacy_rms_null_bias_pct": 0.7806094805924974,
+    "s233_legacy_unconstrained_median_pct": 1.1461900941720171,
+    "s233_legacy_unconstrained_rms_pct": 1.641478003220779,
+    "s235_median_null_bias_pct": 0.037452938676685206,
+    "s235_p95_null_bias_pct": 0.1418471452012463,
+    "s235_rms_null_bias_pct": 0.06761563179811034,
+    "s235_unconstrained_excess_median_pct": 0.021523223510023233,
+    "schema_version": 23301,
+    "scheme_tested": "M10-Opt",
+    "seed": 235400,
+    "stage_version": "Stage235"
+  },
+  "artifacts": {
+    "altg4_null500": "out/s235_xsec_reintegration/s235_altg4_null500.json",
+    "bkg_92edaf0d_Bi": "out/s235_xsec_reintegration/s235_bkg_9cat_92edaf0d_Bi.json",
+    "bkg_M10_Opt": "out/s235_xsec_reintegration/s235_bkg_9cat_M10_Opt.json",
+    "bkg_M8_Math": "out/s235_xsec_reintegration/s235_bkg_9cat_M8_Math.json",
+    "bkg_M9_Hybrid": "out/s235_xsec_reintegration/s235_bkg_9cat_M9_Hybrid.json",
+    "bkg_R0": "out/s235_xsec_reintegration/s235_bkg_9cat_R0.json",
+    "bkg_S232_Opt": "out/s235_xsec_reintegration/s235_bkg_9cat_S232_Opt.json",
+    "summary_table_tsv": "out/s235_xsec_reintegration/s235_summary_table.tsv",
+    "xsec30_92edaf0d_Bi": "out/s235_xsec_reintegration/s235_xsec_92edaf0d_Bi_30bin.json",
+    "xsec30_M10_Opt": "out/s235_xsec_reintegration/s235_xsec_M10_Opt_30bin.json",
+    "xsec30_M8_Math": "out/s235_xsec_reintegration/s235_xsec_M8_Math_30bin.json",
+    "xsec30_M9_Hybrid": "out/s235_xsec_reintegration/s235_xsec_M9_Hybrid_30bin.json",
+    "xsec30_R0": "out/s235_xsec_reintegration/s235_xsec_R0_30bin.json",
+    "xsec30_S232_Opt": "out/s235_xsec_reintegration/s235_xsec_S232_Opt_30bin.json",
+    "xsec35_92edaf0d_Bi": "out/s235_xsec_reintegration/s235_xsec_92edaf0d_Bi_35bin.json",
+    "xsec35_M10_Opt": "out/s235_xsec_reintegration/s235_xsec_M10_Opt_35bin.json",
+    "xsec35_M8_Math": "out/s235_xsec_reintegration/s235_xsec_M8_Math_35bin.json",
+    "xsec35_M9_Hybrid": "out/s235_xsec_reintegration/s235_xsec_M9_Hybrid_35bin.json",
+    "xsec35_R0": "out/s235_xsec_reintegration/s235_xsec_R0_35bin.json",
+    "xsec35_S232_Opt": "out/s235_xsec_reintegration/s235_xsec_S232_Opt_35bin.json"
+  },
+  "base_scheme": "C2",
+  "blinding_guard_version": "NoRedQBlindingGuard-v3.2",
+  "blinding_leaked_data_2526": 0,
+  "by_scheme": {
+    "92edaf0d-Bi": {
+      "cat_a2_pull_sigma": null,
+      "cat_a_pull_sigma": 1.1770432523723444,
+      "ew_ratios_35bin_m2_5d": {
+        "100_1000_GeV": {
+          "ratio": 0.30789536631438935,
+          "stat_rel_pct": 9.261029100987628,
+          "syst_cancel_frac_pct": 96.1603599584523,
+          "syst_rel_pct": 1.2473641027139768,
+          "tot_rel_pct": 9.344655007761343
+        },
+        "100_300_GeV": {
+          "ratio": 0.3476603013746771,
+          "stat_rel_pct": 22.901179036297346,
+          "syst_cancel_frac_pct": 86.34128650293538,
+          "syst_rel_pct": 2.980994528903016,
+          "tot_rel_pct": 23.09437874535478
+        },
+        "300_1000_GeV": {
+          "ratio": 0.2891587449505625,
+          "stat_rel_pct": 11.059027620048575,
+          "syst_cancel_frac_pct": 94.96344913174585,
+          "syst_rel_pct": 1.3455438147840744,
+          "tot_rel_pct": 11.140582572671006
+        },
+        "all_gt100_GeV": {
+          "ratio": 0.2873278406967109,
+          "stat_rel_pct": 7.26871482749778,
+          "syst_cancel_frac_pct": 97.34371704586748,
+          "syst_rel_pct": 0.9873420510468838,
+          "tot_rel_pct": 7.3354658726799045
+        },
+        "gt1000_GeV": {
+          "ratio": 0.23783726320167609,
+          "stat_rel_pct": 14.458019998432858,
+          "syst_cancel_frac_pct": 90.44384532101893,
+          "syst_rel_pct": 1.7895319262128797,
+          "tot_rel_pct": 14.568348114663504
+        }
+      },
+      "fake6_35_all_passed": true,
+      "group_impacts_35bin_m2_5d": {
+        "Alignment": 0.13417240979958994,
+        "Background": 1.6669844586142317,
+        "Detector_Scale": 1.5780357227911415,
+        "Flux": 1.5000000000000009,
+        "Geant4": 1.6656947454829996,
+        "MC_Stat": 0.38518639371148294,
+        "Magnetic_Field": 0.1866331549565452,
+        "Pb_Material_MS": 0.0013481472405485742,
+        "Theta43_Migration": 0.30247199414670595,
+        "Timing": 0.09999999999999867,
+        "Tracking_4ST": 0.1088300727320696
+      },
+      "kkt_30_converged": 1000,
+      "kkt_35_converged": 1000,
+      "kkt_35_cov68_pct": 67.0,
+      "kkt_35_max_kkt_inf": 9.941926740197893e-09,
+      "kkt_35_n_toys": 1000,
+      "m2_5d_30bin_tot_pct": 5.31806062739527,
+      "m2_5d_35bin_geant4_pct": 1.6656947454829996,
+      "m2_5d_35bin_stat_pct": 3.2041718085640243,
+      "m2_5d_35bin_tot_pct": 5.281490804001629,
+      "total_background_yield": 258.38737402645063
+    },
+    "M10-Opt": {
+      "cat_a2_pull_sigma": 1.5604785604905038,
+      "cat_a_pull_sigma": 1.2368865425801774,
+      "ew_ratios_35bin_m2_5d": {
+        "100_1000_GeV": {
+          "ratio": 0.30789536631438935,
+          "stat_rel_pct": 9.11303087936313,
+          "syst_cancel_frac_pct": 96.29093994050771,
+          "syst_rel_pct": 1.2425714038135047,
+          "tot_rel_pct": 9.197353722772709
+        },
+        "100_300_GeV": {
+          "ratio": 0.3476603013746771,
+          "stat_rel_pct": 22.281079566243182,
+          "syst_cancel_frac_pct": 89.12528723109286,
+          "syst_rel_pct": 2.8651273497240433,
+          "tot_rel_pct": 22.464537862315268
+        },
+        "300_1000_GeV": {
+          "ratio": 0.2891587449505625,
+          "stat_rel_pct": 11.032391129836723,
+          "syst_cancel_frac_pct": 95.07384721987862,
+          "syst_rel_pct": 1.373220783178802,
+          "tot_rel_pct": 11.11752622488718
+        },
+        "all_gt100_GeV": {
+          "ratio": 0.2873278406967109,
+          "stat_rel_pct": 7.188220160402457,
+          "syst_cancel_frac_pct": 97.3763039187672,
+          "syst_rel_pct": 0.9886308173879098,
+          "tot_rel_pct": 7.2558872625961754
+        },
+        "gt1000_GeV": {
+          "ratio": 0.23783726320167609,
+          "stat_rel_pct": 14.771570045155944,
+          "syst_cancel_frac_pct": 89.92348481995703,
+          "syst_rel_pct": 1.8760070353714995,
+          "tot_rel_pct": 14.890221086193172
+        }
+      },
+      "fake6_35_all_passed": true,
+      "group_impacts_35bin_m2_5d": {
+        "Alignment": 0.17844635651942045,
+        "Background": 1.5956399245859665,
+        "CatA_Tier_Migration": 0.009839710191464858,
+        "DAF_Tracking": 0.09922302963085912,
+        "Detector_Scale": 1.5780357227911403,
+        "Flux": 1.4999999999999996,
+        "GSF_Pb_Moliere": 0.11459767784982294,
+        "Geant4": 1.644939715338202,
+        "MC_Stat": 0.38404333211749786,
+        "ML_Domain_Shift": 0.25369582448301337,
+        "Magnetic_Field": 0.1866331549565452,
+        "Pb_Material_MS": 0.0006049115607405397,
+        "Theta43_Migration": 0.46398833198895323,
+        "Timing": 0.09999999999999114,
+        "Tracking_4ST": 0.1335532957137664
+      },
+      "kkt_30_converged": 1000,
+      "kkt_35_converged": 1000,
+      "kkt_35_cov68_pct": 68.89999999999999,
+      "kkt_35_max_kkt_inf": 9.958872393411866e-09,
+      "kkt_35_n_toys": 1000,
+      "m2_5d_30bin_tot_pct": 5.367314419271953,
+      "m2_5d_35bin_geant4_pct": 1.644939715338202,
+      "m2_5d_35bin_stat_pct": 3.1964981350549984,
+      "m2_5d_35bin_tot_pct": 5.306223931964993,
+      "total_background_yield": 279.51627556116637
+    },
+    "M8-Math": {
+      "cat_a2_pull_sigma": null,
+      "cat_a_pull_sigma": 1.2599475398447602,
+      "ew_ratios_35bin_m2_5d": {
+        "100_1000_GeV": {
+          "ratio": 0.30789536631438935,
+          "stat_rel_pct": 9.127280795053636,
+          "syst_cancel_frac_pct": 96.34178658334578,
+          "syst_rel_pct": 1.235092187015472,
+          "tot_rel_pct": 9.21046727490965
+        },
+        "100_300_GeV": {
+          "ratio": 0.3476603013746771,
+          "stat_rel_pct": 22.26002381952809,
+          "syst_cancel_frac_pct": 89.21263708877761,
+          "syst_rel_pct": 2.857525246387005,
+          "tot_rel_pct": 22.44268502162112
+        },
+        "300_1000_GeV": {
+          "ratio": 0.2891587449505625,
+          "stat_rel_pct": 11.060474113761705,
+          "syst_cancel_frac_pct": 95.20765196494837,
+          "syst_rel_pct": 1.3599757772057417,
+          "tot_rel_pct": 11.143770534957149
+        },
+        "all_gt100_GeV": {
+          "ratio": 0.2873278406967109,
+          "stat_rel_pct": 7.217735111477801,
+          "syst_cancel_frac_pct": 97.37569725897033,
+          "syst_rel_pct": 0.990299468812021,
+          "tot_rel_pct": 7.285354704981003
+        },
+        "gt1000_GeV": {
+          "ratio": 0.23783726320167609,
+          "stat_rel_pct": 15.062361915429609,
+          "syst_cancel_frac_pct": 89.4557347000089,
+          "syst_rel_pct": 1.9145169829659656,
+          "tot_rel_pct": 15.183547732643035
+        }
+      },
+      "fake6_35_all_passed": true,
+      "group_impacts_35bin_m2_5d": {
+        "Alignment": 0.18155923400297744,
+        "Background": 1.6128102185913842,
+        "DAF_Tracking": 0.09879898693290837,
+        "Detector_Scale": 1.578035722791141,
+        "Flux": 1.4999999999999993,
+        "GSF_Pb_Moliere": 0.11733739139702239,
+        "Geant4": 1.602974701122965,
+        "MC_Stat": 0.38406970341068203,
+        "Magnetic_Field": 0.1866331549565452,
+        "Pb_Material_MS": 0.0006377948416391845,
+        "Theta43_Migration": 0.48931519131859497,
+        "Timing": 0.09999999999999867,
+        "Tracking_4ST": 0.13438336251778255
+      },
+      "kkt_30_converged": 1000,
+      "kkt_35_converged": 1000,
+      "kkt_35_cov68_pct": 66.2,
+      "kkt_35_max_kkt_inf": 9.987699528535288e-09,
+      "kkt_35_n_toys": 1000,
+      "m2_5d_30bin_tot_pct": 5.39016836738734,
+      "m2_5d_35bin_geant4_pct": 1.602974701122965,
+      "m2_5d_35bin_stat_pct": 3.2010713300300884,
+      "m2_5d_35bin_tot_pct": 5.313598419640344,
+      "total_background_yield": 289.66787322541376
+    },
+    "M9-Hybrid": {
+      "cat_a2_pull_sigma": null,
+      "cat_a_pull_sigma": 1.236886439030392,
+      "ew_ratios_35bin_m2_5d": {
+        "100_1000_GeV": {
+          "ratio": 0.30789536631438935,
+          "stat_rel_pct": 9.114046163224767,
+          "syst_cancel_frac_pct": 96.29047818087392,
+          "syst_rel_pct": 1.2426735647947003,
+          "tot_rel_pct": 9.198373500463637
+        },
+        "100_300_GeV": {
+          "ratio": 0.3476603013746771,
+          "stat_rel_pct": 22.28813658762755,
+          "syst_cancel_frac_pct": 89.12466995515108,
+          "syst_rel_pct": 2.8650212139517235,
+          "tot_rel_pct": 22.47152373794744
+        },
+        "300_1000_GeV": {
+          "ratio": 0.2891587449505625,
+          "stat_rel_pct": 11.036138975291896,
+          "syst_cancel_frac_pct": 95.07069766295824,
+          "syst_rel_pct": 1.3735992481894088,
+          "tot_rel_pct": 11.12129211812114
+        },
+        "all_gt100_GeV": {
+          "ratio": 0.2873278406967109,
+          "stat_rel_pct": 7.18866147086975,
+          "syst_cancel_frac_pct": 97.37750225068127,
+          "syst_rel_pct": 0.9884099679799006,
+          "tot_rel_pct": 7.256294371617601
+        },
+        "gt1000_GeV": {
+          "ratio": 0.23783726320167609,
+          "stat_rel_pct": 14.775883405495819,
+          "syst_cancel_frac_pct": 89.92020736382685,
+          "syst_rel_pct": 1.876221503192647,
+          "tot_rel_pct": 14.894527100309334
+        }
+      },
+      "fake6_35_all_passed": true,
+      "group_impacts_35bin_m2_5d": {
+        "Alignment": 0.17846212264171482,
+        "Background": 1.5956809094657736,
+        "DAF_Tracking": 0.09922188794994073,
+        "Detector_Scale": 1.5780357227911403,
+        "Flux": 1.4999999999999996,
+        "GSF_Pb_Moliere": 0.11461377882481133,
+        "Geant4": 1.6451613721020806,
+        "MC_Stat": 0.3840513228805009,
+        "ML_Domain_Shift": 0.2536986855233463,
+        "Magnetic_Field": 0.1866331549565452,
+        "Pb_Material_MS": 0.000605403918292322,
+        "Theta43_Migration": 0.46394054276092755,
+        "Timing": 0.09999999999999114,
+        "Tracking_4ST": 0.13355815399591414
+      },
+      "kkt_30_converged": 1000,
+      "kkt_35_converged": 1000,
+      "kkt_35_cov68_pct": 67.5,
+      "kkt_35_max_kkt_inf": 9.956043267589365e-09,
+      "kkt_35_n_toys": 1000,
+      "m2_5d_30bin_tot_pct": 5.367365057552249,
+      "m2_5d_35bin_geant4_pct": 1.6451613721020806,
+      "m2_5d_35bin_stat_pct": 3.196569271723123,
+      "m2_5d_35bin_tot_pct": 5.306270391010229,
+      "total_background_yield": 279.51627556116637
+    },
+    "R0": {
+      "cat_a2_pull_sigma": null,
+      "cat_a_pull_sigma": 0.06392169529444273,
+      "ew_ratios_35bin_m2_5d": {
+        "100_1000_GeV": {
+          "ratio": 0.30789536631438935,
+          "stat_rel_pct": 9.256206719737673,
+          "syst_cancel_frac_pct": 96.4158957488637,
+          "syst_rel_pct": 1.2321441440848477,
+          "tot_rel_pct": 9.337855322841504
+        },
+        "100_300_GeV": {
+          "ratio": 0.3476603013746771,
+          "stat_rel_pct": 22.907344255449676,
+          "syst_cancel_frac_pct": 86.73767803503955,
+          "syst_rel_pct": 2.9685634002418406,
+          "tot_rel_pct": 23.09889152100028
+        },
+        "300_1000_GeV": {
+          "ratio": 0.2891587449505625,
+          "stat_rel_pct": 11.050037559026881,
+          "syst_cancel_frac_pct": 95.30496330186044,
+          "syst_rel_pct": 1.3315747475607513,
+          "tot_rel_pct": 11.129978497923805
+        },
+        "all_gt100_GeV": {
+          "ratio": 0.2873278406967109,
+          "stat_rel_pct": 7.262627032668773,
+          "syst_cancel_frac_pct": 97.49057950909132,
+          "syst_rel_pct": 0.9844754287226363,
+          "tot_rel_pct": 7.329047911250807
+        },
+        "gt1000_GeV": {
+          "ratio": 0.23783726320167609,
+          "stat_rel_pct": 14.409895555319114,
+          "syst_cancel_frac_pct": 91.47231795746974,
+          "syst_rel_pct": 1.7349740245254839,
+          "tot_rel_pct": 14.513966541954812
+        }
+      },
+      "fake6_35_all_passed": true,
+      "group_impacts_35bin_m2_5d": {
+        "Alignment": 0.6000000000000009,
+        "Background": 1.671899470059397,
+        "Detector_Scale": 1.5780462610145276,
+        "Flux": 1.4999999999999996,
+        "Geant4": 1.6888431412532707,
+        "MC_Stat": 0.3849464198461016,
+        "Magnetic_Field": 0.18663315495655325,
+        "Theta43_Migration": 0.29312013045457125,
+        "Timing": 0.10000000000000622,
+        "Tracking_4ST": 0.73612430499479
+      },
+      "kkt_30_converged": 1000,
+      "kkt_35_converged": 1000,
+      "kkt_35_cov68_pct": 65.8,
+      "kkt_35_max_kkt_inf": 9.999535643956392e-09,
+      "kkt_35_n_toys": 1000,
+      "m2_5d_30bin_tot_pct": 5.405501873397963,
+      "m2_5d_35bin_geant4_pct": 1.6888431412532707,
+      "m2_5d_35bin_stat_pct": 3.202387810249613,
+      "m2_5d_35bin_tot_pct": 5.371146152550336,
+      "total_background_yield": 257.7173545821493
+    },
+    "S232-Opt": {
+      "cat_a2_pull_sigma": null,
+      "cat_a_pull_sigma": 1.2148751993177611,
+      "ew_ratios_35bin_m2_5d": {
+        "100_1000_GeV": {
+          "ratio": 0.30789536631438935,
+          "stat_rel_pct": 9.140752958599684,
+          "syst_cancel_frac_pct": 96.28440433560466,
+          "syst_rel_pct": 1.233224764032072,
+          "tot_rel_pct": 9.223568071455365
+        },
+        "100_300_GeV": {
+          "ratio": 0.3476603013746771,
+          "stat_rel_pct": 22.395251767362375,
+          "syst_cancel_frac_pct": 88.42990862322458,
+          "syst_rel_pct": 2.8756170357482196,
+          "tot_rel_pct": 22.57911590518621
+        },
+        "300_1000_GeV": {
+          "ratio": 0.2891587449505625,
+          "stat_rel_pct": 11.038646299779591,
+          "syst_cancel_frac_pct": 95.15205012931108,
+          "syst_rel_pct": 1.351039033542456,
+          "tot_rel_pct": 11.121016976958222
+        },
+        "all_gt100_GeV": {
+          "ratio": 0.2873278406967109,
+          "stat_rel_pct": 7.184911192837235,
+          "syst_cancel_frac_pct": 97.40841423926952,
+          "syst_rel_pct": 0.9779689758838565,
+          "tot_rel_pct": 7.251163504345293
+        },
+        "gt1000_GeV": {
+          "ratio": 0.23783726320167609,
+          "stat_rel_pct": 14.51064946154238,
+          "syst_cancel_frac_pct": 90.4660378059686,
+          "syst_rel_pct": 1.8098931889904488,
+          "tot_rel_pct": 14.623086580859535
+        }
+      },
+      "fake6_35_all_passed": true,
+      "group_impacts_35bin_m2_5d": {
+        "Alignment": 0.172153670471092,
+        "Background": 1.5917535455198337,
+        "DAF_Tracking": 0.09964164603004282,
+        "Detector_Scale": 1.578035722791141,
+        "Flux": 1.5000000000000002,
+        "Geant4": 1.6541822608100887,
+        "MC_Stat": 0.38406320148762807,
+        "Magnetic_Field": 0.18663315495655325,
+        "Pb_Material_MS": 0.0008071728332336983,
+        "Theta43_Migration": 0.42751309480886773,
+        "Timing": 0.10000000000000622,
+        "Tracking_4ST": 0.13247988140381228
+      },
+      "kkt_30_converged": 1000,
+      "kkt_35_converged": 1000,
+      "kkt_35_cov68_pct": 69.69999999999999,
+      "kkt_35_max_kkt_inf": 9.995798758155594e-09,
+      "kkt_35_n_toys": 1000,
+      "m2_5d_30bin_tot_pct": 5.340024276671391,
+      "m2_5d_35bin_geant4_pct": 1.6541822608100887,
+      "m2_5d_35bin_stat_pct": 3.1946332671891007,
+      "m2_5d_35bin_tot_pct": 5.2894868980441805,
+      "total_background_yield": 270.6815375871802
+    }
+  },
+  "charge_mode": "q_raw",
+  "data_2526_sr_rows": 0,
+  "schema_version": 23301,
+  "schemes_evaluated": [
+    "R0",
+    "92edaf0d-Bi",
+    "S232-Opt",
+    "M8-Math",
+    "M9-Hybrid",
+    "M10-Opt"
+  ],
+  "stage_version": "Stage235"
+}

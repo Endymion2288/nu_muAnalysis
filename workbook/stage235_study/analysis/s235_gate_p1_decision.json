@@ -1,0 +1,80 @@
+{
+  "schema_version": 23401,
+  "guard_version": "NoRedQBlindingGuard-v3.2",
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0,
+  "gate_p1_passed": true,
+  "winning_scheme": "C",
+  "winning_geomdb_map": {
+    "2022": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+    "2023": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+    "2024": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+    "2025": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+    "2026": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m2700.sqlite"
+  },
+  "winning_cool_bundle": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/cool/s235_rigid5_schemeC_geom27_coolyr",
+  "apply_yets_sigma_mm": 0.0,
+  "dz_cool_eb_mm": {
+    "2022": -0.015874491097929197,
+    "2023": -0.2582207773171315,
+    "2024": 0.17450756720349214,
+    "2025": 0.11634658700816951,
+    "2026": -0.0
+  },
+  "reason": "Gate P1-2 failed while Gate P1-1 passed and max|dz_cool| <= 2.0 mm; hybrid Scheme C with Empirical-Bayes shrunk dz_cool(y) selected.",
+  "gates": {
+    "P1_0_baseline_cure": {
+      "pass": true,
+      "chi2_A_5yr": 14746.069091278649,
+      "chi2_B_5yr": 5.868606583538575,
+      "chi2_C_5yr": 1.6282485756115859,
+      "chi2_D_5yr": 1.6164654970740977,
+      "chi2_best_bcd_5yr": 1.6164654970740977,
+      "mc_m27_cured": true
+    },
+    "P1_1_acts_c_vs_d": {
+      "pass": true,
+      "max_abs_df_4st_3st": 3.4008978370289756e-05,
+      "max_abs_d_mean_n_ift": 0.0,
+      "max_abs_d_dqop_dty4": 1.6504280250211776e-08,
+      "max_abs_d_delta_chi2_43": 0.0018582185797650379
+    },
+    "P1_2_i_5yr_const_m27": {
+      "pass": true,
+      "n_years_valid": 5,
+      "chi2_B_5yr": 5.868606583538575,
+      "ndof": 5,
+      "p_value": 0.3192147843986462,
+      "max_abs_pull_sigma": 1.703016862283791,
+      "max_abs_dz_cool_mm": 0.768076981738764
+    },
+    "P1_2_ii_mc_truth_tol": {
+      "pass": false,
+      "max_p_bin_rel_diqr68": 0.020744680898662445,
+      "genie_weighted_rel_diqr68": 0.004972354505087037,
+      "genie_weighted_abs_dq_misid": 2.0917287943898397e-05,
+      "extreme_corner_abs_dq_misid": 0.0
+    },
+    "P1_2_iii_data_parity_b_vs_d": {
+      "pass": true,
+      "max_abs_df_4st_3st": 0.00015408320493066256,
+      "max_abs_d_delta_chi2_43": 0.004679615496992191,
+      "max_abs_d_geoH": 0.0010799136069114472,
+      "max_abs_d_preRefit_out": 6.580462606521239e-05
+    },
+    "P1_2_iv_yets_xsec_quad": {
+      "pass": false,
+      "measured": false,
+      "yets_xsec_quad_impact_rel": null
+    }
+  },
+  "all_5yr_measured": true,
+  "n_years_by_scheme": {
+    "A": 5,
+    "B": 5,
+    "C": 5,
+    "D": 5,
+    "CD_paired": 5,
+    "BD_paired": 5
+  }
+}

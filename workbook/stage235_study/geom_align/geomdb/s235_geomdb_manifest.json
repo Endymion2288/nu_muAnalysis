@@ -1,0 +1,971 @@
+{
+  "schema_version": "s235_geomdb_manifest_v1",
+  "blinding_guard_version": "NoRedQBlindingGuard-v3.2",
+  "created_utc": "2026-12-28T08:44:40Z",
+  "source_geomdb": "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/geomDB/geomDB_sqlite",
+  "source_sha256": "57a962c5220aa4377aca22baf22b49238ae1af808851a3d9c9e2d28cd7b70b2f",
+  "nominal_z_ift_mm": -1860.15,
+  "p1_dz_entries": {
+    "0000": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_0000.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "57a962c5220aa4377aca22baf22b49238ae1af808851a3d9c9e2d28cd7b70b2f",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3097.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1860.15,
+        "dz_geo_mm": 0.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 18.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 18.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 18.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 18.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 26.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 27.487499999999727,
+        "gap_ift_to_veto_sta_mm": 11.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "m2700": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m2700.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "f952afb85e13bf45f8be323a87bf319854830eddd634d376234d048e161c81b3",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.15,
+        "dz_geo_mm": -27.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -8.875000000000227,
+        "gap_calonu_to_ift_outer_mm": -8.875000000000227,
+        "gap_emul_fn04_to_wrappingA_mm": -8.870000000000346,
+        "gap_emul_fn04_to_frame0_mm": -8.470000000000255,
+        "gap_emul_fn04_to_hybrid0_mm": -0.8780000000001564,
+        "gap_emul_fn04_to_si0_mm": 0.48749999999972715,
+        "gap_ift_to_veto_sta_mm": 38.840000000000146,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "opt22": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_opt22.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "d8daf8a531bd6fd603d20d90555a8fa9cbd318b54a817cabd234c0b160d31eb7",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.029
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1886.629,
+        "dz_geo_mm": -26.478999999999814,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -8.354000000000042,
+        "gap_calonu_to_ift_outer_mm": -8.354000000000042,
+        "gap_emul_fn04_to_wrappingA_mm": -8.34900000000016,
+        "gap_emul_fn04_to_frame0_mm": -7.949000000000069,
+        "gap_emul_fn04_to_hybrid0_mm": -0.3569999999999709,
+        "gap_emul_fn04_to_si0_mm": 1.0084999999999127,
+        "gap_ift_to_veto_sta_mm": 38.31899999999996,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "opt23": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_opt23.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "59e3d43543cf1a810a9044e2d0228f70caadeca1369faef00d949a24b952cbb1",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3125.3230000000003
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.9230000000002,
+        "dz_geo_mm": -27.77300000000014,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -9.648000000000366,
+        "gap_calonu_to_ift_outer_mm": -9.648000000000366,
+        "gap_emul_fn04_to_wrappingA_mm": -9.643000000000484,
+        "gap_emul_fn04_to_frame0_mm": -9.243000000000393,
+        "gap_emul_fn04_to_hybrid0_mm": -1.6510000000002947,
+        "gap_emul_fn04_to_si0_mm": -0.2855000000004111,
+        "gap_ift_to_veto_sta_mm": 39.613000000000284,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "opt24": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_opt24.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "ca92d8dcf19b74446b84e690d5a7d6160236eee806c5d5c73a408e6525a6ffa0",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3123.536
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1886.136,
+        "dz_geo_mm": -25.985999999999876,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -7.861000000000104,
+        "gap_calonu_to_ift_outer_mm": -7.861000000000104,
+        "gap_emul_fn04_to_wrappingA_mm": -7.856000000000222,
+        "gap_emul_fn04_to_frame0_mm": -7.456000000000131,
+        "gap_emul_fn04_to_hybrid0_mm": 0.13599999999996726,
+        "gap_emul_fn04_to_si0_mm": 1.5014999999998508,
+        "gap_ift_to_veto_sta_mm": 37.82600000000002,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "opt25": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_opt25.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "9ddddc231d8eada85e9b619a1d520c6613eb23ddeb1009de0323dd8e24f0fcf1",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.485
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.085,
+        "dz_geo_mm": -26.934999999999945,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -8.810000000000173,
+        "gap_calonu_to_ift_outer_mm": -8.810000000000173,
+        "gap_emul_fn04_to_wrappingA_mm": -8.805000000000291,
+        "gap_emul_fn04_to_frame0_mm": -8.4050000000002,
+        "gap_emul_fn04_to_hybrid0_mm": -0.8130000000001019,
+        "gap_emul_fn04_to_si0_mm": 0.5524999999997817,
+        "gap_ift_to_veto_sta_mm": 38.77500000000009,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "opt26": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_opt26.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "4eb75662657de4b35c06e8564d59ee5172fc44b7a54dc9b4b8675155a966f970",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3125.01
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.6100000000001,
+        "dz_geo_mm": -27.460000000000036,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -9.335000000000264,
+        "gap_calonu_to_ift_outer_mm": -9.335000000000264,
+        "gap_emul_fn04_to_wrappingA_mm": -9.330000000000382,
+        "gap_emul_fn04_to_frame0_mm": -8.930000000000291,
+        "gap_emul_fn04_to_hybrid0_mm": -1.3380000000001928,
+        "gap_emul_fn04_to_si0_mm": 0.027499999999690772,
+        "gap_ift_to_veto_sta_mm": 39.30000000000018,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "m0200": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m0200.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "2af3eed857d31da5ffe5ea00ac946365ead2b0474030db9454458c4d6f8508dd",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3099.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1862.15,
+        "dz_geo_mm": -2.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 16.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 16.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 16.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 16.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 24.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 25.487499999999727,
+        "gap_ift_to_veto_sta_mm": 13.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "m0150": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m0150.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "1130b7bc69df6cb4865e4dfe25ee0ffbde3d45d4d71a3b188176bb36704a4cb9",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3099.05
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1861.65,
+        "dz_geo_mm": -1.5,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 16.624999999999773,
+        "gap_calonu_to_ift_outer_mm": 16.624999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 16.629999999999654,
+        "gap_emul_fn04_to_frame0_mm": 17.029999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 24.621999999999844,
+        "gap_emul_fn04_to_si0_mm": 25.987499999999727,
+        "gap_ift_to_veto_sta_mm": 13.340000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "m0100": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m0100.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "6fc28fd0d6b68ca10f64d2dc6461ab02ccb218f7358a9c8255d1eb7441ba960d",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3098.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1861.15,
+        "dz_geo_mm": -1.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 17.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 17.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 17.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 17.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 25.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 26.487499999999727,
+        "gap_ift_to_veto_sta_mm": 12.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "m0050": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_m0050.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "40378e9911e0540d46f423830f40ae76fe427351db7dfaed9923628a318e1446",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3098.05
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1860.65,
+        "dz_geo_mm": -0.5,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 17.624999999999773,
+        "gap_calonu_to_ift_outer_mm": 17.624999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 17.629999999999654,
+        "gap_emul_fn04_to_frame0_mm": 18.029999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 25.621999999999844,
+        "gap_emul_fn04_to_si0_mm": 26.987499999999727,
+        "gap_ift_to_veto_sta_mm": 12.340000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "p0050": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_p0050.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "f8f6514d014ed5121975dcd7f9f306ea75a0bc5ec777033e59cb14a881bdf1f9",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3097.05
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1859.65,
+        "dz_geo_mm": 0.5,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 18.624999999999773,
+        "gap_calonu_to_ift_outer_mm": 18.624999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 18.629999999999654,
+        "gap_emul_fn04_to_frame0_mm": 19.029999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 26.621999999999844,
+        "gap_emul_fn04_to_si0_mm": 27.987499999999727,
+        "gap_ift_to_veto_sta_mm": 11.340000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "p0100": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_p0100.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "3ae287210170575242fc241287f4ea5dff60418c6b1665d2ff0484a6cb7f18d9",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3096.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1859.15,
+        "dz_geo_mm": 1.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 19.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 19.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 19.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 19.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 27.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 28.487499999999727,
+        "gap_ift_to_veto_sta_mm": 10.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "p0150": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_p0150.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "d303cd63430149b504eb37c458ce0f2d47f6ed17da3c9fc0bfde738de8207618",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3096.05
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1858.65,
+        "dz_geo_mm": 1.5,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 19.624999999999773,
+        "gap_calonu_to_ift_outer_mm": 19.624999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 19.629999999999654,
+        "gap_emul_fn04_to_frame0_mm": 20.029999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 27.621999999999844,
+        "gap_emul_fn04_to_si0_mm": 28.987499999999727,
+        "gap_ift_to_veto_sta_mm": 10.340000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    },
+    "p0200": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_dz_p0200.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "210c09e95a66a204d53cc8ec28759da37638541d18f719c4ef375010495095c8",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3095.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1858.15,
+        "dz_geo_mm": 2.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 20.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 20.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 20.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 20.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 28.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 29.487499999999727,
+        "gap_ift_to_veto_sta_mm": 9.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true
+    }
+  },
+  "g4_overlap_entries": {
+    "G4_1_nom": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_G4_1_nom.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "57a962c5220aa4377aca22baf22b49238ae1af808851a3d9c9e2d28cd7b70b2f",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3097.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1860.15,
+        "dz_geo_mm": 0.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 18.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 18.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 18.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 18.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 26.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 27.487499999999727,
+        "gap_ift_to_veto_sta_mm": 11.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true,
+      "spec_name": "G4_1_nom",
+      "description": "Nominal untouched CVMFS DBRelease/current baseline (dz_geo = 0.000 mm)"
+    },
+    "G4_2_unmit_m27": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_G4_2_unmit_m27.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "f952afb85e13bf45f8be323a87bf319854830eddd634d376234d048e161c81b3",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2505.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2510.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2505.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.15,
+        "dz_geo_mm": -27.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": -8.875000000000227,
+        "gap_calonu_to_ift_outer_mm": -8.875000000000227,
+        "gap_emul_fn04_to_wrappingA_mm": -8.870000000000346,
+        "gap_emul_fn04_to_frame0_mm": -8.470000000000255,
+        "gap_emul_fn04_to_hybrid0_mm": -0.8780000000001564,
+        "gap_emul_fn04_to_si0_mm": 0.48749999999972715,
+        "gap_ift_to_veto_sta_mm": 38.840000000000146,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true,
+      "spec_name": "G4_2_unmit_m27",
+      "description": "Unmitigated IFT-only dz_geo=-27.000 mm (covers G4-2 FASERNU-04 & G4-3 FASERNU-CALONU)"
+    },
+    "G4_3b_emulonly_m10": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_G4_3b_emulonly_m10.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "08a5f659763380b910a2fde415a8889682f41b13a10279502f55858e48e1fa91",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2515.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2520.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2515.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3112.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.15,
+        "dz_geo_mm": -27.0,
+        "gap_trench_to_vetonu_mm": 30.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": -4.184999999999945,
+        "gap_vetonu_to_calonu_mm": -4.184999999999945,
+        "gap_emul_fn04_to_ift_outer_mm": 1.1249999999997726,
+        "gap_calonu_to_ift_outer_mm": 1.1249999999997726,
+        "gap_emul_fn04_to_wrappingA_mm": 1.1299999999996544,
+        "gap_emul_fn04_to_frame0_mm": 1.5299999999997453,
+        "gap_emul_fn04_to_hybrid0_mm": 9.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 10.487499999999727,
+        "gap_ift_to_veto_sta_mm": 38.840000000000146,
+        "overlap_free_fn04": false,
+        "overlap_free_calonu": false
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true,
+      "spec_name": "G4_3b_emulonly_m10",
+      "description": "Broken single-move control: IFT -27, Emulsion -10, VetoNu untouched (BoxFront<->VetoNu overlap!)"
+    },
+    "G4_4_coshift_m27": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_G4_4_coshift_m27.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "1e4c9d7d3fa88364d78ad756bc23ee150950eecc4baa660b31bf5f8483bc1ee1",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2532.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2537.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2532.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3139.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.15,
+        "dz_geo_mm": -27.0,
+        "gap_trench_to_vetonu_mm": 3.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 5.815000000000055,
+        "gap_vetonu_to_calonu_mm": 5.815000000000055,
+        "gap_emul_fn04_to_ift_outer_mm": 18.124999999999773,
+        "gap_calonu_to_ift_outer_mm": 18.124999999999773,
+        "gap_emul_fn04_to_wrappingA_mm": 18.129999999999654,
+        "gap_emul_fn04_to_frame0_mm": 18.529999999999745,
+        "gap_emul_fn04_to_hybrid0_mm": 26.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 27.487499999999727,
+        "gap_ift_to_veto_sta_mm": 38.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true,
+      "spec_name": "G4_4_coshift_m27",
+      "description": "Option B full co-shift -27.000 mm (Nov22Survey pattern; 0 overlaps for G4-4/4b/5!)"
+    },
+    "G4_6_minimal_coshift": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_G4_6_minimal_coshift.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "47acbafe4c026fc10567a025622c2dab9cc59af6cb8fcac0a96393fc8afa5c08",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2515.68
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2520.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2515.68
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3117.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.15,
+        "dz_geo_mm": -27.0,
+        "gap_trench_to_vetonu_mm": 25.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 0.8150000000000546,
+        "gap_vetonu_to_calonu_mm": 0.8150000000000546,
+        "gap_emul_fn04_to_ift_outer_mm": 1.1249999999997726,
+        "gap_calonu_to_ift_outer_mm": 1.1249999999997726,
+        "gap_emul_fn04_to_wrappingA_mm": 1.1299999999996544,
+        "gap_emul_fn04_to_frame0_mm": 1.5299999999997453,
+        "gap_emul_fn04_to_hybrid0_mm": 9.121999999999844,
+        "gap_emul_fn04_to_si0_mm": 10.487499999999727,
+        "gap_ift_to_veto_sta_mm": 38.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true,
+      "spec_name": "G4_6_minimal_coshift",
+      "description": "Option A minimal co-shift: IFT -27, Emul/CaloNu -10, VetoNu -5 (0 overlaps!)"
+    },
+    "G4_6b_31984fix": {
+      "path": "/eos/home-x/xcheng/FASER/nu_muAnalysis/workbook/stage235_study/geom_align/geomdb/geomDB_G4_6b_31984fix.sqlite",
+      "size_bytes": 1110016,
+      "sha256": "d69e197d2abe2ca37db26da7630d2b5e437636b26d3a1fad86513cb3d0f6ce93",
+      "verified_rows": {
+        "SCTTOPLEVEL_DATA_ID9": {
+          "label": "Interface",
+          "posz_mm": -3124.55
+        },
+        "EMULSIONTOPLEVEL_DATA_ID3": {
+          "label": "Emulsion",
+          "posz_mm": -2520.27
+        },
+        "EMULSIONTOPLEVEL_DATA_ID2": {
+          "label": "Emulsion",
+          "posz_mm": -2520.27
+        },
+        "CALONUTOPLEVEL_DATA_ID0": {
+          "label": "CaloNu",
+          "posz_mm": -2520.27
+        },
+        "VETONUTOPLEVEL_DATA_ID0": {
+          "label": "VetoNu",
+          "posz_mm": -3122.0
+        }
+      },
+      "clearances": {
+        "z_ift_mm": -1887.15,
+        "dz_geo_mm": -27.0,
+        "gap_trench_to_vetonu_mm": 20.256800000000112,
+        "gap_vetonu_to_emul_fn04_mm": 1.224999999999909,
+        "gap_vetonu_to_calonu_mm": 1.224999999999909,
+        "gap_emul_fn04_to_ift_outer_mm": 5.714999999999918,
+        "gap_calonu_to_ift_outer_mm": 5.714999999999918,
+        "gap_emul_fn04_to_wrappingA_mm": 5.7199999999998,
+        "gap_emul_fn04_to_frame0_mm": 6.119999999999891,
+        "gap_emul_fn04_to_hybrid0_mm": 13.711999999999989,
+        "gap_emul_fn04_to_si0_mm": 15.077499999999873,
+        "gap_ift_to_veto_sta_mm": 38.840000000000146,
+        "overlap_free_fn04": true,
+        "overlap_free_calonu": true
+      },
+      "n_tables_verified_identical": 148,
+      "zero_schema_drift": true,
+      "spec_name": "G4_6b_31984fix",
+      "description": "Option A + 31984eee -4.59 mm m_zShift bug fix: IFT -27, Emul/CaloNu -14.59, VetoNu -10 (0 overlaps!)"
+    }
+  },
+  "blinding_leaked_data_2526": 0,
+  "data_2526_sr_rows": 0
+}

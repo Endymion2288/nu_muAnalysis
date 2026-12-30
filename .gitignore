@@ -536,3 +536,27 @@ workbook/stage234_study/**/*.log
 workbook/stage234_study/**/*PoolFileCatalog.xml*
 workbook/stage234_study/geom_align/matmaps/matmap_*.json
 !workbook/stage234_study/**/*.png
+
+# Stage 235 IFT dz schemes (A-D), Yasu alignment stability, FASERv G4 overlap, and NoRedQ M8/M9/M10 xsec
+build_s235/
+ntuples/stage235_*
+ntuples/s235_g4_sim_vault_v1/
+ntuples/s235_p12_vault_v1/
+ntuples/s235_rich_ift_vault_v1/
+ntuples/s231_soa_cache/
+*.s235.tmp
+workbook/stage235_study/**/*.root
+workbook/stage235_study/**/*.sqlite
+workbook/stage235_study/**/*.db
+workbook/stage235_study/**/*.npz
+workbook/stage235_study/**/*.ubj
+workbook/stage235_study/**/*.parquet
+workbook/stage235_study/**/*.pt
+workbook/stage235_study/**/*.bin
+workbook/stage235_study/**/*.log
+workbook/stage235_study/**/*PoolFileCatalog.xml*
+workbook/stage235_study/geom_align/matmaps/matmap_*.json
+workbook/stage235_study/geom_align/cool/**/build_report.json
+workbook/stage235_study/g4/overlap_logs/
+workbook/stage235_study/**/*.dry_run.json
+!workbook/stage235_study/**/*.png
